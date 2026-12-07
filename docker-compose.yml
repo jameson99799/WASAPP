@@ -3,9 +3,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: wa-crm-api
+    container_name: wasapp-api
+    # 只监听本机，由 Nginx 反代；测试阶段可用 SSH 隧道访问
     ports:
-      - "${API_PORT:-8787}:8787"
+      - "127.0.0.1:${API_PORT:-18787}:8787"
     environment:
       ACCESS_KEY: ${ACCESS_KEY:-dev-key}
       TOKEN_SECRET: ${TOKEN_SECRET:-please-change-me}
@@ -14,21 +15,25 @@ services:
       DATA_DIR: /data
     volumes:
       - ./server/data:/data
+    mem_limit: 512m
     restart: unless-stopped
 
   # OpenWA 网关（可选）。使用前先执行：
   #   git clone https://github.com/rmyndharis/OpenWA.git OpenWA
-  # 然后：docker compose --profile openwa up -d
+  # 然后：docker compose -p wasapp --profile openwa up -d --build
   openwa:
     profiles: ["openwa"]
     build:
       context: ./OpenWA
       dockerfile: Dockerfile
-    container_name: openwa-api
-    ports:
-      - "${OPENWA_PORT:-2785}:2785"
+    container_name: wasapp-openwa
+    # 固定 Baileys 引擎（无 Chromium），适合 2C/3.6G 小机器
     environment:
+      ENGINE_TYPE: baileys
       DATABASE_SYNCHRONIZE: "true"
+    ports:
+      - "127.0.0.1:${OPENWA_PORT:-12785}:2785"
     volumes:
       - ./OpenWA/data:/app/data
+    mem_limit: 1200m
     restart: unless-stopped
