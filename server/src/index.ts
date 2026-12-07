@@ -1,0 +1,58 @@
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import websocket from '@fastify/websocket';
+import fastifyStatic from '@fastify/static';
+import fs from 'node:fs';
+import { config } from './config.js';
+import { verifyToken } from './auth.js';
+import { registerRoutes } from './routes.js';
+import { addClient } from './ws.js';
+
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' } });
+
+await app.register(cors, { origin: true });
+await app.register(websocket);
+
+// Auth guard: everything under /api except login + webhooks needs a Bearer token.
+app.addHook('preHandler', async (req, reply) => {
+  const url = req.raw.url ?? '';
+  if (!url.startsWith('/api/')) return;
+  if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/')) return;
+  const auth = req.headers.authorization ?? '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
+  if (!verifyToken(token)) {
+    return reply.code(401).send({ error: 'unauthorized' });
+  }
+});
+
+await registerRoutes(app);
+
+// Realtime channel for the app.
+app.get('/ws', { websocket: true }, (socket, req) => {
+  const query = (req as any).query ?? {};
+  if (!verifyToken(typeof query.token === 'string' ? query.token : undefined)) {
+    socket.close();
+    return;
+  }
+  addClient(socket);
+  try {
+    socket.send(JSON.stringify({ type: 'hello', ts: Date.now() }));
+  } catch {
+    /* ignore */
+  }
+});
+
+// Serve the built web app if present (same-origin production mode).
+if (fs.existsSync(config.webDist)) {
+  await app.register(fastifyStatic, { root: config.webDist, wildcard: true });
+  app.setNotFoundHandler((req, reply) => {
+    if ((req.raw.url ?? '').startsWith('/api/')) {
+      return reply.code(404).send({ error: 'not found' });
+    }
+    return reply.sendFile('index.html');
+  });
+  app.log.info(`serving web build from ${config.webDist}`);
+}
+
+await app.listen({ port: config.port, host: config.host });
+app.log.info(`WA 客服台 API ready: http://localhost:${config.port}  (access key: ${config.accessKey})`);

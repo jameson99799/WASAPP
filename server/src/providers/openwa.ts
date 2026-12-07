@@ -1,0 +1,191 @@
+﻿import type { ConnectResult, IncomingEvent } from '../types.js';
+import type { ProviderAccount, WhatsAppProvider } from './index.js';
+
+function base(account: ProviderAccount): string {
+  return String(account.config.baseUrl || 'http://localhost:2785/api').replace(/\/+$/, '');
+}
+
+function headers(account: ProviderAccount): Record<string, string> {
+  return {
+    'X-API-Key': String(account.config.apiKey ?? ''),
+    'Content-Type': 'application/json',
+  };
+}
+
+function sanitizeName(name: string): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  const padded = (cleaned || 'session').slice(0, 50);
+  return padded.length >= 3 ? padded : `${padded}-wa`;
+}
+
+async function readJson(res: Response): Promise<any> {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return { raw };
+  }
+}
+
+/** Registers our webhook endpoint on the OpenWA session (best effort). */
+export async function registerWebhook(
+  account: ProviderAccount,
+  sessionId: string,
+  url: string,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
+      method: 'POST',
+      headers: headers(account),
+      body: JSON.stringify({ url, events: ['message.received'] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const data = await readJson(res);
+      return { ok: false, error: `${res.status}: ${JSON.stringify(data).slice(0, 160)}` };
+    }
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: e?.message ?? String(e) };
+  }
+}
+
+/** Starts a session; OpenWA may already have started it, so 400/409 is tolerated. */
+export async function startSession(account: ProviderAccount, sessionId: string): Promise<void> {
+  try {
+    await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/start`, {
+      method: 'POST',
+      headers: headers(account),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    /* tolerate: the status/QR call below reports the real state */
+  }
+}
+
+/** Requests an 8-character pairing code for phone-number linking. */
+export async function fetchPairingCode(
+  account: ProviderAccount,
+  sessionId: string,
+  phoneNumber: string,
+): Promise<{ pairingCode: string; status: string }> {
+  const digits = phoneNumber.replace(/\D/g, '');
+  if (!digits) throw new Error('请填写国际格式手机号（国家码+号码，纯数字）');
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/pairing-code`, {
+    method: 'POST',
+    headers: headers(account),
+    body: JSON.stringify({ phoneNumber: digits }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = await readJson(res);
+  if (!res.ok) {
+    throw new Error(`获取配对码失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+  }
+  return { pairingCode: String(data.pairingCode ?? ''), status: String(data.status ?? 'qr_ready') };
+}
+
+/** Normalizes a WhatsApp/WWeb id to <number>@c.us form for our own storage. */
+export function normalizeChatId(input: string): string {
+  let id = String(input ?? '').trim();
+  if (!id) return id;
+  id = id.replace(/@s\.whatsapp\.net$/, '@c.us');
+  if (!id.includes('@')) id = `${id}@c.us`;
+  return id;
+}
+
+export const openWaProvider: WhatsAppProvider = {
+  name: 'openwa',
+
+  async connect(account: ProviderAccount): Promise<ConnectResult> {
+    let sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) {
+      const res = await fetch(`${base(account)}/sessions`, {
+        method: 'POST',
+        headers: headers(account),
+        body: JSON.stringify({ name: sanitizeName(account.name) }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const data = await readJson(res);
+      if (!res.ok) {
+        throw new Error(`OpenWA 建会话失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+      }
+      sessionId = String(data.id ?? data.sessionId ?? data.session?.id ?? '');
+      if (!sessionId) throw new Error('OpenWA 未返回 sessionId');
+    }
+
+    await startSession(account, sessionId);
+
+    const qrRes = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/qr`, {
+      headers: headers(account),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (qrRes.ok) {
+      const qr = await readJson(qrRes);
+      return { status: String(qr.status ?? 'qr_ready'), qrCode: qr.qrCode, sessionId };
+    }
+    return { status: 'starting', sessionId };
+  },
+
+  async status(account: ProviderAccount): Promise<string> {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return 'disconnected';
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}`, {
+      headers: headers(account),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return res.status === 404 ? 'disconnected' : 'error';
+    const data = await readJson(res);
+    return String(data.status ?? data.state ?? 'unknown');
+  },
+
+  async sendText(account: ProviderAccount, chatId: string, text: string): Promise<{ id?: string }> {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/send-text`, {
+      method: 'POST',
+      headers: headers(account),
+      body: JSON.stringify({ chatId, text }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data = await readJson(res);
+    if (!res.ok) {
+      throw new Error(`OpenWA 发送失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    }
+    return { id: String(data.id ?? data.messageId ?? data.key?.id ?? '') || undefined };
+  },
+
+  async requestPairingCode(account: ProviderAccount, phoneNumber: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+    await startSession(account, sessionId);
+    return fetchPairingCode(account, sessionId, phoneNumber);
+  },
+
+  parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {
+    const event = String(payload?.event ?? payload?.type ?? '');
+    if (event && !/message/i.test(event)) return null;
+
+    const data = payload?.data ?? payload ?? {};
+    const message = data.message ?? data.msg ?? data ?? {};
+    const text: string =
+      message?.text?.body ??
+      (typeof message?.text === 'string' ? message.text : '') ??
+      message?.body ??
+      data?.text ??
+      '';
+    if (!text) return null;
+
+    const rawChat =
+      message?.chatId ?? data?.chatId ?? message?.from ?? data?.from ?? message?.remoteJid ?? '';
+    if (!rawChat) return null;
+
+    return {
+      waMessageId: String(message?.id?._serialized ?? message?.id ?? data?.id ?? '') || undefined,
+      waChatId: normalizeChatId(String(rawChat)),
+      contactName: data?.contactName ?? message?.pushName ?? data?.pushName,
+      text: String(text),
+      fromMe: Boolean(message?.fromMe ?? data?.fromMe ?? false),
+      timestamp: Number(message?.timestamp ?? data?.timestamp ?? Date.now()),
+    };
+  },
+};

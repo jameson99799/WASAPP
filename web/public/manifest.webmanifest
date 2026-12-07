@@ -1,0 +1,12 @@
+{
+  "name": "WA 客服台",
+  "short_name": "WA 客服台",
+  "description": "自建多账号 WhatsApp 客服系统：会话 + 翻译",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1020",
+  "theme_color": "#5b5bd6",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

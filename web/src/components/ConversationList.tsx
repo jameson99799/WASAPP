@@ -1,0 +1,112 @@
+import type { Account, Conversation } from '../types';
+import { Avatar, IconPin, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
+
+interface Props {
+  conversations: Conversation[];
+  accounts: Account[];
+  activeAccount: string;
+  activeId: string | null;
+  query: string;
+  onAccountChange: (id: string) => void;
+  onQuery: (q: string) => void;
+  onSelect: (conv: Conversation) => void;
+  onOpenSettings: () => void;
+  onSimulate: () => void;
+  canSimulate: boolean;
+}
+
+export function ConversationList(props: Props) {
+  const {
+    conversations, accounts, activeAccount, activeId, query,
+    onAccountChange, onQuery, onSelect, onOpenSettings, onSimulate, canSimulate,
+  } = props;
+
+  return (
+    <div className="list-wrap">
+      <header className="list-head">
+        <div className="list-title">
+          <h1>会话</h1>
+          <span className="brand-sub">WA 客服台</span>
+        </div>
+        <div className="list-actions">
+          {canSimulate && (
+            <button className="icon-btn" title="模拟一条客户消息（测试翻译链路）" onClick={onSimulate}>
+              <IconZap />
+            </button>
+          )}
+          <button className="icon-btn" title="设置" onClick={onOpenSettings}>
+            <IconSettings />
+          </button>
+        </div>
+      </header>
+
+      <div className="chips">
+        <button className={`chip ${activeAccount === '' ? 'on' : ''}`} onClick={() => onAccountChange('')}>
+          全部
+        </button>
+        {accounts.map((a) => (
+          <button
+            key={a.id}
+            className={`chip ${activeAccount === a.id ? 'on' : ''}`}
+            onClick={() => onAccountChange(a.id)}
+            title={`${a.name} · ${a.status}`}
+          >
+            <span className={`dot ${a.status === 'connected' ? 'dot-on' : 'dot-off'}`} />
+            {a.name}
+          </button>
+        ))}
+      </div>
+
+      <div className="search">
+        <IconSearch size={18} />
+        <input
+          placeholder="搜索联系人或消息"
+          value={query}
+          onChange={(e) => onQuery(e.target.value)}
+        />
+      </div>
+
+      <div className="conv-list">
+        {conversations.length === 0 && (
+          <div className="empty-list">
+            <p>还没有会话</p>
+            <p className="muted">连接 WhatsApp 账号或模拟一条消息开始测试</p>
+          </div>
+        )}
+        {conversations.map((c) => {
+          const last = c.lastMessage;
+          const preview = last ? last.translation || last.text : '暂无消息';
+          const isOut = last?.direction === 'out';
+          return (
+            <button
+              key={c.id}
+              className={`conv ${activeId === c.id ? 'on' : ''}`}
+              onClick={() => onSelect(c)}
+            >
+              <Avatar name={c.contact.name} size={48} />
+              <div className="conv-main">
+                <div className="conv-row">
+                  <span className="conv-name">
+                    {c.contact.name}
+                    {c.pinned && <IconPin size={13} className="pin" />}
+                  </span>
+                  <span className="conv-time">{last ? listTime(last.createdAt) : ''}</span>
+                </div>
+                <div className="conv-row">
+                  <span className={`conv-preview ${c.unread ? 'unread' : ''}`}>
+                    {isOut && <span className="out-tag">我：</span>}
+                    {preview}
+                  </span>
+                  <span className="conv-meta">
+                    {last?.translation && <span className="mini-tag">译</span>}
+                    {c.unread > 0 && <span className="badge">{c.unread > 99 ? '99+' : c.unread}</span>}
+                  </span>
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

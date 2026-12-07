@@ -1,0 +1,539 @@
+import { useEffect, useMemo, useState } from 'react';
+import { del, get, patch, post, put } from '../api';
+import type { Account, AiConfig, SettingsInfo } from '../types';
+import { LANGS } from '../types';
+import {
+  Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
+  IconRefresh, IconTrash, Sheet,
+} from './ui';
+
+interface Props {
+  accounts: Account[];
+  aiConfigs: AiConfig[];
+  settings: SettingsInfo;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+  onLogout: () => void;
+  onToast: (kind: 'ok' | 'err', text: string) => void;
+}
+
+type AiForm = {
+  name: string; url: string; apiKey: string; model: string;
+  systemPrompt: string; temperature: number; isDefault: boolean;
+};
+
+const emptyAi: AiForm = { name: '', url: '', apiKey: '', model: '', systemPrompt: '', temperature: 0.2, isDefault: false };
+
+export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, onLogout, onToast }: Props) {
+  const [tab, setTab] = useState<'ai' | 'accounts' | 'prefs'>('ai');
+
+  // AI configs
+  const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
+  const [aiForm, setAiForm] = useState<AiForm>(emptyAi);
+  const [modelsView, setModelsView] = useState<{ cfg: AiConfig; models: string[] } | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  // accounts
+  const [accEditing, setAccEditing] = useState(false);
+  const [accForm, setAccForm] = useState({ name: '', provider: 'openwa', baseUrl: '', apiKey: '', phoneNumberId: '', accessToken: '', apiVersion: 'v21.0' });
+  const [qr, setQr] = useState<{ account: Account; qrCode?: string; status: string } | null>(null);
+  const [pairPhone, setPairPhone] = useState('');
+  const [pairCode, setPairCode] = useState<string | null>(null);
+  const [pairBusy, setPairBusy] = useState(false);
+  const [formModels, setFormModels] = useState<string[]>([]);
+  const [formModelsLoading, setFormModelsLoading] = useState(false);
+  const [webhookUrls, setWebhookUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    for (const a of accounts) {
+      if (a.provider === 'openwa' && !webhookUrls[a.id]) {
+        get<{ url: string }>(`/accounts/${a.id}/webhook-url`)
+          .then((r) => setWebhookUrls((prev) => ({ ...prev, [a.id]: r.url })))
+          .catch(() => {});
+      }
+    }
+  }, [accounts]);
+
+  useEffect(() => {
+    if (!qr) return;
+    let stopped = false;
+    const tick = async () => {
+      try {
+        const r = await get<{ status: string; qrCode?: string }>(`/accounts/${qr.account.id}/qr`);
+        if (stopped) return;
+        setQr((prev) => (prev ? { ...prev, status: r.status, qrCode: r.qrCode ?? prev.qrCode } : prev));
+        if (String(r.status).includes('connected')) {
+          stopped = true;
+          onToast('ok', '账号已连接');
+          await onRefresh();
+          setQr(null);
+        }
+      } catch {
+        /* QR not ready yet */
+      }
+    };
+    const timer = setInterval(tick, 2500);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [qr?.account.id]);
+
+  function openNewAi() {
+    setAiForm(emptyAi);
+    setFormModels([]);
+    setAiEditing('new');
+  }
+
+  function openEditAi(cfg: AiConfig) {
+    setAiForm({
+      name: cfg.name, url: cfg.url, apiKey: '', model: cfg.model,
+      systemPrompt: cfg.systemPrompt, temperature: cfg.temperature, isDefault: cfg.isDefault,
+    });
+    setFormModels([]);
+    setAiEditing(cfg);
+  }
+
+  function errHint(message: string): string {
+    return /model|模型/i.test(message) ? `${message}（点「拉取模型」选择可用模型）` : message;
+  }
+
+  async function fetchFormModels() {
+    if (!aiForm.url) return onToast('err', '请先填写接口地址');
+    setFormModelsLoading(true);
+    try {
+      const r = await post<{ models: string[] }>('/ai/models', {
+        url: aiForm.url,
+        apiKey: aiForm.apiKey || undefined,
+        configId: aiEditing && aiEditing !== 'new' ? aiEditing.id : undefined,
+      });
+      setFormModels(r.models.slice(0, 200));
+      if (r.models.length === 0) onToast('err', '接口未返回模型列表，请手动填写模型名');
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setFormModelsLoading(false);
+    }
+  }
+
+  async function saveAi() {
+    if (!aiForm.name.trim()) return onToast('err', '请填写配置名称');
+    try {
+      if (aiEditing === 'new') await post('/ai-configs', aiForm);
+      else if (aiEditing) await patch(`/ai-configs/${aiEditing.id}`, aiForm);
+      setAiEditing(null);
+      await onRefresh();
+      onToast('ok', '已保存');
+    } catch (e: any) {
+      onToast('err', errHint(e.message));
+    }
+  }
+
+  async function testAi(cfg: AiConfig) {
+    onToast('ok', '正在测试连接…');
+    try {
+      const r = await post<{ ok: boolean; status?: number; latencyMs: number; sample?: string; error?: string }>(`/ai-configs/${cfg.id}/test`);
+      if (r.ok) onToast('ok', `连接正常 · ${r.latencyMs}ms${r.sample ? ` · ${r.sample}` : ''}`);
+      else onToast('err', errHint(`失败 ${r.status ?? ''}：${r.error ?? ''}`));
+    } catch (e: any) {
+      onToast('err', errHint(e.message));
+    }
+  }
+
+  async function loadModels(cfg: AiConfig) {
+    setLoadingModels(true);
+    try {
+      const r = await get<{ models: string[] }>(`/ai-configs/${cfg.id}/models`);
+      setModelsView({ cfg, models: r.models.slice(0, 200) });
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setLoadingModels(false);
+    }
+  }
+
+  async function useModel(cfg: AiConfig, model: string) {
+    try {
+      await patch(`/ai-configs/${cfg.id}`, { model });
+      setModelsView(null);
+      await onRefresh();
+      onToast('ok', `已选择 ${model}`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function makeDefault(cfg: AiConfig) {
+    await patch(`/ai-configs/${cfg.id}`, { isDefault: true });
+    await onRefresh();
+    onToast('ok', `「${cfg.name}」设为默认`);
+  }
+
+  async function removeAi(cfg: AiConfig) {
+    if (!window.confirm(`删除 AI 配置「${cfg.name}」？`)) return;
+    await del(`/ai-configs/${cfg.id}`);
+    await onRefresh();
+  }
+
+  async function saveAccount() {
+    if (!accForm.name.trim()) return onToast('err', '请填写账号名称');
+    const config: Record<string, any> =
+      accForm.provider === 'openwa'
+        ? { baseUrl: accForm.baseUrl, ...(accForm.apiKey ? { apiKey: accForm.apiKey } : {}) }
+        : accForm.provider === 'cloud'
+          ? {
+              phoneNumberId: accForm.phoneNumberId,
+              ...(accForm.accessToken ? { accessToken: accForm.accessToken } : {}),
+              apiVersion: accForm.apiVersion,
+            }
+          : {};
+    try {
+      await post('/accounts', { name: accForm.name, provider: accForm.provider, config });
+      setAccEditing(false);
+      await onRefresh();
+      onToast('ok', '账号已添加');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function connect(acc: Account) {
+    try {
+      const r = await post<{ status: string; qrCode?: string }>(`/accounts/${acc.id}/connect`);
+      if (r.qrCode) {
+        setPairCode(null);
+        setQr({ account: acc, qrCode: r.qrCode, status: r.status });
+      } else {
+        onToast('ok', `状态：${r.status}`);
+        await onRefresh();
+      }
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function requestPairCode() {
+    if (!qr) return;
+    setPairBusy(true);
+    try {
+      const r = await post<{ pairingCode: string; status: string }>(`/accounts/${qr.account.id}/pairing-code`, {
+        phoneNumber: pairPhone,
+      });
+      setPairCode(r.pairingCode);
+      setQr({ ...qr, status: r.status });
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setPairBusy(false);
+    }
+  }
+
+  async function removeAccount(acc: Account) {
+    if (!window.confirm(`删除账号「${acc.name}」及其会话数据？`)) return;
+    await del(`/accounts/${acc.id}`);
+    await onRefresh();
+  }
+
+  async function updatePrefs(patchBody: Partial<SettingsInfo>) {
+    try {
+      await put('/settings', patchBody);
+      await onRefresh();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  const providerLabel = useMemo(
+    () => ({ mock: '演示', openwa: 'OpenWA', cloud: '官方 API' } as Record<string, string>),
+    [],
+  );
+
+  return (
+    <div className="settings-page">
+      <header className="settings-head">
+        <button className="icon-btn" onClick={onClose} aria-label="返回">←</button>
+        <h2>设置</h2>
+        <span className="settings-spacer" />
+        <button className="icon-btn" title="退出登录" onClick={onLogout}>
+          <IconLogout />
+        </button>
+      </header>
+
+      <nav className="settings-tabs">
+        <button className={tab === 'ai' ? 'on' : ''} onClick={() => setTab('ai')}>
+          <IconBot size={16} /> AI 翻译
+        </button>
+        <button className={tab === 'accounts' ? 'on' : ''} onClick={() => setTab('accounts')}>
+          <IconGlobe size={16} /> 账号
+        </button>
+        <button className={tab === 'prefs' ? 'on' : ''} onClick={() => setTab('prefs')}>
+          <IconRefresh size={16} /> 偏好
+        </button>
+      </nav>
+
+      <div className="settings-body">
+        {tab === 'ai' && (
+          <>
+            <div className="section-head">
+              <h4>翻译接口（OpenAI 兼容）</h4>
+              <button className="icon-btn" onClick={openNewAi} title="新增接口"><IconPlus /></button>
+            </div>
+            {aiConfigs.length === 0 && <p className="muted">还没有配置。添加你自己的 AI 接口后即可翻译。</p>}
+            {aiConfigs.map((cfg) => (
+              <div key={cfg.id} className="settings-card">
+                <div className="card-head">
+                  <div className="card-title">
+                    <strong>{cfg.name}</strong>
+                    {cfg.isDefault && <span className="badge-soft">默认</span>}
+                  </div>
+                  <div className="card-actions">
+                    <button className="btn-mini" onClick={() => testAi(cfg)}>测试</button>
+                    <button className="btn-mini" disabled={loadingModels} onClick={() => loadModels(cfg)}>模型</button>
+                    {!cfg.isDefault && <button className="btn-mini" onClick={() => makeDefault(cfg)}>设为默认</button>}
+                    <button className="icon-btn" onClick={() => openEditAi(cfg)}><IconEdit size={16} /></button>
+                    <button className="icon-btn" onClick={() => removeAi(cfg)}><IconTrash size={16} /></button>
+                  </div>
+                </div>
+                <div className="kv"><span>接口</span><code>{cfg.url || '未填写'}</code></div>
+                <div className="kv"><span>模型</span><code>{cfg.model || '未填写'}</code></div>
+                <div className="kv"><span>密钥</span><code>{cfg.hasKey ? cfg.keyHint : '未填写'}</code></div>
+              </div>
+            ))}
+          </>
+        )}
+
+        {tab === 'accounts' && (
+          <>
+            <div className="section-head">
+              <h4>WhatsApp 账号</h4>
+              <button className="icon-btn" onClick={() => setAccEditing(true)} title="新增账号"><IconPlus /></button>
+            </div>
+            <div className="notice">
+              OpenWA 基于非官方协议，违反 WhatsApp 服务条款，存在封号风险；建议先用小号测试。正式商用请切换官方 Cloud API。
+            </div>
+            {accounts.map((acc) => (
+              <div key={acc.id} className="settings-card">
+                <div className="card-head">
+                  <div className="card-title">
+                    <span className={`dot ${acc.status === 'connected' ? 'dot-on' : 'dot-off'}`} />
+                    <strong>{acc.name}</strong>
+                    <span className="badge-soft">{providerLabel[acc.provider] ?? acc.provider}</span>
+                  </div>
+                  <div className="card-actions">
+                    <button className="btn-mini" onClick={() => connect(acc)}>
+                      <IconQr size={14} /> 连接
+                    </button>
+                    <button className="icon-btn" onClick={() => removeAccount(acc)}><IconTrash size={16} /></button>
+                  </div>
+                </div>
+                {acc.provider === 'openwa' && (
+                  <>
+                    <div className="kv"><span>Base URL</span><code>{acc.config.baseUrl || '未填写'}</code></div>
+                    <div className="kv"><span>会话</span><code>{acc.config.sessionId || '未创建'}</code></div>
+                    <div className="kv">
+                      <span>Webhook</span>
+                      <code>{webhookUrls[acc.id] || '…'}</code>
+                      {webhookUrls[acc.id] && (
+                        <button
+                          className="icon-btn"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(webhookUrls[acc.id]).catch(() => {});
+                            onToast('ok', 'Webhook 地址已复制');
+                          }}
+                        >
+                          <IconCopy size={15} />
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+                {acc.provider === 'cloud' && (
+                  <div className="kv"><span>Phone Number ID</span><code>{acc.config.phoneNumberId || '未填写'}</code></div>
+                )}
+                <div className="kv"><span>状态</span><code>{acc.status}</code></div>
+              </div>
+            ))}
+          </>
+        )}
+
+        {tab === 'prefs' && (
+          <>
+            <div className="settings-card">
+              <div className="kv"><span>默认译文语言</span>
+                <select
+                  className="input input-inline"
+                  value={settings.defaultLang}
+                  onChange={(e) => updatePrefs({ defaultLang: e.target.value })}
+                >
+                  {LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+                </select>
+              </div>
+              <div className="kv"><span>收到消息自动翻译</span>
+                <button
+                  className={`switch ${settings.autoTranslateInbound ? 'on' : ''}`}
+                  onClick={() => updatePrefs({ autoTranslateInbound: !settings.autoTranslateInbound })}
+                >
+                  <span />
+                </button>
+              </div>
+            </div>
+            <div className="settings-card">
+              <div className="kv"><span>服务端地址</span><code>{settings.publicBaseUrl || '未设置 PUBLIC_BASE_URL'}</code></div>
+              <div className="kv"><span>数据位置</span><code>server/data/wa-crm.db</code></div>
+            </div>
+            <p className="muted center">WA 客服台 v0.1 · 自建部署</p>
+          </>
+        )}
+      </div>
+
+      {/* AI 配置表单 */}
+      <Sheet open={aiEditing !== null} title={aiEditing === 'new' ? '新增 AI 接口' : '编辑 AI 接口'} onClose={() => setAiEditing(null)}>
+        <div className="form">
+          <Field label="名称">
+            <input className="input" value={aiForm.name} onChange={(e) => setAiForm({ ...aiForm, name: e.target.value })} placeholder="例如：我的中转站 / DeepSeek" />
+          </Field>
+          <Field label="接口地址" hint="可填 https://api.xxx.com/v1 或完整 /chat/completions">
+            <input className="input" value={aiForm.url} onChange={(e) => setAiForm({ ...aiForm, url: e.target.value })} placeholder="https://api.xxx.com/v1" />
+          </Field>
+          <Field label="API Key" hint={aiEditing !== 'new' ? '留空表示不修改' : undefined}>
+            <input className="input" type="password" value={aiForm.apiKey} onChange={(e) => setAiForm({ ...aiForm, apiKey: e.target.value })} placeholder="sk-..." />
+          </Field>
+          <Field label="模型" hint="填接口返回的模型 ID；不确定就点「拉取模型」">
+            <div className="model-pick-row">
+              <input className="input" value={aiForm.model} onChange={(e) => setAiForm({ ...aiForm, model: e.target.value })} placeholder="例如 gpt-4o-mini / deepseek-chat" />
+              <button type="button" className="btn-mini" disabled={formModelsLoading} onClick={fetchFormModels}>
+                {formModelsLoading ? '拉取中…' : '拉取模型'}
+              </button>
+            </div>
+            {formModels.length > 0 && (
+              <div className="model-grid form-model-grid">
+                {formModels.map((m) => (
+                  <button
+                    type="button"
+                    key={m}
+                    className={`model-chip ${aiForm.model === m ? 'on' : ''}`}
+                    onClick={() => setAiForm({ ...aiForm, model: m })}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            )}
+          </Field>
+          <Field label="系统提示词（可选）" hint="留空使用内置翻译提示词；${to} 会替换成目标语言">
+            <textarea className="input textarea" rows={4} value={aiForm.systemPrompt} onChange={(e) => setAiForm({ ...aiForm, systemPrompt: e.target.value })} />
+          </Field>
+          <Field label="温度">
+            <input className="input" type="number" step="0.1" min="0" max="2" value={aiForm.temperature} onChange={(e) => setAiForm({ ...aiForm, temperature: Number(e.target.value) })} />
+          </Field>
+          <label className="check">
+            <input type="checkbox" checked={aiForm.isDefault} onChange={(e) => setAiForm({ ...aiForm, isDefault: e.target.checked })} />
+            设为默认翻译引擎
+          </label>
+          <button className="btn btn-primary btn-block" onClick={saveAi}>保存</button>
+        </div>
+      </Sheet>
+
+      {/* 模型列表 */}
+      <Sheet open={modelsView !== null} title="选择模型" onClose={() => setModelsView(null)} tall>
+        {modelsView && (
+          <div className="model-grid">
+            {modelsView.models.length === 0 && <p className="muted">接口没有返回模型列表，请手动填写模型名</p>}
+            {modelsView.models.map((m) => (
+              <button key={m} className={`model-chip ${modelsView.cfg.model === m ? 'on' : ''}`} onClick={() => useModel(modelsView.cfg, m)}>
+                {m}
+              </button>
+            ))}
+          </div>
+        )}
+      </Sheet>
+
+      {/* 新增账号 */}
+      <Sheet open={accEditing} title="新增账号" onClose={() => setAccEditing(false)}>
+        <div className="form">
+          <Field label="账号名称">
+            <input className="input" value={accForm.name} onChange={(e) => setAccForm({ ...accForm, name: e.target.value })} placeholder="例如：主号 / 售后号" />
+          </Field>
+          <Field label="类型">
+            <select className="input" value={accForm.provider} onChange={(e) => setAccForm({ ...accForm, provider: e.target.value })}>
+              <option value="openwa">OpenWA 网关（扫码）</option>
+              <option value="cloud">官方 Cloud API</option>
+              <option value="mock">演示（Mock）</option>
+            </select>
+          </Field>
+          {accForm.provider === 'openwa' && (
+            <>
+              <Field label="OpenWA Base URL">
+                <input className="input" value={accForm.baseUrl} onChange={(e) => setAccForm({ ...accForm, baseUrl: e.target.value })} placeholder="http://服务器IP:2785/api" />
+              </Field>
+              <Field label="OpenWA API Key">
+                <input className="input" type="password" value={accForm.apiKey} onChange={(e) => setAccForm({ ...accForm, apiKey: e.target.value })} />
+              </Field>
+            </>
+          )}
+          {accForm.provider === 'cloud' && (
+            <>
+              <Field label="Phone Number ID">
+                <input className="input" value={accForm.phoneNumberId} onChange={(e) => setAccForm({ ...accForm, phoneNumberId: e.target.value })} />
+              </Field>
+              <Field label="Access Token">
+                <input className="input" type="password" value={accForm.accessToken} onChange={(e) => setAccForm({ ...accForm, accessToken: e.target.value })} />
+              </Field>
+              <Field label="API 版本">
+                <input className="input" value={accForm.apiVersion} onChange={(e) => setAccForm({ ...accForm, apiVersion: e.target.value })} />
+              </Field>
+            </>
+          )}
+          <button className="btn btn-primary btn-block" onClick={saveAccount}>添加</button>
+        </div>
+      </Sheet>
+
+      {/* 扫码 */}
+      <Sheet open={qr !== null} title="扫码连接 WhatsApp" onClose={() => setQr(null)}>
+        {qr && (
+          <div className="qr-box">
+            {qr.qrCode ? (
+              <img src={qr.qrCode} alt="WhatsApp QR" />
+            ) : (
+              <div className="qr-placeholder"><IconQr size={64} /><span>正在生成二维码…</span></div>
+            )}
+            <p className="muted">手机 WhatsApp → 设置 → 关联设备 → 关联新设备</p>
+            <p className="kv"><span>状态</span><code>{qr.status}</code></p>
+            <div className="pair-box">
+              <div className="pair-head">同一台手机？用手机号配对</div>
+              <div className="pair-row">
+                <input
+                  className="input"
+                  inputMode="tel"
+                  placeholder="8613800000000（国家码+号码）"
+                  value={pairPhone}
+                  onChange={(e) => setPairPhone(e.target.value)}
+                />
+                <button className="btn btn-ghost" disabled={pairBusy || !pairPhone.trim()} onClick={requestPairCode}>
+                  {pairBusy ? '获取中…' : '获取配对码'}
+                </button>
+              </div>
+              {pairCode && (
+                <div className="pair-code">
+                  <strong>{pairCode}</strong>
+                  <p>WhatsApp → 设置 → 关联设备 → 用手机号关联 → 输入此码</p>
+                </div>
+              )}
+              <p className="field-hint">二维码需要另一台设备来扫；App 和 WhatsApp 在同一台手机时，用配对码更方便。</p>
+            </div>
+            <button
+              className="btn btn-ghost btn-block"
+              onClick={async () => {
+                try {
+                  const r = await post<{ status: string; qrCode?: string }>(`/accounts/${qr.account.id}/connect`);
+                  setQr({ ...qr, qrCode: r.qrCode ?? qr.qrCode, status: r.status });
+                } catch (e: any) {
+                  onToast('err', e.message);
+                }
+              }}
+            >
+              刷新二维码
+            </button>
+          </div>
+        )}
+      </Sheet>
+    </div>
+  );
+}

@@ -1,0 +1,427 @@
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { getDb, uid } from './db.js';
+import { checkAccessKey, issueToken } from './auth.js';
+import {
+  accountPairingCode,
+  accountQr,
+  accountRow,
+  connectAccount,
+  conversationDto,
+  createAccount,
+  deleteAccount,
+  getSetting,
+  ingest,
+  listAccounts,
+  listConversations,
+  listMessages,
+  sendMessage,
+  toProviderAccount,
+  updateAccountConfig,
+} from './service.js';
+import { providerFor } from './providers/index.js';
+import { listConfigs, listModels, testConfig, translateText } from './translation.js';
+import type { AiConfigRow, TemplateRow } from './types.js';
+import { config } from './config.js';
+
+function fail(reply: FastifyReply, error: any) {
+  return reply.code(error?.code === 'NO_AI_CONFIG' ? 409 : 400).send({
+    error: error?.message ?? String(error),
+    code: error?.code,
+  });
+}
+
+function aiDto(row: AiConfigRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    model: row.model,
+    systemPrompt: row.system_prompt,
+    temperature: row.temperature,
+    isDefault: Boolean(row.is_default),
+    hasKey: Boolean(row.api_key),
+    keyHint: row.api_key ? `••••${row.api_key.slice(-4)}` : '',
+  };
+}
+
+export async function registerRoutes(app: FastifyInstance): Promise<void> {
+  // ---------- auth ----------
+  app.post('/api/auth/login', async (req, reply) => {
+    const body = (req.body ?? {}) as any;
+    if (!checkAccessKey(String(body.key ?? ''))) {
+      return reply.code(401).send({ error: '访问密钥不正确' });
+    }
+    return { token: issueToken() };
+  });
+
+  app.get('/api/me', async () => ({ ok: true }));
+
+  app.get('/api/overview', async () => {
+    const db = getDb();
+    const accounts = (db.prepare('SELECT COUNT(*) AS n FROM accounts').get() as any).n;
+    const conversations = (db.prepare('SELECT COUNT(*) AS n FROM conversations').get() as any).n;
+    const unread = (db.prepare('SELECT COALESCE(SUM(unread),0) AS n FROM conversations').get() as any).n;
+    return { accounts, conversations, unread };
+  });
+
+  // ---------- accounts ----------
+  app.get('/api/accounts', async () => listAccounts());
+
+  app.post('/api/accounts', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      if (!body.name) return reply.code(400).send({ error: '缺少账号名称' });
+      const provider = ['mock', 'openwa', 'cloud'].includes(body.provider) ? body.provider : 'mock';
+      const row = createAccount({ name: String(body.name), provider, config: body.config ?? {} });
+      return aiSafeAccount(row);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/connect', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const result = await connectAccount(id);
+      return result;
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/accounts/:id/qr', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      return await accountQr(id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/pairing-code', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const body = (req.body ?? {}) as any;
+      if (!body.phoneNumber) return reply.code(400).send({ error: '缺少 phoneNumber' });
+      return await accountPairingCode(id, String(body.phoneNumber));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/accounts/:id', async (req) => {
+    const { id } = req.params as any;
+    deleteAccount(id);
+    return { ok: true };
+  });
+
+  app.patch('/api/accounts/:id', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const body = (req.body ?? {}) as any;
+      if (body.name) getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(String(body.name), id);
+      if (body.config) updateAccountConfig(id, body.config);
+      return aiSafeAccount(accountRow(id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- conversations ----------
+  app.get('/api/conversations', async (req) => {
+    const { accountId } = req.query as any;
+    return listConversations(accountId || undefined);
+  });
+
+  app.get('/api/conversations/:id', async (req, reply) => {
+    const { id } = req.params as any;
+    const dto = conversationDto(id);
+    if (!dto) return reply.code(404).send({ error: '会话不存在' });
+    return dto;
+  });
+
+  app.get('/api/conversations/:id/messages', async (req) => {
+    const { id } = req.params as any;
+    const { limit } = req.query as any;
+    return listMessages(id, Math.min(Number(limit) || 200, 500));
+  });
+
+  app.post('/api/conversations/:id/messages', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const dto = conversationDto(id);
+      if (!dto) return reply.code(404).send({ error: '会话不存在' });
+      const body = (req.body ?? {}) as any;
+      if (!body.text?.trim()) return reply.code(400).send({ error: '消息不能为空' });
+      const message = await sendMessage(dto.accountId, id, String(body.text), {
+        translate: Boolean(body.translate),
+        targetLang: body.targetLang,
+      });
+      return message;
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.patch('/api/conversations/:id', async (req, reply) => {
+    const { id } = req.params as any;
+    const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any;
+    if (!conv) return reply.code(404).send({ error: '会话不存在' });
+    const body = (req.body ?? {}) as any;
+    if (typeof body.pinned === 'boolean') {
+      getDb().prepare('UPDATE conversations SET pinned = ? WHERE id = ?').run(body.pinned ? 1 : 0, id);
+    }
+    if (typeof body.unread === 'number') {
+      getDb().prepare('UPDATE conversations SET unread = ? WHERE id = ?').run(Math.max(0, body.unread), id);
+    }
+    if (typeof body.targetLang === 'string' && body.targetLang) {
+      getDb().prepare('UPDATE conversations SET target_lang = ? WHERE id = ?').run(body.targetLang, id);
+    }
+    if (typeof body.language === 'string' && body.language) {
+      getDb().prepare('UPDATE contacts SET language = ? WHERE id = ?').run(body.language, conv.contact_id);
+    }
+    return conversationDto(id);
+  });
+
+  // ---------- translate ----------
+  app.post('/api/translate', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      if (!body.text?.trim()) return reply.code(400).send({ error: '文本不能为空' });
+      if (!body.target) return reply.code(400).send({ error: '缺少目标语言' });
+      return await translateText({ text: String(body.text), target: String(body.target), configId: body.configId });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- AI configs ----------
+  app.get('/api/ai-configs', async () => listConfigs().map(aiDto));
+
+  app.post('/api/ai-configs', async (req, reply) => {
+    const body = (req.body ?? {}) as any;
+    if (!body.name) return reply.code(400).send({ error: '缺少配置名称' });
+    const id = uid('ai');
+    const db = getDb();
+    if (body.isDefault) db.prepare('UPDATE ai_configs SET is_default = 0').run();
+    db.prepare(
+      'INSERT INTO ai_configs (id, name, url, api_key, model, system_prompt, temperature, is_default, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+    ).run(
+      id,
+      String(body.name),
+      String(body.url ?? ''),
+      String(body.apiKey ?? ''),
+      String(body.model ?? ''),
+      String(body.systemPrompt ?? ''),
+      Number(body.temperature ?? 0.2),
+      body.isDefault ? 1 : 0,
+      Date.now(),
+    );
+    return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow);
+  });
+
+  app.patch('/api/ai-configs/:id', async (req, reply) => {
+    const { id } = req.params as any;
+    const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
+    if (!row) return reply.code(404).send({ error: '配置不存在' });
+    const body = (req.body ?? {}) as any;
+    const db = getDb();
+    if (body.isDefault) db.prepare('UPDATE ai_configs SET is_default = 0').run();
+    // Empty key means "keep the saved one" (the form shows a masked placeholder).
+    const apiKey =
+      typeof body.apiKey === 'string' && body.apiKey.trim() && !body.apiKey.startsWith('••••')
+        ? body.apiKey.trim()
+        : row.api_key;
+    db.prepare(
+      'UPDATE ai_configs SET name = ?, url = ?, api_key = ?, model = ?, system_prompt = ?, temperature = ?, is_default = ? WHERE id = ?',
+    ).run(
+      body.name ?? row.name,
+      body.url ?? row.url,
+      apiKey,
+      body.model ?? row.model,
+      body.systemPrompt ?? row.system_prompt,
+      body.temperature ?? row.temperature,
+      body.isDefault === undefined ? row.is_default : body.isDefault ? 1 : 0,
+      id,
+    );
+    return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow);
+  });
+
+  app.delete('/api/ai-configs/:id', async (req) => {
+    const { id } = req.params as any;
+    getDb().prepare('DELETE FROM ai_configs WHERE id = ?').run(id);
+    return { ok: true };
+  });
+
+  app.post('/api/ai-configs/:id/test', async (req, reply) => {
+    const { id } = req.params as any;
+    const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
+    if (!row) return reply.code(404).send({ error: '配置不存在' });
+    return testConfig(row);
+  });
+
+  app.get('/api/ai-configs/:id/models', async (req, reply) => {
+    const { id } = req.params as any;
+    const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
+    if (!row) return reply.code(404).send({ error: '配置不存在' });
+    try {
+      return { models: await listModels({ url: row.url, api_key: row.api_key }) };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // Fetch models for config values that are not saved yet (used by the config form).
+  app.post('/api/ai/models', async (req, reply) => {
+    const body = (req.body ?? {}) as any;
+    let url = String(body.url ?? '');
+    let apiKey = String(body.apiKey ?? '');
+    if (body.configId) {
+      const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(String(body.configId)) as unknown as AiConfigRow | undefined;
+      if (row) {
+        url = url || row.url;
+        apiKey = apiKey || row.api_key;
+      }
+    }
+    if (!url) return reply.code(400).send({ error: '请先填写接口地址' });
+    try {
+      return { models: await listModels({ url, api_key: apiKey }) };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- templates ----------
+  app.get('/api/templates', async () => {
+    return getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all() as unknown as TemplateRow[];
+  });
+
+  app.post('/api/templates', async (req, reply) => {
+    const body = (req.body ?? {}) as any;
+    if (!body.title || !body.body) return reply.code(400).send({ error: '标题和内容不能为空' });
+    const id = uid('tpl');
+    getDb()
+      .prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)')
+      .run(id, String(body.title), String(body.body), String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
+    return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+  });
+
+  app.patch('/api/templates/:id', async (req, reply) => {
+    const { id } = req.params as any;
+    const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id) as any;
+    if (!row) return reply.code(404).send({ error: '话术不存在' });
+    const body = (req.body ?? {}) as any;
+    getDb()
+      .prepare('UPDATE templates SET title = ?, body = ?, category = ?, lang = ?, sort = ? WHERE id = ?')
+      .run(
+        body.title ?? row.title,
+        body.body ?? row.body,
+        body.category ?? row.category,
+        body.lang ?? row.lang,
+        body.sort ?? row.sort,
+        id,
+      );
+    return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+  });
+
+  app.delete('/api/templates/:id', async (req) => {
+    const { id } = req.params as any;
+    getDb().prepare('DELETE FROM templates WHERE id = ?').run(id);
+    return { ok: true };
+  });
+
+  // ---------- settings ----------
+  app.get('/api/settings', async () => ({
+    defaultLang: getSetting('default_lang', 'zh'),
+    autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+    publicBaseUrl: config.publicBaseUrl,
+  }));
+
+  app.put('/api/settings', async (req) => {
+    const body = (req.body ?? {}) as any;
+    const db = getDb();
+    if (typeof body.defaultLang === 'string' && body.defaultLang) {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('default_lang', body.defaultLang);
+    }
+    if (typeof body.autoTranslateInbound === 'boolean') {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(
+        'auto_translate_inbound',
+        body.autoTranslateInbound ? '1' : '0',
+      );
+    }
+    return {
+      defaultLang: getSetting('default_lang', 'zh'),
+      autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+      publicBaseUrl: config.publicBaseUrl,
+    };
+  });
+
+  app.get('/api/accounts/:id/webhook-url', async (req) => {
+    const { id } = req.params as any;
+    const base = config.publicBaseUrl || 'https://<你的域名>';
+    const secret = config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : '';
+    return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
+  });
+
+  // ---------- webhooks (public) ----------
+  app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
+    const { provider, accountId } = req.params as any;
+    const account = accountRow(accountId);
+    if (!account) return reply.code(404).send({ error: 'account not found' });
+    const pa = toProviderAccount(account);
+    if (config.webhookSecret) {
+      const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
+      if (got !== config.webhookSecret) return reply.code(401).send({ error: 'invalid webhook secret' });
+    }
+    try {
+      const impl = await providerFor(pa);
+      const event = impl.parseWebhook(pa, req.body);
+      if (!event) return { ok: true, ignored: true };
+      const message = ingest(accountId, event);
+      return { ok: true, messageId: message?.id ?? null };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- dev / demo ----------
+  app.post('/api/dev/simulate', async (req, reply) => {
+    const body = (req.body ?? {}) as any;
+    const accounts = listAccounts();
+    const accountId =
+      body.accountId || accounts.find((a) => a.provider === 'mock')?.id || accounts[0]?.id;
+    if (!accountId) return reply.code(400).send({ error: '没有可用账号' });
+    const message = ingest(accountId, {
+      waMessageId: `sim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      waChatId: String(body.waChatId ?? '5511987654321@c.us'),
+      contactName: body.contactName ?? 'Ana Souza',
+      text: String(body.text ?? 'Olá! Qual o preço do produto?'),
+      fromMe: false,
+      timestamp: Date.now(),
+    });
+    return { ok: true, messageId: message?.id ?? null };
+  });
+
+  // ---------- health ----------
+  app.get('/health', async () => ({ ok: true, ts: Date.now() }));
+}
+
+function aiSafeAccount(row: any) {
+  if (!row) return null;
+  const pa = toProviderAccount(row);
+  return {
+    id: row.id,
+    name: row.name,
+    provider: row.provider,
+    status: row.status,
+    config: {
+      baseUrl: pa.config.baseUrl ?? '',
+      sessionId: pa.config.sessionId ?? '',
+      phoneNumberId: pa.config.phoneNumberId ?? '',
+      apiVersion: pa.config.apiVersion ?? '',
+      hasApiKey: Boolean(pa.config.apiKey),
+      hasAccessToken: Boolean(pa.config.accessToken),
+      hasWebhookSecret: Boolean(pa.config.webhookSecret),
+    },
+  };
+}

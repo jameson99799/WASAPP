@@ -1,0 +1,169 @@
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+import { config } from './config.js';
+
+let instance: DatabaseSync | null = null;
+
+const SCHEMA = `
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'mock',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'disconnected',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contacts (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  wa_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  language TEXT NOT NULL DEFAULT 'en',
+  avatar TEXT,
+  UNIQUE(account_id, wa_id)
+);
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  contact_id TEXT NOT NULL,
+  wa_chat_id TEXT NOT NULL,
+  target_lang TEXT NOT NULL DEFAULT 'zh',
+  unread INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  last_message_at INTEGER NOT NULL,
+  UNIQUE(account_id, wa_chat_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  wa_message_id TEXT,
+  direction TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'text',
+  text TEXT NOT NULL,
+  translation TEXT,
+  translated_lang TEXT,
+  status TEXT NOT NULL DEFAULT 'sent',
+  created_at INTEGER NOT NULL,
+  raw TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_wa ON messages(account_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS ai_configs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
+  api_key TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  system_prompt TEXT NOT NULL DEFAULT '',
+  temperature REAL NOT NULL DEFAULT 0.2,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS templates (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '通用',
+  lang TEXT NOT NULL DEFAULT 'zh',
+  sort INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS translate_cache (
+  key TEXT PRIMARY KEY,
+  translated TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`;
+
+export function getDb(): DatabaseSync {
+  if (instance) return instance;
+  const db = new DatabaseSync(path.join(config.dataDir, 'wa-crm.db'));
+  db.exec(SCHEMA);
+  instance = db;
+  seedIfEmpty(db);
+  return db;
+}
+
+function seedIfEmpty(db: DatabaseSync): void {
+  const row = db.prepare('SELECT COUNT(*) AS n FROM accounts').get() as { n: number };
+  if (row.n > 0) return;
+
+  const now = Date.now();
+  const ins = (sql: string, ...params: any[]) => db.prepare(sql).run(...params);
+
+  ins(
+    'INSERT INTO accounts (id, name, provider, config_json, status, created_at) VALUES (?,?,?,?,?,?)',
+    'acc-demo', '演示账号', 'mock', '{}', 'connected', now,
+  );
+
+  const contacts: [string, string, string, string][] = [
+    ['ct-ana', '5511987654321', 'Ana Souza', 'pt'],
+    ['ct-mike', '14155550123', 'Mike Brown', 'en'],
+    ['ct-lukas', '4915112345678', 'Lukas Weber', 'de'],
+    ['ct-rina', '6281234567890', 'Rina Putri', 'id'],
+  ];
+  for (const [id, wa, name, lang] of contacts) {
+    ins(
+      'INSERT INTO contacts (id, account_id, wa_id, name, language, avatar) VALUES (?,?,?,?,?,NULL)',
+      id, 'acc-demo', wa, name, lang,
+    );
+  }
+
+  const convs: [string, string, string, number, number, number][] = [
+    ['conv-ana', 'ct-ana', '5511987654321@c.us', 1, 0, now - 4 * 60 * 1000],
+    ['conv-mike', 'ct-mike', '14155550123@c.us', 0, 1, now - 42 * 60 * 1000],
+    ['conv-lukas', 'ct-lukas', '4915112345678@c.us', 2, 0, now - 3 * 3600 * 1000],
+    ['conv-rina', 'ct-rina', '6281234567890@c.us', 0, 0, now - 26 * 3600 * 1000],
+  ];
+  for (const [id, ct, waChat, unread, pinned, lastAt] of convs) {
+    ins(
+      'INSERT INTO conversations (id, account_id, contact_id, wa_chat_id, target_lang, unread, pinned, last_message_at) VALUES (?,?,?,?,?,?,?,?)',
+      id, 'acc-demo', ct, waChat, 'zh', unread, pinned, lastAt,
+    );
+  }
+
+  const msgs: [string, string, string, string, string | null, number, number][] = [
+    ['m-a1', 'conv-ana', 'in', 'Olá! Vocês têm o produto em estoque?', '您好！你们这个产品有现货吗？', now - 18 * 60 * 1000, 1],
+    ['m-a2', 'conv-ana', 'out', 'Temos sim, quantas unidades você precisa?', '有的，您需要多少件？', now - 12 * 60 * 1000, 1],
+    ['m-a3', 'conv-ana', 'in', 'Preciso de 200 unidades. Qual o prazo de entrega?', '我需要 200 件，交货期多久？', now - 4 * 60 * 1000, 0],
+    ['m-b1', 'conv-mike', 'in', "Hi, what's the lead time for 500 units?", '你好，500 件的交货期是多久？', now - 55 * 60 * 1000, 1],
+    ['m-b2', 'conv-mike', 'out', 'About 15 working days after deposit.', '定金后约 15 个工作日。', now - 42 * 60 * 1000, 1],
+    ['m-c1', 'conv-lukas', 'in', 'Wie viel kostet der Versand nach Deutschland?', '发到德国的运费是多少？', now - 4 * 3600 * 1000, 1],
+    ['m-c2', 'conv-lukas', 'in', 'Und wie lange dauert die Lieferung?', '那交货要多久？', now - 3 * 3600 * 1000, 0],
+    ['m-d1', 'conv-rina', 'in', 'Apakah bisa dikirim ke Jakarta minggu ini?', '这周能发到雅加达吗？', now - 26 * 3600 * 1000, 1],
+  ];
+  for (const [id, convId, dir, text, translation, at, read] of msgs) {
+    ins(
+      'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)',
+      id, convId, 'acc-demo', null, dir, 'text', text, translation, translation ? 'zh' : null,
+      read ? 'read' : 'delivered', at,
+    );
+  }
+
+  const templates: [string, string, string, string][] = [
+    ['t1', '问候开场', '您好！我是 {公司} 的 {名字}，很高兴为您服务。请问有什么可以帮您？', '通用'],
+    ['t2', '报价回复', '感谢咨询！该产品单价 {价格}，起订量 {数量}，交货期约 {天数} 个工作日。', '销售'],
+    ['t3', '催单跟进', '您好，跟进一下之前的订单，您这边考虑得怎么样了？有任何问题随时告诉我。', '跟进'],
+    ['t4', '物流告知', '您的订单已发货，运单号 {单号}，预计 {天数} 天送达，请留意查收。', '售后'],
+  ];
+  let sort = 10;
+  for (const [id, title, body, cat] of templates) {
+    ins(
+      'INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)',
+      id, title, body, cat, 'zh', sort,
+    );
+    sort += 10;
+  }
+
+  ins('INSERT INTO settings (key, value) VALUES (?,?)', 'default_lang', 'zh');
+  ins('INSERT INTO settings (key, value) VALUES (?,?)', 'auto_translate_inbound', '1');
+}
+
+export function uid(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID()}`;
+}

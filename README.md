@@ -1,0 +1,200 @@
+# WA 客服台（wa-crm）
+
+自建的多账号 WhatsApp 客服系统：**会话 + 翻译 + 多账号**。服务端跑在你自己的服务器上，手机端是同一套 Web UI（可直接装 APK、也可加桌面当 PWA）。
+
+- 后端：Node 24 + Fastify + SQLite（`node:sqlite`，无原生依赖）
+- 前端：React + Vite，移动优先，深色模式自适应
+- WhatsApp 连接：OpenWA（可插拔 provider，官方 Cloud API 适配层已预留）
+- 翻译：任意 OpenAI 兼容接口（自定义 URL / Key / 模型 / 提示词），服务端翻译 + 缓存
+
+## 界面预览
+
+| 会话列表 | 聊天（原文 + 译文） |
+|---|---|
+| ![](docs/screenshots/list-mobile.png) | ![](docs/screenshots/chat-mobile.png) |
+
+| 话术模板 | 账号管理 |
+|---|---|
+| ![](docs/screenshots/templates-mobile.png) | ![](docs/screenshots/settings-accounts.png) |
+
+| 扫码 / 手机号配对 |
+|---|
+| ![](docs/screenshots/openwa-connect.png) |
+
+## 功能
+
+- **多账号**：新增多个 WhatsApp 账号，顶部 chip 切换，会话按账号隔离
+- **会话工作台**：未读、置顶、搜索、实时推送（WebSocket）
+- **双向翻译**：收到消息自动译成你的语言；草稿一键译成客户语言（发送前可预览）
+- **多引擎**：每个 AI 接口可单独配置、测连通、拉模型列表、设默认
+- **话术**：分类管理、复制、一键插入输入框
+- **演示模式**：内置 mock 账号和四个多语言会话，无需真实 WhatsApp 即可测 UI/翻译
+- **二维码登录**：OpenWA 账号点「连接」直接显示二维码并轮询状态
+
+## 项目结构
+
+```
+wa-crm/
+├── server/              Fastify + SQLite API、翻译服务、provider 适配层
+│   └── src/providers/   mock / openwa / cloud(官方 API)
+├── web/                 React 前端（Capacitor Android 工程在 web/android）
+├── scripts/             dev.ps1 / mock-ai.mjs / smoke-test.mjs / add-demo-config.mjs
+├── docs/DESIGN.md       设计文档
+├── docker-compose.yml
+├── Dockerfile
+└── wa-crm-debug.apk     已构建好的测试 APK（debug 签名）
+```
+
+## 快速开始（开发）
+
+```powershell
+.\scripts\dev.ps1
+# 等价于分别启动：
+#   cd server; npm install; npm run dev     -> http://localhost:8787
+#   cd web;    npm install; npm run dev     -> http://localhost:5173
+```
+
+默认访问密钥 `dev-key`（`server/.env` 的 `ACCESS_KEY`）。打开 `http://localhost:5173`，输入密钥即进入演示账号。
+
+## 手机端
+
+### 直接安装现成 APK
+
+`wa-crm-debug.apk`（项目根目录，debug 签名，约 3.9 MB）。安装后：
+
+1. 登录页点「服务器地址」，填 `http://<服务器IP>:8787`（同一局域网），访问密钥 `dev-key`
+2. 想公开发布请用 Android Studio 生成 release 签名包，并把服务器换成 HTTPS
+
+### 自己构建
+
+```powershell
+cd web
+npm install
+npm run build
+npx cap sync android
+cd android
+$env:JAVA_HOME='<JDK 17+>' 
+.\gradlew.bat assembleDebug
+# 产物: web/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+构建注意事项（本项目已处理）：
+- 项目路径含中文时，`web/android/gradle.properties` 需要 `android.overridePathCheck=true`
+- 本机 Gradle 8.2 不支持 JDK 21，已改用 Gradle 8.7；国内网络可把 `distributionUrl` 换成腾讯镜像
+- 依赖仓库已加阿里云镜像（`web/android/build.gradle`）
+- APK 为局域网测试开启了明文 HTTP（`usesCleartextTraffic`）；正式环境请用 HTTPS
+
+## 接入真实 WhatsApp（OpenWA）
+
+1. 服务器部署 OpenWA：
+
+   ```bash
+   git clone https://github.com/rmyndharis/OpenWA.git
+   cd OpenWA
+   docker compose -f docker-compose.dev.yml up -d
+   docker exec openwa-api cat /app/data/.api-key   # 复制 API Key
+   ```
+
+2. App「设置 → 账号 → +」：类型 `OpenWA`，Base URL `http://<服务器>:2785/api`，填 API Key
+3. 点「连接」→ 用手机 WhatsApp「关联设备」扫码 → 状态变 connected
+   - **同一台手机**：在二维码弹窗里用「手机号配对」→ 获取 8 位配对码 → WhatsApp → 设置 → 关联设备 → 用手机号关联 → 输入配对码
+4. 设置 `PUBLIC_BASE_URL` 后，连接时会自动向 OpenWA 注册 Webhook（事件 `message.received`）；失败可在 OpenWA 面板手动添加
+5. 建议设置 `WEBHOOK_SECRET`，App 会把密钥带进 Webhook URL
+
+> ⚠️ OpenWA 基于非官方协议（Baileys），违反 WhatsApp 服务条款，**号码有被封风险**。先用小号测试；正式商用请切换官方 Cloud API（「设置 → 账号」选 `官方 Cloud API`，填 `phoneNumberId` + `accessToken`，Webhook 指向 `/api/webhooks/cloud/<accountId>`）。
+
+## 翻译配置
+
+「设置 → AI 翻译 → +」：
+
+- 接口：`https://api.xxx.com/v1`（自动补 `/chat/completions`）或完整路径
+- Key / 模型：按你的服务商填
+- 系统提示词：留空用内置提示词（只输出译文、保持段落、专有名词/链接/数字不译），`${to}` 会替换成目标语言
+- 「测试」验证连通，「模型」拉取模型列表
+
+没有 Key 时用本地 mock 先验证链路：
+
+```powershell
+node scripts/mock-ai.mjs    # 监听 9911
+```
+
+然后新增接口 `http://localhost:9911/v1`、模型 `mock-translate-v1`，译文会返回 `【mock 译文】...`。
+
+## 常见问题
+
+**翻译报 400 `The model you requested is unknown`**
+模型名不是接口的 `id`。设置 → AI 翻译 → 编辑 → 点「拉取模型」，从返回列表里点一个；或查服务商文档的精确模型 ID。像 `Gemini 2.5 Flash:free` 是界面显示名，不能直接填。
+
+**拉取模型报 401**
+API Key 缺失或失效。编辑配置重新输入 Key。留空保存会保留已存 Key（早期版本会误清空，已修复）。
+
+**二维码/配对码不出现**
+确认 OpenWA 的 Base URL 与 API Key 正确、OpenWA 容器在运行；二维码约 60 秒过期，点「刷新二维码」重试。
+
+**同一台手机登录**
+二维码需要另一台设备来扫。同一台手机请用「手机号配对」：输入国家码+号码（纯数字）→ 获取配对码 → WhatsApp → 设置 → 关联设备 → 用手机号关联。
+
+**修改译文颜色后部分消息没更新**
+退出会话再进入即可（`docs/DEVELOPMENT.md` 里说明过渲染指纹机制）。
+
+## 生产部署
+
+### Docker（推荐）
+
+```bash
+# 1. 构建并启动 API（会同时构建前端）
+docker compose up -d --build
+
+# 2. 需要 OpenWA 时（先 clone 到 ./OpenWA）
+git clone https://github.com/rmyndharis/OpenWA.git OpenWA
+docker compose --profile openwa up -d --build
+```
+
+环境变量（`.env` 或 compose 覆盖）：
+
+```ini
+ACCESS_KEY=换成强密钥
+TOKEN_SECRET=随机字符串
+PUBLIC_BASE_URL=https://crm.example.com
+WEBHOOK_SECRET=随机字符串
+```
+
+### 手工
+
+```bash
+cd web && npm install && npm run build
+cd ../server && npm install
+npm start          # 自动托管 ../web/dist，同源无 CORS
+```
+
+建议用 Caddy/Nginx 反代 8787 并启用 HTTPS（PWA、剪贴板、摄像头都要求安全上下文）。
+
+## 验证
+
+```powershell
+node scripts/smoke-test.mjs
+```
+
+覆盖：登录 → 账号/会话 → 模拟收消息 → 入库 → 回复 → AI 配置 → 翻译。当前全部通过。
+
+其他已完成的验证：
+- `npm run typecheck`（server）、`npm run build`（web）
+- Puppeteer 实测移动端/桌面端布局与页面截图（`docs/screenshots/`）
+- APK 构建成功（`wa-crm-debug.apk`）
+
+## 安全与合规
+
+- 访问密钥登录，HMAC token；除登录和 Webhook 外所有 API 都要鉴权
+- Webhook 支持 `WEBHOOK_SECRET` 共享密钥
+- AI Key / OpenWA Key 明文存 SQLite（自托管取舍）；注意磁盘权限与备份
+- 非官方 WhatsApp 协议有封号与条款风险；官方路线为 Cloud API
+- 本系统不做群发/自动化营销
+
+## Roadmap
+
+- [ ] 媒体消息（图片/语音/文件）展示与下载
+- [ ] 群聊、标签、客户备注
+- [ ] 多坐席协作与权限
+- [ ] 官方 Cloud API 模板消息管理
+- [ ] 翻译术语表与按客户固定语言
+- [ ] 消息全文搜索

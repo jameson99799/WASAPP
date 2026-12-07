@@ -1,0 +1,285 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { get, getToken, patch, post, setToken, wsUrl } from './api';
+import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
+import { Login } from './components/Login';
+import { ConversationList } from './components/ConversationList';
+import { Chat } from './components/Chat';
+import { Settings } from './components/Settings';
+import { Templates } from './components/Templates';
+import { Avatar, IconBook, IconChat, IconSettings } from './components/ui';
+
+type Tab = 'chats' | 'templates';
+
+export default function App() {
+  const [token, setTokenState] = useState<string>(getToken());
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeAccount, setActiveAccount] = useState('');
+  const [activeConv, setActiveConv] = useState<Conversation | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [aiConfigs, setAiConfigs] = useState<AiConfig[]>([]);
+  const [templates, setTemplates] = useState<ChatTemplate[]>([]);
+  const [settings, setSettings] = useState<SettingsInfo>({ defaultLang: 'zh', autoTranslateInbound: true, publicBaseUrl: '' });
+  const [tab, setTab] = useState<Tab>('chats');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const activeRef = useRef<Conversation | null>(null);
+  const accountRef = useRef('');
+  const toastTimer = useRef<number | null>(null);
+
+  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
+    setToast({ kind, text });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  const refreshConversations = useCallback(async (acc?: string) => {
+    const filter = acc === undefined ? accountRef.current : acc;
+    const list = await get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`);
+    setConversations(list);
+    setActiveConv((prev) => (prev ? list.find((c) => c.id === prev.id) ?? prev : prev));
+    return list;
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    const filter = accountRef.current;
+    const [accs, convs, cfgs, tpls, st] = await Promise.all([
+      get<Account[]>('/accounts'),
+      get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`),
+      get<AiConfig[]>('/ai-configs'),
+      get<ChatTemplate[]>('/templates'),
+      get<SettingsInfo>('/settings'),
+    ]);
+    setAccounts(accs);
+    setConversations(convs);
+    setAiConfigs(cfgs);
+    setTemplates(tpls);
+    setSettings(st);
+  }, []);
+
+  useEffect(() => {
+    activeRef.current = activeConv;
+  }, [activeConv]);
+
+  useEffect(() => {
+    accountRef.current = activeAccount;
+  }, [activeAccount]);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setTokenState('');
+      setActiveConv(null);
+    };
+    window.addEventListener('wa:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('wa:unauthorized', onUnauthorized);
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    void refreshAll().catch((e) => showToast('err', e.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    void refreshConversations().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAccount, token]);
+
+  // Realtime channel
+  useEffect(() => {
+    if (!token) return;
+    let closed = false;
+    let socket: WebSocket | null = null;
+    let retry: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      socket = new WebSocket(wsUrl(token));
+      socket.onmessage = (event) => {
+        let evt: any;
+        try {
+          evt = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (evt.type === 'message.new' || evt.type === 'message.updated') {
+          const msg: Message = evt.message;
+          if (activeRef.current?.id === evt.conversationId) {
+            setMessages((prev) => {
+              if (evt.type === 'message.updated') return prev.map((m) => (m.id === msg.id ? msg : m));
+              return prev.some((m) => m.id === msg.id) ? prev : [...prev, msg];
+            });
+          }
+          void refreshConversations().catch(() => {});
+        } else if (evt.type === 'conversation.updated') {
+          void refreshConversations().catch(() => {});
+        } else if (evt.type === 'translate.error') {
+          showToast('err', `翻译失败：${evt.error}`);
+        }
+      };
+      socket.onclose = () => {
+        if (!closed) retry = window.setTimeout(connect, 3000);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retry) window.clearTimeout(retry);
+      socket?.close();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  async function openConversation(conv: Conversation) {
+    setActiveConv(conv);
+    setTab('chats');
+    try {
+      const list = await get<Message[]>(`/conversations/${conv.id}/messages`);
+      setMessages(list);
+    } catch (e: any) {
+      showToast('err', e.message);
+    }
+    if (conv.unread > 0) {
+      await patch(`/conversations/${conv.id}`, { unread: 0 }).catch(() => {});
+      void refreshConversations().catch(() => {});
+    }
+  }
+
+  function onSent(message: Message) {
+    setMessages((prev) => (prev.some((m) => m.id === message.id) ? prev : [...prev, message]));
+    void refreshConversations().catch(() => {});
+  }
+
+  async function simulate() {
+    try {
+      const samples = [
+        'Olá! Vocês têm esse produto em estoque?',
+        'Hi, can you ship to the UK this month?',
+        'Wie hoch ist der Mindestbestellwert?',
+        'Apakah harga sudah termasuk ongkir?',
+      ];
+      const text = samples[Math.floor(Math.random() * samples.length)];
+      await post('/dev/simulate', { text });
+      showToast('ok', '已模拟一条客户消息');
+    } catch (e: any) {
+      showToast('err', e.message);
+    }
+  }
+
+  function logout() {
+    setToken(null);
+    setTokenState('');
+    setActiveConv(null);
+    setMessages([]);
+    setSettingsOpen(false);
+  }
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter(
+      (c) =>
+        c.contact.name.toLowerCase().includes(q) ||
+        c.lastMessage?.text.toLowerCase().includes(q) ||
+        c.lastMessage?.translation?.toLowerCase().includes(q),
+    );
+  }, [conversations, query]);
+
+  const unreadTotal = useMemo(() => conversations.reduce((n, c) => n + c.unread, 0), [conversations]);
+  const canSimulate = useMemo(() => accounts.some((a) => a.provider === 'mock'), [accounts]);
+
+  if (!token) {
+    return <Login onLogin={() => setTokenState(getToken())} />;
+  }
+
+  return (
+    <div className={`app ${activeConv ? 'chat-open' : ''}`}>
+      <div className="shell">
+        <aside className="list-pane">
+          {tab === 'chats' ? (
+            <ConversationList
+              conversations={filtered}
+              accounts={accounts}
+              activeAccount={activeAccount}
+              activeId={activeConv?.id ?? null}
+              query={query}
+              onAccountChange={setActiveAccount}
+              onQuery={setQuery}
+              onSelect={openConversation}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onSimulate={simulate}
+              canSimulate={canSimulate}
+            />
+          ) : (
+            <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} />
+          )}
+
+          <nav className="bottom-nav">
+            <button className={tab === 'chats' ? 'on' : ''} onClick={() => setTab('chats')}>
+              <IconChat size={20} />
+              <span>会话</span>
+              {unreadTotal > 0 && <i className="nav-badge">{unreadTotal > 99 ? '99+' : unreadTotal}</i>}
+            </button>
+            <button className={tab === 'templates' ? 'on' : ''} onClick={() => setTab('templates')}>
+              <IconBook size={20} />
+              <span>话术</span>
+            </button>
+            <button onClick={() => setSettingsOpen(true)}>
+              <IconSettings size={20} />
+              <span>设置</span>
+            </button>
+          </nav>
+        </aside>
+
+        <main className="chat-pane">
+          {activeConv ? (
+            <Chat
+              conversation={activeConv}
+              messages={messages}
+              templates={templates}
+              onBack={() => setActiveConv(null)}
+              onSent={onSent}
+              onPinToggle={async () => {
+                try {
+                  const updated = await patch<Conversation>(`/conversations/${activeConv.id}`, {
+                    pinned: !activeConv.pinned,
+                  });
+                  setActiveConv(updated);
+                  await refreshConversations();
+                } catch (e: any) {
+                  showToast('err', e.message);
+                }
+              }}
+              onToast={showToast}
+            />
+          ) : (
+            <div className="empty-chat">
+              <div className="empty-chat-art">
+                <IconChat size={44} />
+              </div>
+              <h3>选择一个会话开始</h3>
+              <p className="muted">客户消息会自动翻译成你的语言，回复时可一键译成客户语言。</p>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {settingsOpen && (
+        <Settings
+          accounts={accounts}
+          aiConfigs={aiConfigs}
+          settings={settings}
+          onClose={() => setSettingsOpen(false)}
+          onRefresh={refreshAll}
+          onLogout={logout}
+          onToast={showToast}
+        />
+      )}
+
+      {toast && <div className={`toast ${toast.kind}`}>{toast.text}</div>}
+    </div>
+  );
+}

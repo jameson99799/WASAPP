@@ -1,0 +1,103 @@
+export type Direction = 'in' | 'out';
+
+export interface AccountRow {
+  id: string;
+  name: string;
+  provider: string;
+  config_json: string;
+  status: string;
+  created_at: number;
+}
+
+export interface ContactRow {
+  id: string;
+  account_id: string;
+  wa_id: string;
+  name: string;
+  language: string;
+  avatar: string | null;
+}
+
+export interface ConversationRow {
+  id: string;
+  account_id: string;
+  contact_id: string;
+  wa_chat_id: string;
+  target_lang: string;
+  unread: number;
+  pinned: number;
+  last_message_at: number;
+}
+
+export interface MessageRow {
+  id: string;
+  conversation_id: string;
+  account_id: string;
+  wa_message_id: string | null;
+  direction: Direction;
+  type: string;
+  text: string;
+  translation: string | null;
+  translated_lang: string | null;
+  status: string;
+  created_at: number;
+  raw: string | null;
+}
+
+export interface AiConfigRow {
+  id: string;
+  name: string;
+  url: string;
+  api_key: string;
+  model: string;
+  system_prompt: string;
+  temperature: number;
+  is_default: number;
+  created_at: number;
+}
+
+export interface TemplateRow {
+  id: string;
+  title: string;
+  body: string;
+  category: string;
+  lang: string;
+  sort: number;
+}
+
+export interface IncomingEvent {
+  waMessageId?: string;
+  waChatId: string;
+  contactName?: string;
+  text: string;
+  fromMe?: boolean;
+  timestamp?: number;
+}
+
+export interface ConnectResult {
+  status: string;
+  qrCode?: string;
+  sessionId?: string;
+}
+
+export const LANG_NAMES: Record<string, string> = {
+  zh: 'Chinese (简体中文)',
+  'zh-TW': 'Chinese (繁體中文)',
+  en: 'English',
+  pt: 'Portuguese',
+  de: 'German',
+  id: 'Indonesian',
+  es: 'Spanish',
+  fr: 'French',
+  ru: 'Russian',
+  ar: 'Arabic',
+  ja: 'Japanese',
+  ko: 'Korean',
+  vi: 'Vietnamese',
+  th: 'Thai',
+  tr: 'Turkish',
+  it: 'Italian',
+  nl: 'Dutch',
+  pl: 'Polish',
+  hi: 'Hindi',
+};

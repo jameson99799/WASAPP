@@ -1,0 +1,68 @@
+export const DEFAULT_API_BASE = ((import.meta as any).env?.VITE_API_BASE ?? '').replace(/\/+$/, '');
+
+let apiBase = (localStorage.getItem('wa_api_base') ?? DEFAULT_API_BASE).replace(/\/+$/, '');
+
+export function getApiBase(): string {
+  return apiBase;
+}
+
+export function setApiBase(next: string): void {
+  apiBase = (next ?? '').trim().replace(/\/+$/, '');
+  if (apiBase) localStorage.setItem('wa_api_base', apiBase);
+  else localStorage.removeItem('wa_api_base');
+}
+
+let token = localStorage.getItem('wa_token') ?? '';
+
+export function getToken(): string {
+  return token;
+}
+
+export function setToken(next: string | null): void {
+  token = next ?? '';
+  if (next) localStorage.setItem('wa_token', next);
+  else localStorage.removeItem('wa_token');
+}
+
+export function wsUrl(tokenValue: string): string {
+  if (apiBase) {
+    const u = new URL(apiBase);
+    const proto = u.protocol === 'https:' ? 'wss' : 'ws';
+    return `${proto}://${u.host}/ws?token=${encodeURIComponent(tokenValue)}`;
+  }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${proto}://${location.host}/ws?token=${encodeURIComponent(tokenValue)}`;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const hasBody = init.body !== undefined && init.body !== null;
+  const res = await fetch(`${apiBase}/api${path}`, {
+    ...init,
+    headers: {
+      ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  if (res.status === 401) {
+    setToken(null);
+    window.dispatchEvent(new Event('wa:unauthorized'));
+    throw new Error('登录已失效，请重新输入访问密钥');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error((data as any)?.error || `请求失败（${res.status}）`);
+    (err as any).code = (data as any)?.code;
+    throw err;
+  }
+  return data as T;
+}
+
+export const get = <T>(path: string) => request<T>(path);
+export const post = <T>(path: string, body?: unknown) =>
+  request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+export const patch = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+export const put = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PUT', body: JSON.stringify(body) });
+export const del = <T>(path: string) => request<T>(path, { method: 'DELETE' });

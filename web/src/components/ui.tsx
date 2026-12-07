@@ -1,0 +1,134 @@
+import React from 'react';
+import { langLabel } from '../types';
+
+type P = { size?: number; className?: string };
+
+const svg = (children: React.ReactNode, viewBox = '0 0 24 24') =>
+  function Icon({ size = 20, className }: P) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={viewBox}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className={className}
+        aria-hidden="true"
+      >
+        {children}
+      </svg>
+    );
+  };
+
+export const IconBack = svg(<path d="M15 18l-6-6 6-6" />);
+export const IconSend = svg(<><path d="M22 2L11 13" /><path d="M22 2l-7 20-4-9-9-4 20-7z" /></>);
+export const IconSpark = svg(<><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" /><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" /></>);
+export const IconSettings = svg(<><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z" /></>);
+export const IconChat = svg(<path d="M21 11.5a8.4 8.4 0 01-9.4 8.4 8.5 8.5 0 01-3.9-1L3 21l1.7-4.4a8.4 8.4 0 01-1-3.9A8.5 8.5 0 0112 3a8.4 8.4 0 019 8.5z" />);
+export const IconBook = svg(<><path d="M4 19.5A2.5 2.5 0 016.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z" /></>);
+export const IconPlus = svg(<><path d="M12 5v14" /><path d="M5 12h14" /></>);
+export const IconSearch = svg(<><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></>);
+export const IconCheck = svg(<path d="M20 6L9 17l-5-5" />);
+export const IconChecks = svg(<><path d="M1 12l4 4L15 6" /><path d="M9 16l2 2L22 7" /></>);
+export const IconBot = svg(<><rect x="4" y="7" width="16" height="12" rx="3" /><path d="M12 3v4" /><circle cx="9" cy="13" r="1" /><circle cx="15" cy="13" r="1" /><path d="M9 17h6" /></>);
+export const IconQr = svg(<><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3z" /><path d="M20 14v3" /><path d="M14 20h3" /><path d="M20 20h1" /></>);
+export const IconTrash = svg(<><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14H6L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /></>);
+export const IconX = svg(<><path d="M18 6L6 18" /><path d="M6 6l12 12" /></>);
+export const IconEdit = svg(<><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4 12.5-12.5z" /></>);
+export const IconRefresh = svg(<><path d="M21 12a9 9 0 11-2.6-6.4" /><path d="M21 3v6h-6" /></>);
+export const IconChevron = svg(<path d="M9 18l6-6-6-6" />);
+export const IconLogout = svg(<><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4" /><path d="M16 17l5-5-5-5" /><path d="M21 12H9" /></>);
+export const IconCopy = svg(<><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" /></>);
+export const IconGlobe = svg(<><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a15 15 0 010 18 15 15 0 010-18z" /></>);
+export const IconZap = svg(<path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" />);
+export const IconPin = svg(<><path d="M12 17v5" /><path d="M9 10.8V4h6v6.8l2 3.2H7l2-3.2z" /></>);
+export const IconSearchOff = IconSearch;
+
+export function Avatar({ name, size = 48 }: { name: string; size?: number }) {
+  const seed = Array.from(name || '?').reduce((a, c) => a + c.charCodeAt(0), 0);
+  const hue = seed % 360;
+  const hue2 = (hue + 45) % 360;
+  const initials = (name || '?').trim().slice(0, 1).toUpperCase() + ((name || '').trim().length > 1 ? (name || '').trim().slice(1, 2) : '');
+  return (
+    <span
+      className="avatar"
+      style={{
+        width: size,
+        height: size,
+        fontSize: size * 0.38,
+        background: `linear-gradient(135deg, hsl(${hue} 72% 58%), hsl(${hue2} 78% 46%))`,
+      }}
+    >
+      {initials}
+    </span>
+  );
+}
+
+export function timeOf(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function listTime(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  if (sameDay) return timeOf(ts);
+  const yesterday = new Date(now.getTime() - 86400000);
+  if (d.toDateString() === yesterday.toDateString()) return '昨天';
+  if (now.getTime() - ts < 7 * 86400000) return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export function LangPill({ code }: { code: string }) {
+  return <span className="pill pill-lang">{code ? code.toUpperCase() : '—'}</span>;
+}
+
+export function Sheet({
+  open,
+  title,
+  onClose,
+  children,
+  tall,
+}: {
+  open: boolean;
+  title?: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  tall?: boolean;
+}) {
+  if (!open) return null;
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className={`sheet ${tall ? 'sheet-tall' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-grab" />
+        {title && (
+          <div className="sheet-head">
+            <h3>{title}</h3>
+            <button className="icon-btn" onClick={onClose} aria-label="关闭">
+              <IconX />
+            </button>
+          </div>
+        )}
+        <div className="sheet-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+export function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+  return (
+    <label className="field">
+      <span className="field-label">{label}</span>
+      {children}
+      {hint && <span className="field-hint">{hint}</span>}
+    </label>
+  );
+}
+
+export { langLabel };

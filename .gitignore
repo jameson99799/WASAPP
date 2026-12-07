@@ -1,0 +1,17 @@
+node_modules/
+dist/
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+# Android build outputs (the project itself is committed)
+web/android/.gradle/
+web/android/build/
+web/android/app/build/
+web/android/local.properties
+web/android/capacitor-cordova-android-plugins/build/
+*.keystore
+
+*.tsbuildinfo
