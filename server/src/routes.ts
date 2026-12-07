@@ -16,7 +16,11 @@ import {
   listMessages,
   refreshAccountStatus,
   sendMessage,
+  syncAccountHistory,
+  syncConversationHistory,
   toProviderAccount,
+  translateConversationMessages,
+  translateMessage,
   updateAccountConfig,
 } from './service.js';
 import { providerFor } from './providers/index.js';
@@ -119,6 +123,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.post('/api/accounts/:id/sync-history', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const body = (req.body ?? {}) as any;
+      return await syncAccountHistory(id, {
+        chatLimit: Number(body.chatLimit) || undefined,
+        messagesPerChat: Number(body.messagesPerChat) || undefined,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.delete('/api/accounts/:id', async (req) => {
     const { id } = req.params as any;
     deleteAccount(id);
@@ -154,6 +171,35 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as any;
     const { limit } = req.query as any;
     return listMessages(id, Math.min(Number(limit) || 200, 500));
+  });
+
+  app.post('/api/conversations/:id/sync-history', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const body = (req.body ?? {}) as any;
+      return await syncConversationHistory(id, Number(body.limit) || 100);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/translate-messages', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const body = (req.body ?? {}) as any;
+      return await translateConversationMessages(id, Number(body.limit) || 200);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/:id/translate', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      return await translateMessage(id);
+    } catch (e) {
+      return fail(reply, e);
+    }
   });
 
   app.post('/api/conversations/:id/messages', async (req, reply) => {

@@ -3,7 +3,7 @@ import { post } from '../api';
 import type { ChatTemplate, Conversation, Message } from '../types';
 import { langLabel } from '../types';
 import {
-  Avatar, IconBack, IconBook, IconCheck, IconChecks, IconPin, IconSend, IconSpark, IconX,
+  Avatar, IconBack, IconBook, IconCheck, IconChecks, IconPin, IconRefresh, IconSend, IconSpark, IconX,
   LangPill, Sheet, timeOf,
 } from './ui';
 
@@ -13,6 +13,7 @@ interface Props {
   templates: ChatTemplate[];
   onBack: () => void;
   onSent: (message: Message) => void;
+  onRefreshMessages: () => Promise<void>;
   onPinToggle: () => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
 }
@@ -23,10 +24,11 @@ function Ticks({ status }: { status: string }) {
   return <span className="ticks"><IconCheck size={14} /></span>;
 }
 
-export function Chat({ conversation, messages, templates, onBack, onSent, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, onBack, onSent, onRefreshMessages, onPinToggle, onToast }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
+  const [action, setAction] = useState<'sync' | 'translateAll' | 'msg' | null>(null);
   const [error, setError] = useState('');
   const [tplOpen, setTplOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -86,6 +88,51 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onPinT
     }
   }
 
+  async function syncHistory() {
+    if (action) return;
+    setAction('sync');
+    try {
+      const r = await post<{ messages: number }>(`/conversations/${conversation.id}/sync-history`, { limit: 100 });
+      await onRefreshMessages();
+      onToast('ok', `同步了 ${r.messages} 条历史消息`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setAction(null);
+    }
+  }
+
+  async function translateAll() {
+    if (action) return;
+    setAction('translateAll');
+    onToast('ok', '正在翻译本会话…');
+    try {
+      const r = await post<{ total: number; translated: number; failed: number }>(
+        `/conversations/${conversation.id}/translate-messages`,
+        { limit: 200 },
+      );
+      await onRefreshMessages();
+      onToast(r.failed ? 'err' : 'ok', `翻译完成：${r.translated} 条${r.failed ? `，失败 ${r.failed} 条` : ''}`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setAction(null);
+    }
+  }
+
+  async function translateOne(messageId: string) {
+    if (action) return;
+    setAction('msg');
+    try {
+      await post(`/messages/${messageId}/translate`);
+      await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setAction(null);
+    }
+  }
+
   return (
     <section className="chat">
       <header className="chat-head">
@@ -100,6 +147,12 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onPinT
           </span>
         </div>
         <LangPill code={conversation.contact.language} />
+        <button className="icon-btn" title="同步历史消息" disabled={action !== null} onClick={syncHistory}>
+          <IconRefresh />
+        </button>
+        <button className="icon-btn accent" title="翻译本会话" disabled={action !== null} onClick={translateAll}>
+          <IconSpark />
+        </button>
         <button className={`icon-btn ${conversation.pinned ? 'on' : ''}`} onClick={onPinToggle} title="置顶">
           <IconPin />
         </button>
@@ -118,6 +171,16 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onPinT
                 </div>
               )}
               <div className="bubble-meta">
+                {!m.translation && (
+                  <button
+                    className="msg-trans"
+                    title="翻译这条消息"
+                    disabled={action !== null}
+                    onClick={() => translateOne(m.id)}
+                  >
+                    译
+                  </button>
+                )}
                 <span>{timeOf(m.createdAt)}</span>
                 {m.direction === 'out' && <Ticks status={m.status} />}
               </div>

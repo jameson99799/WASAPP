@@ -234,6 +234,21 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
+  async function syncHistory(acc: Account) {
+    if (!window.confirm('从 OpenWA 同步最近聊天和历史消息？数据多时可能需要几十秒。')) return;
+    onToast('ok', '正在同步历史…');
+    try {
+      const r = await post<{ conversations: number; messages: number }>(`/accounts/${acc.id}/sync-history`, {
+        chatLimit: 60,
+        messagesPerChat: 30,
+      });
+      await onRefresh();
+      onToast('ok', `同步完成：${r.conversations} 个会话 / ${r.messages} 条消息`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
   async function requestPairCode() {
     if (!qr) return;
     setPairBusy(true);
@@ -342,6 +357,11 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                     <span className="badge-soft">{providerLabel[acc.provider] ?? acc.provider}</span>
                   </div>
                   <div className="card-actions">
+                    {acc.provider === 'openwa' && (
+                      <button className="btn-mini" onClick={() => syncHistory(acc)}>
+                        同步历史
+                      </button>
+                    )}
                     <button className="btn-mini" onClick={() => connect(acc)}>
                       <IconQr size={14} /> 连接
                     </button>

@@ -106,6 +106,39 @@ export async function fetchPairingCode(
   return { pairingCode: String(data.pairingCode ?? ''), status: String(data.status ?? 'qr_ready') };
 }
 
+/** Lists chats held by the gateway (most recent first). */
+export async function listChats(account: ProviderAccount, sessionId: string, limit = 200): Promise<any[]> {
+  const qs = new URLSearchParams({ limit: String(Math.min(Math.max(limit, 1), 1000)) });
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/chats?${qs}`, {
+    headers: headers(account),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`OpenWA 聊天列表失败 ${res.status}`);
+  const data = await readJson(res);
+  return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+}
+
+/** Reads persisted message history for one chat from the gateway DB. */
+export async function listMessagesForChat(
+  account: ProviderAccount,
+  sessionId: string,
+  chatId: string,
+  limit = 50,
+): Promise<any[]> {
+  const qs = new URLSearchParams({
+    chatId,
+    limit: String(Math.min(Math.max(limit, 1), 100)),
+    inlineMedia: 'false',
+  });
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`, {
+    headers: headers(account),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`OpenWA 历史消息失败 ${res.status}`);
+  const data = await readJson(res);
+  return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+}
+
 /** Normalizes a WhatsApp/WWeb id to <number>@c.us form for our own storage. */
 export function normalizeChatId(input: string): string {
   let id = String(input ?? '').trim();

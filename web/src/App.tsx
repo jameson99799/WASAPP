@@ -42,6 +42,13 @@ export default function App() {
     return list;
   }, []);
 
+  const refreshActiveMessages = useCallback(async () => {
+    const conv = activeRef.current;
+    if (!conv) return;
+    const list = await get<Message[]>(`/conversations/${conv.id}/messages`);
+    setMessages(list);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const filter = accountRef.current;
     const [accs, convs, cfgs, tpls, st] = await Promise.all([
@@ -115,6 +122,9 @@ export default function App() {
           void refreshConversations().catch(() => {});
         } else if (evt.type === 'conversation.updated') {
           void refreshConversations().catch(() => {});
+        } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
+          void refreshConversations().catch(() => {});
+          void refreshActiveMessages().catch(() => {});
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
         }
@@ -242,6 +252,7 @@ export default function App() {
               templates={templates}
               onBack={() => setActiveConv(null)}
               onSent={onSent}
+              onRefreshMessages={refreshActiveMessages}
               onPinToggle={async () => {
                 try {
                   const updated = await patch<Conversation>(`/conversations/${activeConv.id}`, {
