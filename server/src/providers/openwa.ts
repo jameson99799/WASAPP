@@ -138,11 +138,20 @@ export async function fetchPairingCode(
   return { pairingCode: String(data.pairingCode ?? ''), status: String(data.status ?? 'qr_ready') };
 }
 
+function asArray(data: any, ...keys: string[]): any[] {
+  if (Array.isArray(data)) return data;
+  for (const key of keys) {
+    if (Array.isArray(data?.[key])) return data[key];
+  }
+  if (Array.isArray(data?.data)) return data.data;
+  return [];
+}
+
 /** Lists chats held by the gateway (most recent first). */
 export async function listChats(account: ProviderAccount, sessionId: string, limit = 200): Promise<any[]> {
   const qs = new URLSearchParams({ limit: String(Math.min(Math.max(limit, 1), 1000)) });
   const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/chats?${qs}`);
-  return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+  return asArray(data, 'chats');
 }
 
 /** Reads persisted message history for one chat from the gateway DB. */
@@ -158,7 +167,7 @@ export async function listMessagesForChat(
     inlineMedia: 'false',
   });
   const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`);
-  return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+  return asArray(data, 'messages');
 }
 
 /** Address-book contacts (names + profile picture URLs). */
@@ -167,7 +176,7 @@ export async function listContacts(account: ProviderAccount, sessionId: string, 
     account,
     `/sessions/${encodeURIComponent(sessionId)}/contacts?limit=${Math.min(Math.max(limit, 1), 1000)}`,
   );
-  return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+  return asArray(data, 'contacts');
 }
 
 /** Batch profile pictures (max 50 per request). */

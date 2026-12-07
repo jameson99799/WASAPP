@@ -388,7 +388,7 @@ export async function syncAccountHistory(
             text,
             fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
             timestamp: ts,
-            waMessageId: m?.id ? String(m.id) : undefined,
+            waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
           },
           { silent: true, translate: false },
         );
@@ -459,7 +459,7 @@ export async function syncConversationHistory(conversationId: string, limit = 10
         text,
         fromMe,
         timestamp: toMillis(m?.timestamp ?? m?.createdAt ?? m?.time),
-        waMessageId: m?.id ? String(m.id) : undefined,
+        waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
       },
       { silent: true, translate: false },
     );
