@@ -32,6 +32,7 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const activeRef = useRef<Conversation | null>(null);
+  const conversationsRef = useRef<Conversation[]>([]);
   const accountRef = useRef('');
   const toastTimer = useRef<number | null>(null);
 
@@ -75,6 +76,10 @@ export default function App() {
   useEffect(() => {
     activeRef.current = activeConv;
   }, [activeConv]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   useEffect(() => {
     accountRef.current = activeAccount;
@@ -126,6 +131,10 @@ export default function App() {
               return prev.some((m) => m.id === msg.id) ? prev : [...prev, msg];
             });
           }
+          if (evt.type === 'message.new' && document.hidden) {
+            const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
+            notify(conv?.contact.name ?? '新消息', msg.translation || msg.text);
+          }
           void refreshConversations().catch(() => {});
         } else if (evt.type === 'conversation.updated') {
           void refreshConversations().catch(() => {});
@@ -136,6 +145,11 @@ export default function App() {
           void refreshConversations().catch(() => {});
           if (evt.job?.status === 'done' && activeRef.current?.id === evt.job.conversationId) {
             void refreshActiveMessages().catch(() => {});
+          }
+        } else if (evt.type === 'sync.all') {
+          void refreshConversations().catch(() => {});
+          if (evt.job && !evt.job.running) {
+            notify('同步完成', `${evt.job.completed ?? 0} 个会话 / ${evt.job.messages ?? 0} 条消息`);
           }
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
@@ -195,36 +209,51 @@ export default function App() {
 
   async function syncAll() {
     if (syncing) return;
-    const targets = accounts.filter((a) => a.provider === 'openwa');
-    if (targets.length === 0) {
-      showToast('err', '还没有 OpenWA 账号');
-      return;
-    }
     setSyncing(true);
-    let conversations = 0;
-    let messages = 0;
-    let failed = 0;
     try {
-      for (const account of targets) {
+      await post('/sync-all');
+      showToast('ok', '开始同步全部未完成会话…');
+      const timer = window.setInterval(async () => {
         try {
-          const r = await post<{ conversations: number; messages: number; failed?: number }>(
-            `/accounts/${account.id}/sync-history`,
-            { chatLimit: 60, messagesPerChat: 30 },
-          );
-          conversations += r.conversations;
-          messages += r.messages;
-          failed += r.failed ?? 0;
-        } catch (e: any) {
-          showToast('err', `${account.name}: ${e.message}`);
+          const status = await get<any>('/sync-all/status');
+          if (!status.running) {
+            window.clearInterval(timer);
+            setSyncing(false);
+            await refreshConversations();
+            showToast('ok', `同步完成：${status.completed ?? 0}/${status.total ?? 0} 个会话，${status.messages ?? 0} 条消息`);
+            notify('同步完成', `${status.completed ?? 0} 个会话 / ${status.messages ?? 0} 条消息`);
+          }
+        } catch {
+          /* keep polling */
         }
-      }
-      await refreshConversations();
-      showToast(
-        failed ? 'err' : 'ok',
-        `同步完成：${conversations} 个会话 / ${messages} 条消息${failed ? `，${failed} 个被限流跳过` : ''}`,
-      );
-    } finally {
+      }, 1500);
+    } catch (e: any) {
       setSyncing(false);
+      showToast('err', e.message);
+    }
+  }
+
+  function notify(title: string, body: string) {
+    try {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        new Notification(title, { body, icon: '/icon.svg' });
+      }
+    } catch {
+      /* ignore */
+    }
+    void notifyNative(title, body);
+  }
+
+  async function notifyNative(title: string, body: string) {
+    try {
+      const { Capacitor } = await import('@capacitor/core');
+      if (!Capacitor.isNativePlatform()) return;
+      const { LocalNotifications } = await import('@capacitor/local-notifications');
+      await LocalNotifications.schedule({
+        notifications: [{ id: Math.floor(Date.now() % 2147483647), title, body }],
+      });
+    } catch {
+      /* plugin unavailable on web */
     }
   }
 

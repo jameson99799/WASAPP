@@ -30,6 +30,7 @@ export interface ConversationRow {
   unread: number;
   pinned: number;
   is_group: number;
+  draft_lang: string | null;
   sync_status: string | null;
   sync_total: number;
   sync_fetched: number;

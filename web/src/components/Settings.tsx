@@ -53,6 +53,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [versionInfo, setVersionInfo] = useState<{ version: string; apkUrl: string } | null>(null);
   const [syncItems, setSyncItems] = useState<Conversation[]>([]);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
+  const [globalSync, setGlobalSync] = useState<any>(null);
   const [asrForm, setAsrForm] = useState({ configId: '', model: 'whisper-1' });
 
   // accounts
@@ -91,8 +92,14 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     let cancelled = false;
     const load = async () => {
       try {
-        const list = await get<Conversation[]>('/conversations');
-        if (!cancelled) setSyncItems(list);
+        const [list, status] = await Promise.all([
+          get<Conversation[]>('/conversations'),
+          get<any>('/sync-all/status'),
+        ]);
+        if (!cancelled) {
+          setSyncItems(list);
+          setGlobalSync(status);
+        }
       } catch {
         /* ignore */
       }
@@ -292,6 +299,34 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       onToast('err', e.message);
     } finally {
       setSyncBusy(null);
+    }
+  }
+
+  async function startGlobalSync() {
+    try {
+      await post('/sync-all');
+      setGlobalSync({ running: true, total: 0, completed: 0, messages: 0 });
+      onToast('ok', '开始同步全部未完成会话…');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function copyText(text: string) {
+    await navigator.clipboard.writeText(text).catch(() => {});
+    onToast('ok', '已复制');
+  }
+
+  async function enableNotifications() {    try {
+      if (typeof Notification !== 'undefined') await Notification.requestPermission();
+      const { Capacitor } = await import('@capacitor/core');
+      if (Capacitor.isNativePlatform()) {
+        const { LocalNotifications } = await import('@capacitor/local-notifications');
+        await LocalNotifications.requestPermissions();
+      }
+      onToast('ok', '已请求通知权限');
+    } catch (e: any) {
+      onToast('err', e.message);
     }
   }
 
@@ -499,8 +534,33 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
 
         {tab === 'sync' && (
           <>
+            <div className="settings-card">
+              <div className="card-head">
+                <div className="card-title">
+                  <strong>全部会话同步</strong>
+                  <span className="badge-soft">
+                    {globalSync?.running ? `${globalSync.completed ?? 0}/${globalSync.total ?? '…'}` : '空闲'}
+                  </span>
+                </div>
+                <button className="btn-mini" disabled={globalSync?.running} onClick={startGlobalSync}>
+                  同步全部未完成
+                </button>
+              </div>
+              {globalSync?.running && (
+                <div className="kv"><span>当前</span><code>{globalSync.currentName ?? '准备中…'}</code></div>
+              )}
+              <div className="sync-bar">
+                <i
+                  style={{
+                    width: `${globalSync?.total ? Math.min(100, Math.round(((globalSync.completed ?? 0) / globalSync.total) * 100)) : globalSync?.running ? 5 : 100}%`,
+                  }}
+                />
+              </div>
+              <p className="field-hint">已完成的会话会自动跳过；新会话收到消息后自动同步。</p>
+            </div>
+
             <div className="section-head">
-              <h4>会话同步进度</h4>
+              <h4>单个会话进度</h4>
             </div>
             <p className="muted">
               每个会话点「同步全部」会分页拉取全部历史消息，遇到 OpenWA 限流会自动放慢；完成后显示「已完成」。
@@ -566,6 +626,11 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   <span />
                 </button>
               </div>
+              <div className="kv">
+                <span>系统通知</span>
+                <button className="btn-mini" onClick={enableNotifications}>开启通知</button>
+              </div>
+              <p className="field-hint">电脑浏览器/PWA 用系统通知；APK 用本地通知（首次会请求权限）。</p>
             </div>
             <div className="settings-card">
               <div className="kv"><span>服务端地址</span><code>{settings.publicBaseUrl || '未设置 PUBLIC_BASE_URL'}</code></div>
@@ -591,6 +656,17 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               >
                 下载最新手机版 APK
               </a>
+              <input
+                className="input"
+                readOnly
+                value={versionInfo?.apkUrl ?? 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk'}
+              />
+              <button
+                className="btn btn-ghost btn-block"
+                onClick={() => copyText(versionInfo?.apkUrl ?? 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk')}
+              >
+                复制下载链接
+              </button>
               <p className="field-hint">
                 Android 安装时会提示「更新」，确认即可覆盖安装。PWA 用户重新打开页面即是最新版本。
               </p>

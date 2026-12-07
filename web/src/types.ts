@@ -20,6 +20,7 @@ export interface Conversation {
   id: string;
   accountId: string;
   targetLang: string;
+  draftLang: string | null;
   unread: number;
   pinned: boolean;
   isGroup: boolean;

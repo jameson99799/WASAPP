@@ -163,6 +163,15 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
   }
 
+  function draftTarget(): string {
+    const configured = conversation.draftLang || '';
+    if (configured === 'contact') return conversation.contact.language || 'en';
+    if (configured) return configured;
+    // AUTO: Chinese draft → customer language, otherwise translate into our reading language.
+    if (/[\u4e00-\u9fff]/.test(text)) return conversation.contact.language || 'en';
+    return conversation.targetLang || 'zh';
+  }
+
   async function doTranslate() {
     if (!text.trim() || busy) return;
     setBusy('translate');
@@ -170,7 +179,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     try {
       const res = await post<{ text: string }>('/translate', {
         text,
-        target: conversation.contact.language || 'en',
+        target: draftTarget(),
         noCache: Boolean(preview),
       });
       setPreview(res.text);
@@ -193,7 +202,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
             text,
             sendText: preview,
             originalText: text,
-            targetLang: conversation.contact.language || 'en',
+            targetLang: draftTarget(),
             replyToWaId: replyTo?.waMessageId,
           }
         : { text, replyToWaId: replyTo?.waMessageId });
@@ -536,6 +545,26 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         )}
         {error && <div className="composer-error">{error}</div>}
         <div className="composer-row">
+          <select
+            className="lang-select"
+            title="翻译草稿的目标语言"
+            value={conversation.draftLang ?? ''}
+            onChange={async (e) => {
+              const value = e.target.value;
+              try {
+                const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
+                await onConversationUpdated(updated);
+              } catch (err: any) {
+                onToast('err', err.message);
+              }
+            }}
+          >
+            <option value="">自动</option>
+            <option value="contact">跟随对方</option>
+            {LANGS.map((l) => (
+              <option key={l.code} value={l.code}>{l.label}</option>
+            ))}
+          </select>
           <button className="icon-btn" title="发送图片/文件" onClick={() => fileRef.current?.click()}>
             <IconPaperclip />
           </button>

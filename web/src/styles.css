@@ -310,6 +310,11 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 }
 .composer-error { color: var(--danger); font-size: 12px; padding: 0 4px 6px; }
 .composer-row { display: flex; align-items: flex-end; gap: 6px; }
+.lang-select {
+  max-width: 92px; height: 38px; border-radius: 12px; flex: none;
+  border: 1px solid var(--line-strong); background: var(--panel-2);
+  color: var(--muted); font-size: 11.5px; padding: 0 4px;
+}
 .composer-input {
   flex: 1; resize: none; border: 1px solid var(--line-strong); outline: none;
   background: var(--panel-2); border-radius: 14px; padding: 9px 12px;

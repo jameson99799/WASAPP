@@ -190,6 +190,7 @@ export function conversationDto(id: string) {
     unread: conv.unread,
     pinned: Boolean(conv.pinned),
     isGroup: Boolean(conv.is_group),
+    draftLang: conv.draft_lang ?? null,
     syncStatus: conv.sync_status ?? null,
     syncTotal: conv.sync_total ?? 0,
     syncFetched: conv.sync_fetched ?? 0,
@@ -247,10 +248,12 @@ export function messageDto(row: MessageRow) {
   };
 }
 
-export function listMessages(conversationId: string, limit = 1000) {
+export function listMessages(conversationId: string, limit = 2000) {
   const rows = getDb()
-    .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ?')
-    .all(conversationId, Math.min(limit, 2000)) as unknown as MessageRow[];
+    .prepare(
+      'SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
+    )
+    .all(conversationId, Math.min(limit, 5000)) as unknown as MessageRow[];
   return rows.map(messageDto);
 }
 
@@ -434,6 +437,77 @@ export interface SyncJob {
 }
 
 const syncJobs = new Map<string, SyncJob>();
+const syncPromises = new Map<string, Promise<void>>();
+
+export interface GlobalSyncJob {
+  running: boolean;
+  total: number;
+  completed: number;
+  messages: number;
+  currentConversationId: string | null;
+  currentName: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+let globalSyncJob: GlobalSyncJob | null = null;
+
+export function getGlobalSyncJob(): GlobalSyncJob | null {
+  return globalSyncJob;
+}
+
+/** Syncs every openwa conversation that is not complete yet, one after another. */
+export function startGlobalSync(): GlobalSyncJob {
+  if (globalSyncJob?.running) return globalSyncJob;
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT c.id, c.account_id, ct.name AS contact_name
+       FROM conversations c JOIN contacts ct ON ct.id = c.contact_id
+       WHERE (c.sync_status IS NULL OR c.sync_status != 'complete')`,
+    )
+    .all() as unknown as { id: string; account_id: string; contact_name: string }[];
+  const openwaIds = new Set(listAccounts().filter((a) => a.provider === 'openwa').map((a) => a.id));
+  const targets = rows.filter((r) => openwaIds.has(r.account_id));
+
+  const job: GlobalSyncJob = {
+    running: true,
+    total: targets.length,
+    completed: 0,
+    messages: 0,
+    currentConversationId: null,
+    currentName: null,
+    startedAt: Date.now(),
+    finishedAt: null,
+  };
+  globalSyncJob = job;
+  broadcast({ type: 'sync.all', job });
+
+  void (async () => {
+    for (const row of targets) {
+      job.currentConversationId = row.id;
+      job.currentName = row.contact_name;
+      broadcast({ type: 'sync.all', job });
+      try {
+        const sub = await startFullConversationSync(row.id);
+        const promise = syncPromises.get(row.id);
+        if (promise) await promise;
+        job.messages += sub.inserted;
+      } catch {
+        /* keep going: one bad chat must not stop the rest */
+      }
+      job.completed += 1;
+      broadcast({ type: 'sync.all', job });
+    }
+    job.running = false;
+    job.finishedAt = Date.now();
+    job.currentConversationId = null;
+    job.currentName = null;
+    broadcast({ type: 'sync.all', job });
+  })();
+
+  return job;
+}
 
 export function getSyncJob(conversationId: string): SyncJob | null {
   return syncJobs.get(conversationId) ?? null;
@@ -475,13 +549,18 @@ export async function startFullConversationSync(conversationId: string): Promise
   db.prepare('UPDATE conversations SET sync_status = ?, sync_total = 0, sync_fetched = 0 WHERE id = ?').run('running', conversationId);
   updateSyncJob(job);
 
-  void runFullConversationSync(conv, job).catch((e) => {
-    job.status = 'error';
-    job.error = e?.message ?? String(e);
-    job.finishedAt = Date.now();
-    getDb().prepare('UPDATE conversations SET sync_status = ? WHERE id = ?').run('error', conversationId);
-    updateSyncJob(job);
-  });
+  const run = runFullConversationSync(conv, job)
+    .catch((e) => {
+      job.status = 'error';
+      job.error = e?.message ?? String(e);
+      job.finishedAt = Date.now();
+      getDb().prepare('UPDATE conversations SET sync_status = ? WHERE id = ?').run('error', conversationId);
+      updateSyncJob(job);
+    })
+    .finally(() => {
+      syncPromises.delete(conversationId);
+    });
+  syncPromises.set(conversationId, run);
 
   return job;
 }

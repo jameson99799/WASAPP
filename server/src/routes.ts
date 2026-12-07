@@ -9,6 +9,7 @@ import {
   conversationDto,
   createAccount,
   deleteAccount,
+  getGlobalSyncJob,
   getMessageMedia,
   getSetting,
   getSyncJob,
@@ -23,6 +24,7 @@ import {
   sendMediaMessage,
   sendMessage,
   startFullConversationSync,
+  startGlobalSync,
   syncAccountHistory,
   syncConversationHistory,
   toProviderAccount,
@@ -169,7 +171,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/conversations/:id/messages', async (req) => {
     const { limit } = req.query as any;
-    return listMessages((req.params as any).id, Math.min(Number(limit) || 1000, 2000));
+    return listMessages((req.params as any).id, Math.min(Number(limit) || 2000, 5000));
   });
 
   app.post('/api/conversations/:id/sync-history', async (req, reply) => {
@@ -205,6 +207,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/sync-jobs', async () => listSyncJobs());
+
+  app.post('/api/sync-all', async () => startGlobalSync());
+
+  app.get('/api/sync-all/status', async () => getGlobalSyncJob() ?? { running: false, total: 0, completed: 0, messages: 0 });
 
   app.post('/api/conversations/:id/read', async (req, reply) => {
     try {
@@ -277,6 +283,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (typeof body.targetLang === 'string' && body.targetLang) {
       getDb().prepare('UPDATE conversations SET target_lang = ? WHERE id = ?').run(body.targetLang, id);
+    }
+    if (body.draftLang === null || typeof body.draftLang === 'string') {
+      getDb().prepare('UPDATE conversations SET draft_lang = ? WHERE id = ?').run(body.draftLang || null, id);
     }
     if (typeof body.language === 'string' && body.language) {
       getDb().prepare('UPDATE contacts SET language = ? WHERE id = ?').run(body.language, conv.contact_id);
@@ -566,7 +575,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.1',
+    version: '0.3.2',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
