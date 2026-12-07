@@ -5,6 +5,8 @@ export interface Contact {
   language: string;
   avatar: string | null;
   note: string | null;
+  verifiedName: string | null;
+  isBusiness: boolean;
 }
 
 export interface LastMessage {
@@ -21,6 +23,10 @@ export interface Conversation {
   unread: number;
   pinned: boolean;
   isGroup: boolean;
+  syncStatus: string | null;
+  syncTotal: number;
+  syncFetched: number;
+  lastSyncedAt: number | null;
   lastMessageAt: number;
   contact: Contact;
   lastMessage: LastMessage | null;
@@ -29,6 +35,7 @@ export interface Conversation {
 export interface Message {
   id: string;
   conversationId: string;
+  waMessageId: string | null;
   direction: 'in' | 'out';
   type: string;
   text: string;
@@ -36,6 +43,7 @@ export interface Message {
   translatedLang: string | null;
   senderName: string | null;
   senderId: string | null;
+  reaction: string | null;
   status: string;
   createdAt: number;
 }

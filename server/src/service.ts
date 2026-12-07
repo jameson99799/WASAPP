@@ -190,6 +190,10 @@ export function conversationDto(id: string) {
     unread: conv.unread,
     pinned: Boolean(conv.pinned),
     isGroup: Boolean(conv.is_group),
+    syncStatus: conv.sync_status ?? null,
+    syncTotal: conv.sync_total ?? 0,
+    syncFetched: conv.sync_fetched ?? 0,
+    lastSyncedAt: conv.last_synced_at ?? null,
     lastMessageAt: conv.last_message_at,
     contact: {
       id: contact.id,
@@ -198,6 +202,8 @@ export function conversationDto(id: string) {
       language: contact.language,
       avatar: contact.avatar,
       note: contact.note ?? null,
+      verifiedName: contact.verified_name ?? null,
+      isBusiness: Boolean(contact.is_business),
     },
     lastMessage: last
       ? {
@@ -225,6 +231,7 @@ export function messageDto(row: MessageRow) {
   return {
     id: row.id,
     conversationId: row.conversation_id,
+    waMessageId: row.wa_message_id,
     direction: row.direction,
     type: row.type,
     text: row.text,
@@ -232,15 +239,16 @@ export function messageDto(row: MessageRow) {
     translatedLang: row.translated_lang,
     senderName: row.sender_name,
     senderId: row.sender_id,
+    reaction: row.reaction,
     status: row.status,
     createdAt: row.created_at,
   };
 }
 
-export function listMessages(conversationId: string, limit = 200) {
+export function listMessages(conversationId: string, limit = 1000) {
   const rows = getDb()
     .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ?')
-    .all(conversationId, limit) as unknown as MessageRow[];
+    .all(conversationId, Math.min(limit, 2000)) as unknown as MessageRow[];
   return rows.map(messageDto);
 }
 
@@ -265,9 +273,15 @@ export function ingest(
   const db = getDb();
   if (event.waMessageId) {
     const dup = db
-      .prepare('SELECT id FROM messages WHERE account_id = ? AND wa_message_id = ?')
-      .get(accountId, event.waMessageId) as { id: string } | undefined;
-    if (dup) return null;
+      .prepare('SELECT id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
+      .get(accountId, event.waMessageId) as { id: string; created_at: number } | undefined;
+    if (dup) {
+      // Repair timestamps imported by older builds (they used "now" instead of the message time).
+      if (event.timestamp && Math.abs(dup.created_at - event.timestamp) > 60_000) {
+        db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(event.timestamp, dup.id);
+      }
+      return null;
+    }
   }
 
   const existed = Boolean(
@@ -298,7 +312,7 @@ export function ingest(
     accountId,
     event.waMessageId ?? null,
     direction,
-    'text',
+    event.type ?? 'text',
     event.text,
     null,
     null,
@@ -353,6 +367,10 @@ export function ingest(
 }
 
 function toMillis(value: unknown): number | undefined {
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return undefined;
   return n < 1e12 ? n * 1000 : n;
@@ -362,6 +380,294 @@ function extractMessageText(m: any): string {
   const candidates = [m?.body, m?.text, m?.text?.body, m?.caption, m?.content?.text];
   const found = candidates.find((v) => typeof v === 'string' && v.trim().length > 0);
   return found ? String(found) : '';
+}
+
+function placeholderForType(type: string | undefined | null): string {
+  const t = String(type ?? '').toLowerCase();
+  if (!t || t === 'text') return '';
+  if (t === 'image') return '[图片]';
+  if (t === 'video') return '[视频]';
+  if (t === 'audio' || t === 'voice') return '[语音]';
+  if (t === 'document') return '[文件]';
+  if (t === 'sticker') return '[贴纸]';
+  if (t === 'location') return '[位置]';
+  if (t === 'contact') return '[联系人]';
+  if (t === 'poll') return '[投票]';
+  if (t === 'revoked') return '[已撤回]';
+  return `[${t}]`;
+}
+
+export interface SyncJob {
+  conversationId: string;
+  status: 'running' | 'done' | 'error';
+  total: number;
+  fetched: number;
+  inserted: number;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+const syncJobs = new Map<string, SyncJob>();
+
+export function getSyncJob(conversationId: string): SyncJob | null {
+  return syncJobs.get(conversationId) ?? null;
+}
+
+export function listSyncJobs(): SyncJob[] {
+  return Array.from(syncJobs.values());
+}
+
+function updateSyncJob(job: SyncJob): void {
+  syncJobs.set(job.conversationId, job);
+  broadcast({ type: 'sync.progress', job });
+}
+
+/** Starts (or returns) a full history sync for one conversation. */
+export async function startFullConversationSync(conversationId: string): Promise<SyncJob> {
+  const existing = syncJobs.get(conversationId);
+  if (existing?.status === 'running') return existing;
+
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(conv.account_id);
+  if (!account || account.provider !== 'openwa') throw new Error('仅 OpenWA 账号支持同步历史');
+  const sessionId = String(toProviderAccount(account).config.sessionId ?? '');
+  if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+
+  const job: SyncJob = {
+    conversationId,
+    status: 'running',
+    total: 0,
+    fetched: 0,
+    inserted: 0,
+    startedAt: Date.now(),
+  };
+  syncJobs.set(conversationId, job);
+  db.prepare('UPDATE conversations SET sync_status = ?, sync_total = 0, sync_fetched = 0 WHERE id = ?').run('running', conversationId);
+  updateSyncJob(job);
+
+  void runFullConversationSync(conv, job).catch((e) => {
+    job.status = 'error';
+    job.error = e?.message ?? String(e);
+    job.finishedAt = Date.now();
+    getDb().prepare('UPDATE conversations SET sync_status = ? WHERE id = ?').run('error', conversationId);
+    updateSyncJob(job);
+  });
+
+  return job;
+}
+
+async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Promise<void> {
+  const db = getDb();
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const account = accountRow(conv.account_id)!;
+  const pa = toProviderAccount(account);
+  const sessionId = String(pa.config.sessionId ?? '');
+  const { listMessagesPage, listContacts, getProfilePictures, getContactById, normalizeChatId } = await import(
+    './providers/openwa.js'
+  );
+
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
+  const digits = String(contact?.wa_id ?? '').replace(/\D/g, '');
+  const candidates = [
+    conv.wa_chat_id,
+    digits ? `${digits}@c.us` : '',
+    digits ? `${digits}@s.whatsapp.net` : '',
+  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
+
+  // Find the chat id that actually holds messages (phone vs @lid dialect).
+  let chatId = candidates[0];
+  let total = 0;
+  for (const candidate of candidates) {
+    const page = await listMessagesPage(pa, sessionId, candidate, 100, 0);
+    if (page.messages.length > 0 || page.total > 0) {
+      chatId = candidate;
+      total = page.total;
+      break;
+    }
+    await sleep(250);
+  }
+
+  job.total = total;
+  db.prepare('UPDATE conversations SET sync_total = ? WHERE id = ?').run(total, conv.id);
+  updateSyncJob(job);
+
+  let offset = 0;
+  const seen = new Set<string>();
+  let first = true;
+  while (first || offset < total) {
+    first = false;
+    const page = await listMessagesPage(pa, sessionId, chatId, 100, offset);
+    if (page.messages.length === 0) break;
+    for (const m of page.messages) {
+      const key = String(m?.waMessageId ?? m?.id ?? '');
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      const text = extractMessageText(m) || placeholderForType(m?.type);
+      if (!text) continue;
+      const result = ingest(
+        conv.account_id,
+        {
+          waChatId: conv.wa_chat_id,
+          text,
+          type: String(m?.type ?? 'text'),
+          fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
+          timestamp: toMillis(m?.timestamp ?? m?.createdAt ?? m?.time),
+          waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
+          isGroup: Boolean(conv.is_group),
+          senderName: m?.chatName ?? undefined,
+          senderId: m?.author ?? undefined,
+        },
+        { silent: true, translate: false },
+      );
+      if (result) job.inserted += 1;
+    }
+    offset += page.messages.length;
+    job.fetched = offset;
+    if (total === 0) total = offset;
+    db.prepare('UPDATE conversations SET sync_fetched = ? WHERE id = ?').run(offset, conv.id);
+    updateSyncJob(job);
+    await sleep(350);
+    if (offset > 10000) break;
+  }
+
+  // Refresh name / verified name / avatar from the gateway.
+  try {
+    let info: any = null;
+    for (const candidate of candidates) {
+      info = await getContactById(pa, sessionId, candidate);
+      if (info) break;
+      await sleep(200);
+    }
+    if (!info) {
+      const contacts = await listContacts(pa, sessionId, 1000);
+      info = contacts.find(
+        (c: any) =>
+          String(c?.id ?? '') === conv.wa_chat_id ||
+          normalizeChatId(String(c?.id ?? '')) === conv.wa_chat_id ||
+          (digits && String(c?.number ?? '') === digits),
+      );
+    }
+    if (info) {
+      const name = String(info.name || info.pushName || info.verifiedName || '').trim();
+      if (name && !/^\d+$/.test(name)) db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(name, conv.contact_id);
+      if (info.verifiedName) db.prepare('UPDATE contacts SET verified_name = ? WHERE id = ?').run(String(info.verifiedName), conv.contact_id);
+      if (info.isBusiness || info.isEnterprise) db.prepare('UPDATE contacts SET is_business = 1 WHERE id = ?').run(conv.contact_id);
+      if (info.profilePicUrl) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(info.profilePicUrl, conv.contact_id);
+    } else if (digits) {
+      const pics = await getProfilePictures(pa, sessionId, [`${digits}@c.us`]);
+      const url = pics[`${digits}@c.us`];
+      if (url) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, conv.contact_id);
+    }
+  } catch {
+    /* best effort */
+  }
+
+  job.status = 'done';
+  job.finishedAt = Date.now();
+  db.prepare('UPDATE conversations SET sync_status = ?, sync_total = ?, sync_fetched = ?, last_synced_at = ? WHERE id = ?').run(
+    'complete',
+    Math.max(total, job.fetched),
+    job.fetched,
+    Date.now(),
+    conv.id,
+  );
+  updateSyncJob(job);
+  broadcast({ type: 'history.synced', accountId: conv.account_id, conversationId: conv.id, messages: job.inserted });
+}
+
+/** Sends media (image/document/audio/video) and stores the outgoing message. */
+export async function sendMediaMessage(
+  accountId: string,
+  conversationId: string,
+  file: { buffer: Buffer; mimetype: string; filename?: string; caption?: string },
+) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND account_id = ?').get(conversationId, accountId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const provider = await providerFor(toProviderAccount(account));
+  if (!provider.sendMedia) throw new Error('该账号类型不支持发送媒体');
+  const kind = file.mimetype.startsWith('image/')
+    ? 'image'
+    : file.mimetype.startsWith('video/')
+      ? 'video'
+      : file.mimetype.startsWith('audio/')
+        ? 'audio'
+        : 'document';
+  const sent = await provider.sendMedia(toProviderAccount(account), conv.wa_chat_id, {
+    kind,
+    base64: file.buffer.toString('base64'),
+    mimetype: file.mimetype,
+    filename: file.filename,
+    caption: file.caption,
+  });
+  const id = uid('m');
+  const at = Date.now();
+  const text = file.caption || file.filename || placeholderForType(kind);
+  db.prepare(
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(id, conv.id, accountId, sent.id ?? null, 'out', kind, text, null, null, null, null, 'sent', at, null);
+  db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, conv.id);
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
+  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
+  broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
+  return messageDto(row);
+}
+
+/** Adds/removes a reaction on one message. */
+export async function reactToMessage(messageId: string, emoji: string) {
+  const db = getDb();
+  const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
+  if (!m) throw new Error('消息不存在');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
+  const account = accountRow(m.account_id);
+  if (!account) throw new Error('账号不存在');
+  const provider = await providerFor(toProviderAccount(account));
+  if (!provider.react) throw new Error('该账号类型不支持表情回应');
+  if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID，无法回应');
+  await provider.react(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id, emoji);
+  db.prepare('UPDATE messages SET reaction = ? WHERE id = ?').run(emoji || null, messageId);
+  const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow;
+  broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
+  return messageDto(updated);
+}
+
+/** Marks a conversation read on WhatsApp and locally. */
+export async function markConversationRead(conversationId: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(conv.account_id);
+  if (account) {
+    const provider = await providerFor(toProviderAccount(account));
+    await provider.markRead?.(toProviderAccount(account), conv.wa_chat_id).catch(() => {});
+  }
+  db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
+  return { ok: true };
+}
+
+/** Returns stored media bytes for a message (proxied from OpenWA). */
+export async function getMessageMedia(messageId: string) {
+  const db = getDb();
+  const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
+  if (!m) throw new Error('消息不存在');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
+  const account = accountRow(m.account_id);
+  if (!account) throw new Error('账号不存在');
+  const provider = await providerFor(toProviderAccount(account));
+  if (!provider.getMedia) throw new Error('该账号类型不支持媒体下载');
+  if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID');
+  return provider.getMedia(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id);
 }
 
 /** Pulls chats + recent messages from the OpenWA gateway into our DB (no translation). */
@@ -606,7 +912,7 @@ export async function sendMessage(
   accountId: string,
   conversationId: string,
   text: string,
-  opts: { translate?: boolean; targetLang?: string } = {},
+  opts: { translate?: boolean; targetLang?: string; replyToWaId?: string } = {},
 ) {
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND account_id = ?').get(conversationId, accountId) as unknown as
@@ -630,7 +936,9 @@ export async function sendMessage(
   }
 
   const provider = await providerFor(toProviderAccount(account));
-  const sent = await provider.sendText(toProviderAccount(account), conv.wa_chat_id, sentText);
+  const sent = opts.replyToWaId && provider.sendReply
+    ? await provider.sendReply(toProviderAccount(account), conv.wa_chat_id, opts.replyToWaId, sentText)
+    : await provider.sendText(toProviderAccount(account), conv.wa_chat_id, sentText);
 
   const id = uid('m');
   const at = Date.now();

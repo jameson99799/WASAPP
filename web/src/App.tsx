@@ -126,6 +126,11 @@ export default function App() {
         } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
           void refreshConversations().catch(() => {});
           void refreshActiveMessages().catch(() => {});
+        } else if (evt.type === 'sync.progress') {
+          void refreshConversations().catch(() => {});
+          if (evt.job?.status === 'done' && activeRef.current?.id === evt.job.conversationId) {
+            void refreshActiveMessages().catch(() => {});
+          }
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
         }
@@ -154,8 +159,10 @@ export default function App() {
       showToast('err', e.message);
     }
     if (conv.unread > 0) {
-      await patch(`/conversations/${conv.id}`, { unread: 0 }).catch(() => {});
+      void post(`/conversations/${conv.id}/read`).catch(() => {});
       void refreshConversations().catch(() => {});
+    } else {
+      void post(`/conversations/${conv.id}/read`).catch(() => {});
     }
   }
 

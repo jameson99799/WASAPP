@@ -105,8 +105,15 @@ function migrate(db: DatabaseSync): void {
 
   add('messages', 'sender_name', 'TEXT');
   add('messages', 'sender_id', 'TEXT');
+  add('messages', 'reaction', 'TEXT');
   add('conversations', 'is_group', 'INTEGER NOT NULL DEFAULT 0');
+  add('conversations', 'sync_status', 'TEXT');
+  add('conversations', 'sync_total', 'INTEGER NOT NULL DEFAULT 0');
+  add('conversations', 'sync_fetched', 'INTEGER NOT NULL DEFAULT 0');
+  add('conversations', 'last_synced_at', 'INTEGER');
   add('contacts', 'note', 'TEXT');
+  add('contacts', 'verified_name', 'TEXT');
+  add('contacts', 'is_business', 'INTEGER NOT NULL DEFAULT 0');
 }
 
 function seedIfEmpty(db: DatabaseSync): void {

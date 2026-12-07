@@ -15,6 +15,16 @@ export interface WhatsAppProvider {
   sendText(account: ProviderAccount, chatId: string, text: string): Promise<{ id?: string }>;
   parseWebhook(account: ProviderAccount, payload: any): IncomingEvent | null;
   requestPairingCode?(account: ProviderAccount, phoneNumber: string): Promise<{ pairingCode: string; status: string }>;
+  sendReply?(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string): Promise<{ id?: string }>;
+  react?(account: ProviderAccount, chatId: string, messageId: string, emoji: string): Promise<void>;
+  markRead?(account: ProviderAccount, chatId: string): Promise<void>;
+  sendMedia?(
+    account: ProviderAccount,
+    chatId: string,
+    media: { kind: 'image' | 'document' | 'audio' | 'video'; base64: string; mimetype: string; filename?: string; caption?: string },
+  ): Promise<{ id?: string }>;
+  getMedia?(account: ProviderAccount, chatId: string, messageId: string): Promise<{ status: number; contentType: string; bytes: ArrayBuffer }>;
+  getContact?(account: ProviderAccount, contactId: string): Promise<any>;
 }
 
 export async function providerFor(account: ProviderAccount): Promise<WhatsAppProvider> {

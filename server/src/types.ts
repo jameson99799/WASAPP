@@ -17,6 +17,8 @@ export interface ContactRow {
   language: string;
   avatar: string | null;
   note: string | null;
+  verified_name: string | null;
+  is_business: number;
 }
 
 export interface ConversationRow {
@@ -28,6 +30,10 @@ export interface ConversationRow {
   unread: number;
   pinned: number;
   is_group: number;
+  sync_status: string | null;
+  sync_total: number;
+  sync_fetched: number;
+  last_synced_at: number | null;
   last_message_at: number;
 }
 
@@ -43,6 +49,7 @@ export interface MessageRow {
   translated_lang: string | null;
   sender_name: string | null;
   sender_id: string | null;
+  reaction: string | null;
   status: string;
   created_at: number;
   raw: string | null;
@@ -74,6 +81,7 @@ export interface IncomingEvent {
   waChatId: string;
   contactName?: string;
   text: string;
+  type?: string;
   fromMe?: boolean;
   timestamp?: number;
   isGroup?: boolean;

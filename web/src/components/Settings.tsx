@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { del, get, patch, post, put } from '../api';
-import type { Account, AiConfig, SettingsInfo } from '../types';
+import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
 import { LANGS } from '../types';
 import { APP_VERSION } from '../version';
 import {
-  Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
+  Avatar, Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
 } from './ui';
 
@@ -41,7 +41,7 @@ function statusLabel(status: string): string {
 }
 
 export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, onLogout, onToast }: Props) {
-  const [tab, setTab] = useState<'ai' | 'accounts' | 'prefs'>('ai');
+  const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs'>('ai');
 
   // AI configs
   const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
@@ -51,6 +51,8 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [loadingModels, setLoadingModels] = useState(false);
   const [formModelQuery, setFormModelQuery] = useState('');
   const [versionInfo, setVersionInfo] = useState<{ version: string; apkUrl: string } | null>(null);
+  const [syncItems, setSyncItems] = useState<Conversation[]>([]);
+  const [syncBusy, setSyncBusy] = useState<string | null>(null);
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -78,6 +80,25 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       .then(setVersionInfo)
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (tab !== 'sync') return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const list = await get<Conversation[]>('/conversations');
+        if (!cancelled) setSyncItems(list);
+      } catch {
+        /* ignore */
+      }
+    };
+    void load();
+    const timer = window.setInterval(load, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [tab]);
 
   useEffect(() => {
     if (!qr) return;
@@ -247,8 +268,19 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
-  async function syncHistory(acc: Account) {
-    if (!window.confirm('从 OpenWA 同步最近聊天和历史消息？数据多时可能需要几十秒。')) return;
+  async function startFullSync(conv: Conversation) {
+    setSyncBusy(conv.id);
+    try {
+      await post(`/conversations/${conv.id}/sync-full`);
+      onToast('ok', `已开始同步：${conv.contact.name}`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setSyncBusy(null);
+    }
+  }
+
+  async function syncHistory(acc: Account) {    if (!window.confirm('从 OpenWA 同步最近聊天和历史消息？数据多时可能需要几十秒。')) return;
     onToast('ok', '正在同步历史…');
     try {
       const r = await post<{ conversations: number; messages: number; failed?: number }>(`/accounts/${acc.id}/sync-history`, {
@@ -318,6 +350,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
         </button>
         <button className={tab === 'accounts' ? 'on' : ''} onClick={() => setTab('accounts')}>
           <IconGlobe size={16} /> 账号
+        </button>
+        <button className={tab === 'sync' ? 'on' : ''} onClick={() => setTab('sync')}>
+          <IconRefresh size={16} /> 同步
         </button>
         <button className={tab === 'prefs' ? 'on' : ''} onClick={() => setTab('prefs')}>
           <IconRefresh size={16} /> 偏好
@@ -414,6 +449,55 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                 <div className="kv"><span>状态</span><code>{statusLabel(acc.status)}</code></div>
               </div>
             ))}
+          </>
+        )}
+
+        {tab === 'sync' && (
+          <>
+            <div className="section-head">
+              <h4>会话同步进度</h4>
+            </div>
+            <p className="muted">
+              每个会话点「同步全部」会分页拉取全部历史消息，遇到 OpenWA 限流会自动放慢；完成后显示「已完成」。
+            </p>
+            {syncItems.length === 0 && <p className="muted">还没有会话</p>}
+            {syncItems.map((c) => {
+              const pct =
+                c.syncTotal > 0
+                  ? Math.min(100, Math.round((c.syncFetched / c.syncTotal) * 100))
+                  : c.syncStatus === 'complete'
+                    ? 100
+                    : 6;
+              const text =
+                c.syncStatus === 'running'
+                  ? `同步中 ${c.syncFetched}/${c.syncTotal || '…'}`
+                  : c.syncStatus === 'complete'
+                    ? `已完成 ${c.syncFetched} 条`
+                    : c.syncStatus === 'error'
+                      ? '同步失败'
+                      : '未同步';
+              return (
+                <div className="settings-card" key={c.id}>
+                  <div className="card-head">
+                    <div className="card-title">
+                      <Avatar name={c.contact.name} size={28} src={c.contact.avatar} />
+                      <strong>{c.contact.name}</strong>
+                      <span className="badge-soft">{text}</span>
+                    </div>
+                    <button
+                      className="btn-mini"
+                      disabled={c.syncStatus === 'running' || syncBusy === c.id}
+                      onClick={() => startFullSync(c)}
+                    >
+                      同步全部
+                    </button>
+                  </div>
+                  <div className="sync-bar">
+                    <i style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
           </>
         )}
 

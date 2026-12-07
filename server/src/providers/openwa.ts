@@ -93,12 +93,30 @@ export async function registerWebhook(
   }
 }
 
+function mediaPlaceholder(type: string): string {
+  const t = type.toLowerCase();
+  if (t === 'image') return '[图片]';
+  if (t === 'video') return '[视频]';
+  if (t === 'audio' || t === 'voice') return '[语音]';
+  if (t === 'document') return '[文件]';
+  if (t === 'sticker') return '[贴纸]';
+  if (t === 'location') return '[位置]';
+  if (t === 'contact') return '[联系人]';
+  if (t === 'poll') return '[投票]';
+  if (t === 'revoked') return '[已撤回]';
+  return `[${type}]`;
+}
+
 function isOnline(status: string): boolean {
   return /connected|ready|authenticated|online|open/i.test(status || '');
 }
 
 /** Normalizes WhatsApp timestamps (seconds or milliseconds) to milliseconds. */
 function toMillis(value: unknown): number | undefined {
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return undefined;
   return n < 1e12 ? n * 1000 : n;
@@ -161,13 +179,29 @@ export async function listMessagesForChat(
   chatId: string,
   limit = 50,
 ): Promise<any[]> {
+  const page = await listMessagesPage(account, sessionId, chatId, limit, 0);
+  return page.messages;
+}
+
+/** Reads one page of persisted history plus the total row count. */
+export async function listMessagesPage(
+  account: ProviderAccount,
+  sessionId: string,
+  chatId: string,
+  limit = 100,
+  offset = 0,
+): Promise<{ messages: any[]; total: number }> {
   const qs = new URLSearchParams({
     chatId,
     limit: String(Math.min(Math.max(limit, 1), 100)),
+    offset: String(Math.max(offset, 0)),
     inlineMedia: 'false',
   });
   const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`);
-  return asArray(data, 'messages');
+  return {
+    messages: asArray(data, 'messages'),
+    total: Number(data?.total ?? 0) || 0,
+  };
 }
 
 /** Address-book contacts (names + profile picture URLs). */
@@ -189,6 +223,15 @@ export async function getProfilePictures(
   const qs = new URLSearchParams({ ids: ids.slice(0, 50).join(',') });
   const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`);
   return data?.pictures ?? {};
+}
+
+/** Single contact lookup (name, pushName, verifiedName, avatar). */
+export async function getContactById(account: ProviderAccount, sessionId: string, contactId: string): Promise<any> {
+  try {
+    return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}`, 20_000, 2);
+  } catch {
+    return null;
+  }
 }
 
 /** Normalizes a WhatsApp/WWeb id to <number>@c.us form for our own storage. */
@@ -275,12 +318,96 @@ export const openWaProvider: WhatsAppProvider = {
     return fetchPairingCode(account, sessionId, phoneNumber);
   },
 
+  async sendReply(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/reply`, {
+      method: 'POST',
+      headers: headers(account),
+      body: JSON.stringify({ chatId, quotedMessageId, text }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data = await readJson(res);
+    if (!res.ok) throw new Error(`OpenWA 回复失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    return { id: String(data.id ?? data.messageId ?? '') || undefined };
+  },
+
+  async react(account: ProviderAccount, chatId: string, messageId: string, emoji: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/react`, {
+      method: 'POST',
+      headers: headers(account),
+      body: JSON.stringify({ chatId, messageId, emoji }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      const data = await readJson(res);
+      throw new Error(`OpenWA 表情回应失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    }
+  },
+
+  async markRead(account: ProviderAccount, chatId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return;
+    await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/chats/read`, {
+      method: 'POST',
+      headers: headers(account),
+      body: JSON.stringify({ chatId }),
+      signal: AbortSignal.timeout(20_000),
+    }).catch(() => {});
+  },
+
+  async sendMedia(account: ProviderAccount, chatId: string, media) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+    const endpoint =
+      media.kind === 'image' ? 'send-image' : media.kind === 'audio' ? 'send-audio' : media.kind === 'video' ? 'send-video' : 'send-document';
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/${endpoint}`, {
+      method: 'POST',
+      headers: headers(account),
+      body: JSON.stringify({
+        chatId,
+        base64: media.base64,
+        mimetype: media.mimetype,
+        filename: media.filename,
+        caption: media.caption,
+      }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const data = await readJson(res);
+    if (!res.ok) throw new Error(`OpenWA 发送媒体失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    return { id: String(data.id ?? data.messageId ?? '') || undefined };
+  },
+
+  async getMedia(account: ProviderAccount, chatId: string, messageId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
+    const res = await fetch(
+      `${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/media`,
+      { headers: { 'X-API-Key': String(account.config.apiKey ?? '') }, signal: AbortSignal.timeout(120_000) },
+    );
+    const bytes = await res.arrayBuffer();
+    return {
+      status: res.status,
+      contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+      bytes,
+    };
+  },
+
+  async getContact(account: ProviderAccount, contactId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    return getContactById(account, sessionId, contactId);
+  },
+
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {
     const event = String(payload?.event ?? payload?.type ?? '');
     if (event && !/message/i.test(event)) return null;
 
     const data = payload?.data ?? payload ?? {};
     const message = data.message ?? data.msg ?? data ?? {};
+    const type = String(message?.type ?? data?.type ?? 'text');
     const textCandidates: unknown[] = [
       message?.text?.body,
       typeof message?.text === 'string' ? message.text : undefined,
@@ -288,7 +415,8 @@ export const openWaProvider: WhatsAppProvider = {
       data?.body,
       data?.text,
     ];
-    const text = textCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0) ?? '';
+    const found = textCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    const text = found ?? (type !== 'text' ? mediaPlaceholder(type) : '');
     if (!text) return null;
 
     const rawChat =
@@ -307,6 +435,7 @@ export const openWaProvider: WhatsAppProvider = {
         message?.pushName ??
         data?.pushName,
       text: String(text),
+      type,
       fromMe: Boolean(message?.fromMe ?? data?.fromMe ?? false),
       timestamp: toMillis(message?.timestamp ?? data?.timestamp),
       isGroup,

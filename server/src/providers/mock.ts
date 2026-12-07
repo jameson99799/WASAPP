@@ -17,6 +17,30 @@ export const mockProvider: WhatsAppProvider = {
     return { id: `mock-${randomUUID()}` };
   },
 
+  async sendReply(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+
+  async react(): Promise<void> {
+    /* mock */
+  },
+
+  async markRead(): Promise<void> {
+    /* mock */
+  },
+
+  async sendMedia(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+
+  async getMedia(): Promise<{ status: number; contentType: string; bytes: ArrayBuffer }> {
+    return { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0) };
+  },
+
+  async getContact(): Promise<any> {
+    return null;
+  },
+
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {
     if (!payload?.text || !payload?.waChatId) return null;
     return {

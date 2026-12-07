@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
-import { patch, post } from '../api';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { getToken, get, patch, post } from '../api';
 import type { ChatTemplate, Conversation, Message } from '../types';
 import { LANGS, langLabel } from '../types';
+import { WhatsAppText } from './format';
 import {
-  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconPin, IconRefresh, IconSend, IconSpark, IconX,
+  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
   LangPill, Sheet, timeOf,
 } from './ui';
 
@@ -62,6 +63,26 @@ function localTime(tz: string): string {
   }
 }
 
+function dayLabel(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return '今天';
+  const yesterday = new Date(now.getTime() - 86400000);
+  if (d.toDateString() === yesterday.toDateString()) return '昨天';
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return sameYear
+    ? `${d.getMonth() + 1}月${d.getDate()}日`
+    : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+interface SyncJobInfo {
+  status: string;
+  total: number;
+  fetched: number;
+  inserted?: number;
+  error?: string;
+}
+
 function Ticks({ status }: { status: string }) {
   if (status === 'read') return <span className="ticks read"><IconChecks size={14} /></span>;
   if (status === 'delivered') return <span className="ticks"><IconChecks size={14} /></span>;
@@ -79,6 +100,10 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
   const [contactOpen, setContactOpen] = useState(false);
   const [savingContact, setSavingContact] = useState(false);
   const [contactForm, setContactForm] = useState({ name: '', language: 'en', targetLang: 'zh', note: '' });
+  const [replyTo, setReplyTo] = useState<{ id: string; waMessageId: string; text: string } | null>(null);
+  const [reactFor, setReactFor] = useState<string | null>(null);
+  const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
@@ -90,7 +115,43 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     setText('');
     setPreview(null);
     setError('');
+    setReplyTo(null);
+    setReactFor(null);
   }, [conversation.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+    const tick = async () => {
+      try {
+        const r = await get<SyncJobInfo>(`/conversations/${conversation.id}/sync-status`);
+        if (!cancelled) setSyncJob(r);
+      } catch {
+        /* ignore */
+      }
+    };
+    void tick();
+    if (syncJob?.status === 'running') {
+      timer = window.setInterval(tick, 1200);
+    }
+    return () => {
+      cancelled = true;
+      if (timer) window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversation.id, syncJob?.status]);
+
+  const prevSync = useRef<string | null>(null);
+  useEffect(() => {
+    const status = syncJob?.status ?? null;
+    if (prevSync.current === 'running' && status && status !== 'running') {
+      void onRefreshMessages();
+      if (status === 'done') onToast('ok', `同步完成：${syncJob?.fetched ?? 0} 条`);
+      else onToast('err', `同步失败：${syncJob?.error ?? ''}`);
+    }
+    prevSync.current = status;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncJob?.status]);
 
   function grow() {
     const ta = taRef.current;
@@ -122,11 +183,12 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     setError('');
     try {
       const message = await post<Message>(`/conversations/${conversation.id}/messages`, preview
-        ? { text, translate: true, targetLang: conversation.contact.language || 'en' }
-        : { text });
+        ? { text, translate: true, targetLang: conversation.contact.language || 'en', replyToWaId: replyTo?.waMessageId }
+        : { text, replyToWaId: replyTo?.waMessageId });
       onSent(message);
       setText('');
       setPreview(null);
+      setReplyTo(null);
       if (taRef.current) taRef.current.style.height = 'auto';
     } catch (e: any) {
       setError(e.message ?? '发送失败');
@@ -140,14 +202,64 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     if (action) return;
     setAction('sync');
     try {
-      const r = await post<{ messages: number }>(`/conversations/${conversation.id}/sync-history`, { limit: 100 });
-      await onRefreshMessages();
-      onToast('ok', `同步了 ${r.messages} 条历史消息`);
+      const job = await post<SyncJobInfo>(`/conversations/${conversation.id}/sync-full`);
+      setSyncJob(job);
+      onToast('ok', '已开始同步全部消息…');
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
       setAction(null);
     }
+  }
+
+  async function react(messageId: string, emoji: string) {
+    setReactFor(null);
+    try {
+      await post(`/messages/${messageId}/react`, { emoji });
+      await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function openMedia(messageId: string) {
+    try {
+      const res = await fetch(`/api/messages/${messageId}/media`, {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      });
+      if (!res.ok) throw new Error('媒体不可用');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank');
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function pickFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > 25 * 1024 * 1024) {
+      onToast('err', '文件超过 25MB');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await post(`/conversations/${conversation.id}/media`, {
+          base64: String(reader.result),
+          mimetype: file.type || 'application/octet-stream',
+          filename: file.name,
+        });
+        await onRefreshMessages();
+        onToast('ok', '已发送');
+      } catch (e: any) {
+        onToast('err', e.message);
+      }
+    };
+    reader.readAsDataURL(file);
   }
 
   async function translateAll() {
@@ -216,7 +328,13 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         <button className="chat-identity" onClick={openContact} title="查看联系人信息">
           <Avatar name={conversation.contact.name} size={40} src={conversation.contact.avatar} />
           <div className="chat-title">
-            <strong>{conversation.contact.name}</strong>
+            <strong>
+              {conversation.contact.name}
+              {(conversation.contact.isBusiness || conversation.contact.verifiedName) && (
+                <span className="biz-badge">官方</span>
+              )}
+              {conversation.isGroup && <span className="mini-tag">群</span>}
+            </strong>
             <span className="muted">
               {conversation.contact.waId} · {langLabel(conversation.contact.language)}
               {region ? ` · ${region.name} ${localTime(region.tz)}` : ''}
@@ -224,7 +342,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
           </div>
         </button>
         <LangPill code={conversation.contact.language} />
-        <button className="icon-btn" title="同步历史消息" disabled={action !== null} onClick={syncHistory}>
+        <button className="icon-btn" title="同步全部历史消息" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
           <IconRefresh />
         </button>
         <button className="icon-btn accent" title="翻译本会话" disabled={action !== null} onClick={translateAll}>
@@ -235,44 +353,109 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         </button>
       </header>
 
+      {syncJob && (syncJob.status === 'running' || syncJob.status === 'done' || syncJob.status === 'error') && (
+        <div className="sync-banner">
+          <span>
+            {syncJob.status === 'running'
+              ? `同步中 ${syncJob.fetched}/${syncJob.total || '…'}`
+              : syncJob.status === 'done'
+                ? `已同步 ${syncJob.fetched} 条`
+                : `同步失败：${syncJob.error ?? ''}`}
+          </span>
+          {syncJob.status === 'running' && (
+            <span className="sync-bar">
+              <i style={{ width: `${syncJob.total > 0 ? Math.min(100, Math.round((syncJob.fetched / syncJob.total) * 100)) : 8}%` }} />
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="messages" ref={scrollRef}>
-        <div className="day-divider">今天</div>
-        {messages.map((m) => (
-          <div key={m.id} className={`msg-row ${m.direction}`}>
-            <div className="bubble">
-              {conversation.isGroup && m.direction === 'in' && m.senderName && (
-                <div className="sender-line">
-                  <Avatar name={m.senderName} size={18} />
-                  <span>{m.senderName}</span>
+        {messages.map((m, index) => {
+          const previous = messages[index - 1];
+          const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
+          return (
+            <Fragment key={m.id}>
+              {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
+              <div className={`msg-row ${m.direction}`}>
+                <div className="bubble">
+                  {conversation.isGroup && m.direction === 'in' && m.senderName && (
+                    <div className="sender-line">
+                      <Avatar name={m.senderName} size={18} />
+                      <span>{m.senderName}</span>
+                    </div>
+                  )}
+                  <div className="bubble-text"><WhatsAppText text={m.text} /></div>
+                  {m.type !== 'text' && m.waMessageId && (
+                    <button className="media-btn" onClick={() => openMedia(m.id)}>
+                      查看 / 下载{m.type === 'image' ? '图片' : m.type === 'video' ? '视频' : m.type === 'audio' || m.type === 'voice' ? '语音' : '文件'}
+                    </button>
+                  )}
+                  {m.translation && (
+                    <div className="bubble-trans">
+                      <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
+                      <span><WhatsAppText text={m.translation} /></span>
+                    </div>
+                  )}
+                  {m.reaction && <div className="bubble-reaction">{m.reaction}</div>}
+                  <div className="bubble-meta">
+                    {!m.translation && (
+                      <button
+                        className="msg-trans"
+                        title="翻译这条消息"
+                        disabled={translating.includes(m.id)}
+                        onClick={() => translateOne(m.id)}
+                      >
+                        {translating.includes(m.id) ? '…' : '译'}
+                      </button>
+                    )}
+                    {m.waMessageId && (
+                      <>
+                        <button
+                          className="msg-act"
+                          title="回复"
+                          onClick={() => setReplyTo({ id: m.id, waMessageId: m.waMessageId!, text: m.text })}
+                        >
+                          ↩
+                        </button>
+                        <button
+                          className="msg-act"
+                          title="表情回应"
+                          onClick={() => setReactFor(reactFor === m.id ? null : m.id)}
+                        >
+                          🙂
+                        </button>
+                      </>
+                    )}
+                    <span>{timeOf(m.createdAt)}</span>
+                    {m.direction === 'out' && <Ticks status={m.status} />}
+                  </div>
+                  {reactFor === m.id && (
+                    <div className="react-row">
+                      {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
+                        <button key={emoji} onClick={() => react(m.id, emoji)}>{emoji}</button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-              <div className="bubble-text">{m.text}</div>
-              {m.translation && (
-                <div className="bubble-trans">
-                  <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
-                  <span>{m.translation}</span>
-                </div>
-              )}
-              <div className="bubble-meta">
-                {!m.translation && (
-                  <button
-                    className="msg-trans"
-                    title="翻译这条消息"
-                    disabled={translating.includes(m.id)}
-                    onClick={() => translateOne(m.id)}
-                  >
-                    {translating.includes(m.id) ? '…' : '译'}
-                  </button>
-                )}
-                <span>{timeOf(m.createdAt)}</span>
-                {m.direction === 'out' && <Ticks status={m.status} />}
               </div>
-            </div>
-          </div>
-        ))}
+            </Fragment>
+          );
+        })}
       </div>
 
       <footer className="composer">
+        {replyTo && (
+          <div className="preview-bar reply-bar">
+            <div className="preview-text">
+              <span className="trans-tag">回复</span>
+              <span>{replyTo.text.slice(0, 90)}</span>
+            </div>
+            <button className="icon-btn" onClick={() => setReplyTo(null)} aria-label="取消回复">
+              <IconX size={16} />
+            </button>
+          </div>
+        )}
         {preview && (
           <div className="preview-bar">
             <div className="preview-text">
@@ -286,6 +469,10 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         )}
         {error && <div className="composer-error">{error}</div>}
         <div className="composer-row">
+          <button className="icon-btn" title="发送图片/文件" onClick={() => fileRef.current?.click()}>
+            <IconPaperclip />
+          </button>
+          <input ref={fileRef} type="file" hidden onChange={pickFile} />
           <button className="icon-btn" title="话术" onClick={() => setTplOpen(true)}>
             <IconBook />
           </button>

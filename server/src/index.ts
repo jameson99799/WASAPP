@@ -8,7 +8,7 @@ import { verifyToken } from './auth.js';
 import { registerRoutes } from './routes.js';
 import { addClient } from './ws.js';
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' } });
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024 });
 
 await app.register(cors, { origin: true });
 await app.register(websocket);

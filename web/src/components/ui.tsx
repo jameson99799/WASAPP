@@ -45,6 +45,7 @@ export const IconCopy = svg(<><rect x="9" y="9" width="13" height="13" rx="2" />
 export const IconGlobe = svg(<><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a15 15 0 010 18 15 15 0 010-18z" /></>);
 export const IconZap = svg(<path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" />);
 export const IconPin = svg(<><path d="M12 17v5" /><path d="M9 10.8V4h6v6.8l2 3.2H7l2-3.2z" /></>);
+export const IconPaperclip = svg(<path d="M21.4 11.05l-8.49 8.49a5.5 5.5 0 01-7.78-7.78l8.49-8.49a3.7 3.7 0 015.23 5.23l-8.49 8.49a1.85 1.85 0 01-2.62-2.62l7.78-7.78" />);
 export const IconSearchOff = IconSearch;
 
 export function Avatar({ name, size = 48, src }: { name: string; size?: number; src?: string | null }) {
