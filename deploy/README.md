@@ -5,6 +5,20 @@
 - OpenWA 固定用 **Baileys** 引擎（`ENGINE_TYPE=baileys`），不启动 Chromium
 - 容器内存限制：API 512 MB，OpenWA 1200 MB
 - 预计实际占用：API ~150 MB，OpenWA ~300–500 MB
+- 本项目端口：API `18787`、OpenWA `12785`，与现有项目（3001、7865、80/443）不冲突
+
+## IP 直连测试（无域名时）
+
+`.env` 里设置：
+
+```ini
+BIND_HOST=0.0.0.0
+```
+
+然后在腾讯云安全组放行 TCP `18787`，手机/电脑访问 `http://<公网IP>:18787`。
+测试完成后改回 `BIND_HOST=127.0.0.1`，再走 Nginx + HTTPS。
+
+容器访问宿主机 AI8-Hub：接口地址填 `http://host.docker.internal:7865/v1`。
 
 ## 隔离
 

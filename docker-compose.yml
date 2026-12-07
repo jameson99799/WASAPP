@@ -4,9 +4,12 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: wasapp-api
-    # 只监听本机，由 Nginx 反代；测试阶段可用 SSH 隧道访问
+    # 默认只监听本机（生产用 Nginx 反代）；IP 直连测试时设 BIND_HOST=0.0.0.0
     ports:
-      - "127.0.0.1:${API_PORT:-18787}:8787"
+      - "${BIND_HOST:-127.0.0.1}:${API_PORT:-18787}:8787"
+    extra_hosts:
+      # 让容器能访问宿主机上的 AI8-Hub（host.docker.internal:7865）
+      - "host.docker.internal:host-gateway"
     environment:
       ACCESS_KEY: ${ACCESS_KEY:-dev-key}
       TOKEN_SECRET: ${TOKEN_SECRET:-please-change-me}
