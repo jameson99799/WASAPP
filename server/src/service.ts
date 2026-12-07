@@ -239,7 +239,9 @@ export function ingest(accountId: string, event: IncomingEvent) {
   }
 
   const conv = ensureConversation(accountId, event.waChatId, event.contactName);
-  const at = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
+  const rawAt = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
+  // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.
+  const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
   const id = uid('m');
   const direction = event.fromMe ? 'out' : 'in';
   db.prepare(

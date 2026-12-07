@@ -61,6 +61,17 @@ export async function registerWebhook(
   }
 }
 
+function isOnline(status: string): boolean {
+  return /connected|ready|authenticated|online|open/i.test(status || '');
+}
+
+/** Normalizes WhatsApp timestamps (seconds or milliseconds) to milliseconds. */
+function toMillis(value: unknown): number | undefined {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n < 1e12 ? n * 1000 : n;
+}
+
 /** Starts a session; OpenWA may already have started it, so 400/409 is tolerated. */
 export async function startSession(account: ProviderAccount, sessionId: string): Promise<void> {
   try {
@@ -126,6 +137,11 @@ export const openWaProvider: WhatsAppProvider = {
 
     await startSession(account, sessionId);
 
+    const current = await readSessionStatus(account, sessionId);
+    if (isOnline(current)) {
+      return { status: current, sessionId };
+    }
+
     const qrRes = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/qr`, {
       headers: headers(account),
       signal: AbortSignal.timeout(20_000),
@@ -136,9 +152,13 @@ export const openWaProvider: WhatsAppProvider = {
     }
 
     // No QR means either "not ready yet" or "already authenticated" (HTTP 400).
-    // Always report the session's real status instead of a fixed "starting".
-    const current = await readSessionStatus(account, sessionId);
-    return { status: current, sessionId };
+    // Poll briefly so a transient "starting" settles into the real state.
+    let status = await readSessionStatus(account, sessionId);
+    for (let i = 0; i < 4 && !isOnline(status) && /start|connect|init|pending|qr/i.test(status); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      status = await readSessionStatus(account, sessionId);
+    }
+    return { status, sessionId };
   },
 
   async status(account: ProviderAccount): Promise<string> {
@@ -176,12 +196,14 @@ export const openWaProvider: WhatsAppProvider = {
 
     const data = payload?.data ?? payload ?? {};
     const message = data.message ?? data.msg ?? data ?? {};
-    const text: string =
-      message?.text?.body ??
-      (typeof message?.text === 'string' ? message.text : '') ??
-      message?.body ??
-      data?.text ??
-      '';
+    const textCandidates: unknown[] = [
+      message?.text?.body,
+      typeof message?.text === 'string' ? message.text : undefined,
+      message?.body,
+      data?.body,
+      data?.text,
+    ];
+    const text = textCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0) ?? '';
     if (!text) return null;
 
     const rawChat =
@@ -191,10 +213,15 @@ export const openWaProvider: WhatsAppProvider = {
     return {
       waMessageId: String(message?.id?._serialized ?? message?.id ?? data?.id ?? '') || undefined,
       waChatId: normalizeChatId(String(rawChat)),
-      contactName: data?.contactName ?? message?.pushName ?? data?.pushName,
+      contactName:
+        data?.contactName ??
+        data?.contact?.name ??
+        data?.contact?.pushName ??
+        message?.pushName ??
+        data?.pushName,
       text: String(text),
       fromMe: Boolean(message?.fromMe ?? data?.fromMe ?? false),
-      timestamp: Number(message?.timestamp ?? data?.timestamp ?? Date.now()),
+      timestamp: toMillis(message?.timestamp ?? data?.timestamp),
     };
   },
 };
