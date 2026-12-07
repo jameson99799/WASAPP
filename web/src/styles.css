@@ -157,7 +157,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .conv.on { background: var(--accent-soft); }
 .conv-main { flex: 1; min-width: 0; }
 .conv-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.conv-name { font-weight: 650; font-size: 15px; display: flex; align-items: center; gap: 5px; }
+.conv-name { font-weight: 650; font-size: 15px; display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; white-space: nowrap; }
 .conv-name .pin { color: var(--accent); }
 .conv-time { font-size: 11px; color: var(--muted); flex: none; }
 .conv-preview {
