@@ -83,7 +83,7 @@ export function ConversationList(props: Props) {
               className={`conv ${activeId === c.id ? 'on' : ''}`}
               onClick={() => onSelect(c)}
             >
-              <Avatar name={c.contact.name} size={48} />
+              <Avatar name={c.contact.name} size={48} src={c.contact.avatar} />
               <div className="conv-main">
                 <div className="conv-row">
                   <span className="conv-name">

@@ -27,6 +27,38 @@ async function readJson(res: Response): Promise<any> {
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** GET with retry/backoff for OpenWA's rate limiter (429) and transient errors. */
+async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000, retries = 5): Promise<any> {
+  let lastError: any = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let res: Response;
+    try {
+      res = await fetch(`${base(account)}${path}`, {
+        headers: headers(account),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      lastError = e;
+      await sleep(400 * (attempt + 1));
+      continue;
+    }
+    if (res.status === 429) {
+      const retryAfter = Number(res.headers.get('retry-after'));
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 700 * (attempt + 1);
+      lastError = new Error('OpenWA 限流（429）');
+      await sleep(Math.min(Math.max(wait, 500), 8000));
+      continue;
+    }
+    if (!res.ok) throw new Error(`${path.split('?')[0]} 返回 ${res.status}`);
+    return readJson(res);
+  }
+  throw lastError ?? new Error('OpenWA 请求失败');
+}
+
 /** Reads the session's current status from OpenWA. */
 export async function readSessionStatus(account: ProviderAccount, sessionId: string): Promise<string> {
   const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}`, {
@@ -109,12 +141,7 @@ export async function fetchPairingCode(
 /** Lists chats held by the gateway (most recent first). */
 export async function listChats(account: ProviderAccount, sessionId: string, limit = 200): Promise<any[]> {
   const qs = new URLSearchParams({ limit: String(Math.min(Math.max(limit, 1), 1000)) });
-  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/chats?${qs}`, {
-    headers: headers(account),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new Error(`OpenWA 聊天列表失败 ${res.status}`);
-  const data = await readJson(res);
+  const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/chats?${qs}`);
   return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
 }
 
@@ -130,13 +157,29 @@ export async function listMessagesForChat(
     limit: String(Math.min(Math.max(limit, 1), 100)),
     inlineMedia: 'false',
   });
-  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`, {
-    headers: headers(account),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new Error(`OpenWA 历史消息失败 ${res.status}`);
-  const data = await readJson(res);
+  const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`);
   return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+}
+
+/** Address-book contacts (names + profile picture URLs). */
+export async function listContacts(account: ProviderAccount, sessionId: string, limit = 1000): Promise<any[]> {
+  const data = await apiGet(
+    account,
+    `/sessions/${encodeURIComponent(sessionId)}/contacts?limit=${Math.min(Math.max(limit, 1), 1000)}`,
+  );
+  return Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+}
+
+/** Batch profile pictures (max 50 per request). */
+export async function getProfilePictures(
+  account: ProviderAccount,
+  sessionId: string,
+  ids: string[],
+): Promise<Record<string, string | null>> {
+  if (ids.length === 0) return {};
+  const qs = new URLSearchParams({ ids: ids.slice(0, 50).join(',') });
+  const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`);
+  return data?.pictures ?? {};
 }
 
 /** Normalizes a WhatsApp/WWeb id to <number>@c.us form for our own storage. */

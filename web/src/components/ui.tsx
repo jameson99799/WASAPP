@@ -47,11 +47,23 @@ export const IconZap = svg(<path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" />);
 export const IconPin = svg(<><path d="M12 17v5" /><path d="M9 10.8V4h6v6.8l2 3.2H7l2-3.2z" /></>);
 export const IconSearchOff = IconSearch;
 
-export function Avatar({ name, size = 48 }: { name: string; size?: number }) {
+export function Avatar({ name, size = 48, src }: { name: string; size?: number; src?: string | null }) {
+  const [failed, setFailed] = React.useState(false);
   const seed = Array.from(name || '?').reduce((a, c) => a + c.charCodeAt(0), 0);
   const hue = seed % 360;
   const hue2 = (hue + 45) % 360;
   const initials = (name || '?').trim().slice(0, 1).toUpperCase() + ((name || '').trim().length > 1 ? (name || '').trim().slice(1, 2) : '');
+  if (src && !failed) {
+    return (
+      <img
+        className="avatar avatar-img"
+        src={src}
+        alt={name}
+        style={{ width: size, height: size }}
+        onError={() => setFailed(true)}
+      />
+    );
+  }
   return (
     <span
       className="avatar"

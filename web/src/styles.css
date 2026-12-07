@@ -95,6 +95,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   border-radius: 50%; color: #fff; font-weight: 650; flex: none;
   letter-spacing: 0.02em; user-select: none;
 }
+.avatar-img { object-fit: cover; background: var(--panel-2); }
 
 .pill {
   display: inline-flex; align-items: center; padding: 3px 9px;

@@ -324,61 +324,112 @@ export async function syncAccountHistory(
   const sessionId = String(pa.config.sessionId ?? '');
   if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
 
-  const { listChats, listMessagesForChat, normalizeChatId } = await import('./providers/openwa.js');
-  const chatLimit = Math.min(Math.max(opts.chatLimit ?? 50, 1), 500);
+  const { listChats, listMessagesForChat, listContacts, getProfilePictures, normalizeChatId } = await import(
+    './providers/openwa.js'
+  );
+  const chatLimit = Math.min(Math.max(opts.chatLimit ?? 60, 1), 500);
   const perChat = Math.min(Math.max(opts.messagesPerChat ?? 30, 1), 100);
 
   const chats = await listChats(pa, sessionId, chatLimit);
-  const relevant = chats.filter((c: any) => !/status|broadcast|channel/i.test(String(c?.kind ?? '')));
+  const contacts = await listContacts(pa, sessionId, 1000).catch(() => []);
+  const byId = new Map<string, any>();
+  const byNumber = new Map<string, any>();
+  for (const c of contacts) {
+    if (c?.id) byId.set(String(c.id), c);
+    if (c?.number) byNumber.set(String(c.number), c);
+  }
+
   const db = getDb();
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const relevant = chats.filter((c: any) => !/status|broadcast|channel/i.test(String(c?.kind ?? '')));
   let conversations = 0;
   let inserted = 0;
+  let failed = 0;
+  const avatarIds: string[] = [];
 
-  for (let i = 0; i < relevant.length; i += 4) {
-    await Promise.all(
-      relevant.slice(i, i + 4).map(async (chat: any) => {
-        const chatId = String(chat?.id ?? '');
-        if (!chatId) return;
-        const waChatId = normalizeChatId(chatId);
-        const rawName = String(chat?.name || chat?.phone || '').trim();
-        const name = rawName || waChatId.replace(/@.*$/, '');
-        const conv = ensureConversation(accountId, waChatId, name);
-        conversations += 1;
-        db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(name, conv.contact_id);
+  // Sequential on purpose: OpenWA's default limiter is 10 req/s and 100 req/min.
+  for (const chat of relevant) {
+    const chatId = String(chat?.id ?? '');
+    if (!chatId) continue;
+    const waChatId = normalizeChatId(chatId);
+    const digits = waChatId.replace(/@.*$/, '');
+    const contact =
+      byId.get(chatId) ??
+      byId.get(waChatId) ??
+      byNumber.get(digits) ??
+      byNumber.get(String(chat?.phone ?? '')) ??
+      null;
 
-        const rows = await listMessagesForChat(pa, sessionId, chatId, perChat);
-        for (const m of rows) {
-          const text = extractMessageText(m);
-          if (!text) continue;
-          const fromMe = Boolean(m?.fromMe ?? m?.direction === 'outgoing');
-          const result = ingest(
-            accountId,
-            {
-              waChatId,
-              contactName: name,
-              text,
-              fromMe,
-              timestamp: toMillis(m?.timestamp ?? m?.createdAt ?? m?.time),
-              waMessageId: m?.id ? String(m.id) : undefined,
-            },
-            { silent: true, translate: false },
-          );
-          if (result) inserted += 1;
-        }
+    const rawName = String(chat?.name || contact?.name || contact?.pushName || chat?.phone || '').trim();
+    const name = rawName || digits;
+    const avatar = contact?.profilePicUrl ?? null;
 
-        const unread = Number(chat?.unreadCount ?? 0) || 0;
-        const lastAt = toMillis(chat?.timestamp) ?? Date.now();
-        db.prepare('UPDATE conversations SET unread = ?, last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(
-          unread,
-          lastAt,
-          conv.id,
+    const conv = ensureConversation(accountId, waChatId, name);
+    conversations += 1;
+    db.prepare('UPDATE contacts SET avatar = COALESCE(?, avatar) WHERE id = ?').run(avatar, conv.contact_id);
+    if (rawName && !/^\d+$/.test(rawName)) {
+      db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(rawName, conv.contact_id);
+    }
+    if (!avatar) avatarIds.push(chatId);
+
+    let maxAt = 0;
+    try {
+      const rows = await listMessagesForChat(pa, sessionId, chatId, perChat);
+      for (const m of rows) {
+        const text = extractMessageText(m);
+        if (!text) continue;
+        const ts = toMillis(m?.timestamp ?? m?.createdAt ?? m?.time);
+        if (ts && ts > maxAt) maxAt = ts;
+        const result = ingest(
+          accountId,
+          {
+            waChatId,
+            contactName: name,
+            text,
+            fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
+            timestamp: ts,
+            waMessageId: m?.id ? String(m.id) : undefined,
+          },
+          { silent: true, translate: false },
         );
-      }),
+        if (result) inserted += 1;
+      }
+    } catch {
+      failed += 1;
+    }
+
+    const unread = Number(chat?.unreadCount ?? 0) || 0;
+    const lastAt = maxAt || toMillis(chat?.timestamp) || Date.now();
+    const pinned = chat?.pinned ? 1 : 0;
+    db.prepare('UPDATE conversations SET unread = ?, pinned = ?, last_message_at = ? WHERE id = ?').run(
+      unread,
+      pinned,
+      lastAt,
+      conv.id,
     );
+    await sleep(160);
+  }
+
+  // Avatars for chats that were not in the address book (max 50 per request).
+  for (let i = 0; i < avatarIds.length; i += 50) {
+    try {
+      const pics = await getProfilePictures(pa, sessionId, avatarIds.slice(i, i + 50));
+      for (const [id, url] of Object.entries(pics)) {
+        if (!url) continue;
+        const waChatId = normalizeChatId(id);
+        const found = db
+          .prepare('SELECT contact_id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
+          .get(accountId, waChatId) as { contact_id: string } | undefined;
+        if (found) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, found.contact_id);
+      }
+    } catch {
+      /* avatars are best-effort */
+    }
+    await sleep(400);
   }
 
   broadcast({ type: 'history.synced', accountId, conversations, messages: inserted });
-  return { conversations, messages: inserted };
+  return { conversations, messages: inserted, failed };
 }
 
 /** Pulls recent messages for one conversation from OpenWA. */

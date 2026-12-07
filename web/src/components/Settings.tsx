@@ -238,12 +238,15 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     if (!window.confirm('从 OpenWA 同步最近聊天和历史消息？数据多时可能需要几十秒。')) return;
     onToast('ok', '正在同步历史…');
     try {
-      const r = await post<{ conversations: number; messages: number }>(`/accounts/${acc.id}/sync-history`, {
+      const r = await post<{ conversations: number; messages: number; failed?: number }>(`/accounts/${acc.id}/sync-history`, {
         chatLimit: 60,
         messagesPerChat: 30,
       });
       await onRefresh();
-      onToast('ok', `同步完成：${r.conversations} 个会话 / ${r.messages} 条消息`);
+      onToast(
+        r.failed ? 'err' : 'ok',
+        `同步完成：${r.conversations} 个会话 / ${r.messages} 条消息${r.failed ? `，${r.failed} 个会话被限流跳过` : ''}`,
+      );
     } catch (e: any) {
       onToast('err', e.message);
     }

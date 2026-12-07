@@ -139,7 +139,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         <button className="icon-btn only-mobile" onClick={onBack} aria-label="返回">
           <IconBack />
         </button>
-        <Avatar name={conversation.contact.name} size={40} />
+        <Avatar name={conversation.contact.name} size={40} src={conversation.contact.avatar} />
         <div className="chat-title">
           <strong>{conversation.contact.name}</strong>
           <span className="muted">
