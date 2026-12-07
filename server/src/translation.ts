@@ -75,15 +75,15 @@ export async function translateText(input: {
   target: string;
   configId?: string;
   useCache?: boolean;
-}): Promise<TranslateResult> {
-  const text = (input.text ?? '').trim();
+  noCache?: boolean;
+}): Promise<TranslateResult> {  const text = (input.text ?? '').trim();
   if (!text) throw Object.assign(new Error('空文本'), { code: 'EMPTY_TEXT' });
   const cfg = pickConfig(input.configId);
   if (!cfg) throw Object.assign(new Error('尚未配置 AI 翻译接口，请先到设置中添加'), { code: 'NO_AI_CONFIG' });
   if (!cfg.url || !cfg.model) throw Object.assign(new Error(`AI 配置「${cfg.name}」缺少接口地址或模型`), { code: 'AI_CONFIG_INCOMPLETE' });
 
   const key = cacheKey(cfg.id, input.target, text);
-  if (input.useCache !== false) {
+  if (input.useCache !== false && !input.noCache) {
     const hit = db().prepare('SELECT translated FROM translate_cache WHERE key = ?').get(key) as { translated: string } | undefined;
     if (hit) return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
   }
@@ -168,4 +168,55 @@ export async function listModels(input: { url: string; api_key: string }): Promi
   const json = JSON.parse(raw);
   const items: any[] = json?.data ?? json?.models ?? [];
   return items.map((m) => m?.id ?? m?.name).filter((x: any) => typeof x === 'string');
+}
+
+/** OpenAI-compatible speech-to-text endpoint derived from the engine base URL. */
+export function transcriptionUrl(base: string): string {
+  let url = base.trim().replace(/\/+$/, '');
+  url = url.replace(/\/chat\/completions$/i, '');
+  if (!/\/audio\/transcriptions$/i.test(url)) url += '/audio/transcriptions';
+  return url;
+}
+
+/** Transcribes an audio buffer with an OpenAI-compatible /audio/transcriptions endpoint. */
+export async function transcribeAudio(input: {
+  buffer: Buffer;
+  mimetype: string;
+  filename?: string;
+  configId?: string;
+  model: string;
+}): Promise<{ text: string; configId: string; model: string }> {
+  const cfg = pickConfig(input.configId);
+  if (!cfg) throw Object.assign(new Error('尚未配置语音转文字接口，请先在设置里选择'), { code: 'NO_AI_CONFIG' });
+  if (!cfg.url) throw Object.assign(new Error('语音接口缺少地址'), { code: 'AI_CONFIG_INCOMPLETE' });
+  const model = (input.model || '').trim() || 'whisper-1';
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(input.buffer)], { type: input.mimetype || 'audio/ogg' }), input.filename || 'voice.ogg');
+  form.append('model', model);
+  form.append('response_format', 'json');
+
+  const res = await fetch(transcriptionUrl(cfg.url), {
+    method: 'POST',
+    headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
+    body: form,
+    signal: AbortSignal.timeout(120_000),
+  });
+  const raw = await res.text();
+  if (!res.ok) {
+    let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
+    if (res.status === 404) message = '该接口没有 /audio/transcriptions（不支持 Whisper 语音转文字）';
+    else if (res.status === 401 || res.status === 403) message = `语音接口鉴权失败（${res.status}）`;
+    else if (res.status === 429) message = '语音接口请求过于频繁（429），请稍后再试';
+    else if (res.status === 503) message = '语音接口当前没有可用的语音模型（503）';
+    throw Object.assign(new Error(message), { code: 'ASR_HTTP', status: res.status });
+  }
+  let json: any = {};
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error(`语音接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'ASR_BAD_JSON' });
+  }
+  const text = String(json?.text ?? '').trim();
+  if (!text) throw Object.assign(new Error('语音转文字结果为空'), { code: 'ASR_EMPTY' });
+  return { text, configId: cfg.id, model };
 }

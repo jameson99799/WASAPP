@@ -1,6 +1,6 @@
 import { getDb, uid } from './db.js';
 import { providerFor, type ProviderAccount } from './providers/index.js';
-import { translateText } from './translation.js';
+import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
@@ -240,6 +240,8 @@ export function messageDto(row: MessageRow) {
     senderName: row.sender_name,
     senderId: row.sender_id,
     reaction: row.reaction,
+    transcript: row.transcript,
+    transcriptTranslation: row.transcript_translation,
     status: row.status,
     createdAt: row.created_at,
   };
@@ -259,10 +261,10 @@ function scheduleAutoSync(conversationId: string): void {
   if (autoSyncing.has(conversationId)) return;
   autoSyncing.add(conversationId);
   setTimeout(() => {
-    void syncConversationHistory(conversationId, 60)
+    void startFullConversationSync(conversationId)
       .catch(() => {})
       .finally(() => autoSyncing.delete(conversationId));
-  }, 1200);
+  }, 1500);
 }
 
 export function ingest(
@@ -304,6 +306,7 @@ export function ingest(
 
   const id = uid('m');
   const direction = event.fromMe ? 'out' : 'in';
+  const eventType = event.type ?? 'text';
   db.prepare(
     'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
@@ -312,7 +315,7 @@ export function ingest(
     accountId,
     event.waMessageId ?? null,
     direction,
-    event.type ?? 'text',
+    eventType,
     event.text,
     null,
     null,
@@ -363,6 +366,18 @@ export function ingest(
     scheduleAutoSync(conv.id);
   }
 
+  if (
+    !opts.silent &&
+    direction === 'in' &&
+    /audio|voice/i.test(eventType) &&
+    getSetting('auto_translate_inbound', '1') === '1' &&
+    getSetting('asr_config_id', '')
+  ) {
+    setTimeout(() => {
+      void transcribeMessage(id).catch(() => {});
+    }, 3000);
+  }
+
   return messageDto(row);
 }
 
@@ -380,6 +395,16 @@ function extractMessageText(m: any): string {
   const candidates = [m?.body, m?.text, m?.text?.body, m?.caption, m?.content?.text];
   const found = candidates.find((v) => typeof v === 'string' && v.trim().length > 0);
   return found ? String(found) : '';
+}
+
+function messageTimeMs(m: any): number | undefined {
+  return (
+    toMillis(m?.timestamp) ??
+    toMillis(m?.createdAt) ??
+    toMillis(m?.time) ??
+    toMillis(m?.meta?.timestamp) ??
+    toMillis(m?.metadata?.timestamp)
+  );
 }
 
 function placeholderForType(type: string | undefined | null): string {
@@ -516,7 +541,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
           text,
           type: String(m?.type ?? 'text'),
           fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
-          timestamp: toMillis(m?.timestamp ?? m?.createdAt ?? m?.time),
+          timestamp: messageTimeMs(m),
           waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
           isGroup: Boolean(conv.is_group),
           senderName: m?.chatName ?? undefined,
@@ -558,6 +583,14 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
       if (info.verifiedName) db.prepare('UPDATE contacts SET verified_name = ? WHERE id = ?').run(String(info.verifiedName), conv.contact_id);
       if (info.isBusiness || info.isEnterprise) db.prepare('UPDATE contacts SET is_business = 1 WHERE id = ?').run(conv.contact_id);
       if (info.profilePicUrl) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(info.profilePicUrl, conv.contact_id);
+      const number = String(info.number ?? '').replace(/\D/g, '');
+      if (number) {
+        try {
+          db.prepare('UPDATE OR IGNORE contacts SET wa_id = ? WHERE id = ?').run(number, conv.contact_id);
+        } catch {
+          /* keep the old number on conflict */
+        }
+      }
     } else if (digits) {
       const pics = await getProfilePictures(pa, sessionId, [`${digits}@c.us`]);
       const url = pics[`${digits}@c.us`];
@@ -670,6 +703,55 @@ export async function getMessageMedia(messageId: string) {
   return provider.getMedia(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id);
 }
 
+const transcribing = new Set<string>();
+
+/** Voice message → transcript (+ translated transcript). */
+export async function transcribeMessage(messageId: string) {
+  if (transcribing.has(messageId)) throw new Error('该语音正在转写中');
+  transcribing.add(messageId);
+  try {
+    const db = getDb();
+    const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
+    if (!m) throw new Error('消息不存在');
+    if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID');
+    const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
+    const account = accountRow(m.account_id);
+    if (!account) throw new Error('账号不存在');
+    const provider = await providerFor(toProviderAccount(account));
+    if (!provider.getMedia) throw new Error('该账号类型不支持媒体下载');
+    const media = await provider.getMedia(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id);
+    if (media.status !== 200) {
+      throw new Error('语音文件不可用：请在 OpenWA 设置 CHAT_MEDIA_ARCHIVE_ENABLED=true 并重新同步该会话');
+    }
+    const result = await transcribeAudio({
+      buffer: Buffer.from(media.bytes),
+      mimetype: media.contentType || 'audio/ogg',
+      filename: 'voice.ogg',
+      configId: getSetting('asr_config_id', '') || undefined,
+      model: getSetting('asr_model', 'whisper-1'),
+    });
+    db.prepare('UPDATE messages SET transcript = ? WHERE id = ?').run(result.text, messageId);
+
+    const target = conv.target_lang || getSetting('default_lang', 'zh');
+    try {
+      const translated = await translateText({ text: result.text, target });
+      db.prepare('UPDATE messages SET transcript_translation = ?, translated_lang = ? WHERE id = ?').run(
+        translated.text,
+        translated.target,
+        messageId,
+      );
+    } catch {
+      /* transcription is still useful without a translation */
+    }
+
+    const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow;
+    broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
+    return messageDto(updated);
+  } finally {
+    transcribing.delete(messageId);
+  }
+}
+
 /** Pulls chats + recent messages from the OpenWA gateway into our DB (no translation). */
 export async function syncAccountHistory(
   accountId: string,
@@ -725,6 +807,14 @@ export async function syncAccountHistory(
     const conv = ensureConversation(accountId, waChatId, name, Boolean(chat?.isGroup));
     conversations += 1;
     db.prepare('UPDATE contacts SET avatar = COALESCE(?, avatar) WHERE id = ?').run(avatar, conv.contact_id);
+    const phone = String(chat?.phone || contact?.number || '').trim();
+    if (/^\d+$/.test(phone)) {
+      try {
+        db.prepare('UPDATE OR IGNORE contacts SET wa_id = ? WHERE id = ?').run(phone, conv.contact_id);
+      } catch {
+        /* keep the old number on conflict */
+      }
+    }
     if (rawName && !/^\d+$/.test(rawName)) {
       db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(rawName, conv.contact_id);
     }
@@ -736,7 +826,7 @@ export async function syncAccountHistory(
       for (const m of rows) {
         const text = extractMessageText(m);
         if (!text) continue;
-        const ts = toMillis(m?.timestamp ?? m?.createdAt ?? m?.time);
+        const ts = messageTimeMs(m);
         if (ts && ts > maxAt) maxAt = ts;
         const result = ingest(
           accountId,
@@ -840,7 +930,7 @@ export async function syncConversationHistory(conversationId: string, limit = 10
         waChatId: conv.wa_chat_id,
         text,
         fromMe,
-        timestamp: toMillis(m?.timestamp ?? m?.createdAt ?? m?.time),
+        timestamp: messageTimeMs(m),
         waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
         isGroup: Boolean(conv.is_group),
         senderName: m?.chatName ?? undefined,
@@ -912,7 +1002,13 @@ export async function sendMessage(
   accountId: string,
   conversationId: string,
   text: string,
-  opts: { translate?: boolean; targetLang?: string; replyToWaId?: string } = {},
+  opts: {
+    translate?: boolean;
+    targetLang?: string;
+    replyToWaId?: string;
+    sendText?: string;
+    originalText?: string;
+  } = {},
 ) {
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND account_id = ?').get(conversationId, accountId) as unknown as
@@ -927,7 +1023,11 @@ export async function sendMessage(
   let original: string | null = null;
   let translatedLang: string | null = null;
 
-  if (opts.translate) {
+  if (opts.sendText) {
+    sentText = opts.sendText;
+    original = opts.originalText ?? null;
+    translatedLang = opts.targetLang ?? null;
+  } else if (opts.translate) {
     const target = opts.targetLang || contact.language || 'en';
     const result = await translateText({ text, target });
     sentText = result.text;

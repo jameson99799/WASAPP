@@ -53,6 +53,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [versionInfo, setVersionInfo] = useState<{ version: string; apkUrl: string } | null>(null);
   const [syncItems, setSyncItems] = useState<Conversation[]>([]);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
+  const [asrForm, setAsrForm] = useState({ configId: '', model: 'whisper-1' });
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -80,6 +81,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       .then(setVersionInfo)
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    setAsrForm({ configId: settings.asrConfigId ?? '', model: settings.asrModel || 'whisper-1' });
+  }, [settings.asrConfigId, settings.asrModel]);
 
   useEffect(() => {
     if (tab !== 'sync') return;
@@ -268,6 +273,16 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
+  async function saveAsr() {
+    try {
+      await put('/settings', { asrConfigId: asrForm.configId, asrModel: asrForm.model });
+      await onRefresh();
+      onToast('ok', '语音转文字设置已保存');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
   async function startFullSync(conv: Conversation) {
     setSyncBusy(conv.id);
     try {
@@ -387,6 +402,36 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                 <div className="kv"><span>密钥</span><code>{cfg.hasKey ? cfg.keyHint : '未填写'}</code></div>
               </div>
             ))}
+
+            <div className="section-head" style={{ marginTop: 14 }}>
+              <h4>语音转文字（Whisper）</h4>
+            </div>
+            <div className="settings-card">
+              <div className="kv">
+                <span>使用接口</span>
+                <select
+                  className="input input-inline"
+                  value={asrForm.configId}
+                  onChange={(e) => setAsrForm({ ...asrForm, configId: e.target.value })}
+                >
+                  <option value="">不启用</option>
+                  {aiConfigs.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="kv">
+                <span>模型</span>
+                <input
+                  className="input input-inline"
+                  value={asrForm.model}
+                  onChange={(e) => setAsrForm({ ...asrForm, model: e.target.value })}
+                  placeholder="whisper-1 / whisper-large-v3"
+                />
+              </div>
+              <p className="field-hint">复用所选接口的地址与 Key，自动请求 /audio/transcriptions。</p>
+              <button className="btn btn-ghost btn-block" onClick={saveAsr}>保存语音设置</button>
+            </div>
           </>
         )}
 

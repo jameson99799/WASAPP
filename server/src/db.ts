@@ -106,6 +106,8 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'sender_name', 'TEXT');
   add('messages', 'sender_id', 'TEXT');
   add('messages', 'reaction', 'TEXT');
+  add('messages', 'transcript', 'TEXT');
+  add('messages', 'transcript_translation', 'TEXT');
   add('conversations', 'is_group', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'sync_status', 'TEXT');
   add('conversations', 'sync_total', 'INTEGER NOT NULL DEFAULT 0');

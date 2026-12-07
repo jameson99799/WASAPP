@@ -44,6 +44,8 @@ export interface Message {
   senderName: string | null;
   senderId: string | null;
   reaction: string | null;
+  transcript: string | null;
+  transcriptTranslation: string | null;
   status: string;
   createdAt: number;
 }
@@ -90,6 +92,8 @@ export interface ChatTemplate {
 export interface SettingsInfo {
   defaultLang: string;
   autoTranslateInbound: boolean;
+  asrConfigId: string;
+  asrModel: string;
   publicBaseUrl: string;
 }
 

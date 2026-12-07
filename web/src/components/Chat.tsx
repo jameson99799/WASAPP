@@ -64,6 +64,7 @@ function localTime(tz: string): string {
 }
 
 function dayLabel(ts: number): string {
+  if (!ts) return '日期未知';
   const d = new Date(ts);
   const now = new Date();
   if (d.toDateString() === now.toDateString()) return '今天';
@@ -103,6 +104,8 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
   const [replyTo, setReplyTo] = useState<{ id: string; waMessageId: string; text: string } | null>(null);
   const [reactFor, setReactFor] = useState<string | null>(null);
   const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
+  const [mediaView, setMediaView] = useState<{ url: string; type: string; name: string } | null>(null);
+  const [transcribing, setTranscribing] = useState<string[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -168,8 +171,10 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
       const res = await post<{ text: string }>('/translate', {
         text,
         target: conversation.contact.language || 'en',
+        noCache: Boolean(preview),
       });
       setPreview(res.text);
+      if (preview) onToast('ok', '已重新翻译');
     } catch (e: any) {
       setError(e.message ?? '翻译失败');
     } finally {
@@ -177,13 +182,20 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     }
   }
 
-  async function doSend() {
+  async function doSend(originalOnly = false) {
     if (!text.trim() || busy) return;
     setBusy('send');
     setError('');
     try {
-      const message = await post<Message>(`/conversations/${conversation.id}/messages`, preview
-        ? { text, translate: true, targetLang: conversation.contact.language || 'en', replyToWaId: replyTo?.waMessageId }
+      const useTranslated = Boolean(preview) && !originalOnly;
+      const message = await post<Message>(`/conversations/${conversation.id}/messages`, useTranslated
+        ? {
+            text,
+            sendText: preview,
+            originalText: text,
+            targetLang: conversation.contact.language || 'en',
+            replyToWaId: replyTo?.waMessageId,
+          }
         : { text, replyToWaId: replyTo?.waMessageId });
       onSent(message);
       setText('');
@@ -222,18 +234,40 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     }
   }
 
-  async function openMedia(messageId: string) {
+  async function openMedia(message: Message) {
     try {
-      const res = await fetch(`/api/messages/${messageId}/media`, {
+      const res = await fetch(`/api/messages/${message.id}/media`, {
         headers: { Authorization: `Bearer ${getToken()}` },
       });
-      if (!res.ok) throw new Error('媒体不可用');
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(text.slice(0, 200) || '媒体不可用（OpenWA 可能未保存该媒体）');
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
-      window.open(url, '_blank');
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (mediaView) URL.revokeObjectURL(mediaView.url);
+      setMediaView({ url, type: blob.type || 'application/octet-stream', name: message.text || 'file' });
     } catch (e: any) {
       onToast('err', e.message);
+    }
+  }
+
+  function closeMedia() {
+    if (mediaView) URL.revokeObjectURL(mediaView.url);
+    setMediaView(null);
+  }
+
+  async function transcribe(message: Message) {
+    if (transcribing.includes(message.id)) return;
+    setTranscribing((prev) => [...prev, message.id]);
+    onToast('ok', '正在把语音转成文字…');
+    try {
+      await post(`/messages/${message.id}/transcribe`);
+      await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setTranscribing((prev) => prev.filter((id) => id !== message.id));
     }
   }
 
@@ -387,9 +421,34 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
                   )}
                   <div className="bubble-text"><WhatsAppText text={m.text} /></div>
                   {m.type !== 'text' && m.waMessageId && (
-                    <button className="media-btn" onClick={() => openMedia(m.id)}>
-                      查看 / 下载{m.type === 'image' ? '图片' : m.type === 'video' ? '视频' : m.type === 'audio' || m.type === 'voice' ? '语音' : '文件'}
+                    <button className="media-btn" onClick={() => openMedia(m)}>
+                      {m.type === 'audio' || m.type === 'voice'
+                        ? '播放语音'
+                        : `查看 / 下载${m.type === 'image' ? '图片' : m.type === 'video' ? '视频' : '文件'}`}
                     </button>
+                  )}
+                  {(m.type === 'audio' || m.type === 'voice') && (
+                    <div className="voice-box">
+                      {m.transcript ? (
+                        <>
+                          <div className="voice-transcript">{m.transcript}</div>
+                          {m.transcriptTranslation && (
+                            <div className="bubble-trans">
+                              <span className="trans-tag">译文</span>
+                              <span>{m.transcriptTranslation}</span>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <button
+                          className="media-btn"
+                          disabled={transcribing.includes(m.id)}
+                          onClick={() => transcribe(m)}
+                        >
+                          {transcribing.includes(m.id) ? '转写中…' : '语音转文字'}
+                        </button>
+                      )}
+                    </div>
                   )}
                   {m.translation && (
                     <div className="bubble-trans">
@@ -459,12 +518,20 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         {preview && (
           <div className="preview-bar">
             <div className="preview-text">
-              <span className="trans-tag">将发送</span>
+              <span className="trans-tag">将发送译文</span>
               <span>{preview}</span>
             </div>
-            <button className="icon-btn" onClick={() => setPreview(null)} aria-label="取消译文">
-              <IconX size={16} />
-            </button>
+            <div className="preview-actions">
+              <button className="btn-mini" disabled={busy !== null} onClick={() => doSend(true)}>
+                发原文
+              </button>
+              <button className="btn-mini" disabled={busy !== null} onClick={doTranslate}>
+                {busy === 'translate' ? '翻译中…' : '重新翻译'}
+              </button>
+              <button className="icon-btn" onClick={() => setPreview(null)} aria-label="取消译文">
+                <IconX size={16} />
+              </button>
+            </div>
           </div>
         )}
         {error && <div className="composer-error">{error}</div>}
@@ -482,7 +549,11 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
             rows={1}
             placeholder={`输入消息，可一键翻译`}
             value={text}
-            onChange={(e) => { setText(e.target.value); grow(); }}
+            onChange={(e) => {
+              setText(e.target.value);
+              if (preview) setPreview(null);
+              grow();
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -492,7 +563,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
           />
           <button
             className="icon-btn accent"
-            title="翻译草稿"
+            title={preview ? '重新翻译草稿' : '翻译草稿'}
             disabled={!text.trim() || busy !== null}
             onClick={doTranslate}
           >
@@ -501,7 +572,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
           <button
             className="send-btn"
             disabled={!text.trim() || busy !== null}
-            onClick={doSend}
+            onClick={() => void doSend()}
             aria-label="发送"
           >
             {busy === 'send' ? <span className="spinner" /> : <IconSend />}
@@ -583,6 +654,31 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
             {savingContact ? '保存中…' : '保存'}
           </button>
         </div>
+      </Sheet>
+      <Sheet open={!!mediaView} title="媒体" onClose={closeMedia} tall>
+        {mediaView && (
+          <div className="media-view">
+            {mediaView.type.startsWith('image/') ? (
+              <img className="media-preview" src={mediaView.url} alt={mediaView.name} />
+            ) : mediaView.type.startsWith('video/') ? (
+              <video className="media-preview" src={mediaView.url} controls />
+            ) : mediaView.type.startsWith('audio/') ? (
+              <audio className="media-preview" src={mediaView.url} controls />
+            ) : null}
+            {!mediaView.type.startsWith('image/') &&
+              !mediaView.type.startsWith('video/') &&
+              !mediaView.type.startsWith('audio/') && (
+                <a className="btn btn-primary btn-block" href={mediaView.url} download={mediaView.name}>
+                  下载文件
+                </a>
+              )}
+            {mediaView.type.startsWith('image/') && (
+              <a className="btn btn-ghost btn-block" href={mediaView.url} download={mediaView.name}>
+                下载图片
+              </a>
+            )}
+          </div>
+        )}
       </Sheet>
     </section>
   );

@@ -26,6 +26,7 @@ import {
   syncAccountHistory,
   syncConversationHistory,
   toProviderAccount,
+  transcribeMessage,
   translateConversationMessages,
   translateMessage,
   updateAccountConfig,
@@ -233,6 +234,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         translate: Boolean(body.translate),
         targetLang: body.targetLang,
         replyToWaId: body.replyToWaId ? String(body.replyToWaId) : undefined,
+        sendText: body.sendText ? String(body.sendText) : undefined,
+        originalText: body.originalText ? String(body.originalText) : undefined,
       });
     } catch (e) {
       return fail(reply, e);
@@ -317,13 +320,26 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.post('/api/messages/:id/transcribe', async (req, reply) => {
+    try {
+      return await transcribeMessage((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   // ---------- translate ----------
   app.post('/api/translate', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
       if (!body.text?.trim()) return reply.code(400).send({ error: '文本不能为空' });
       if (!body.target) return reply.code(400).send({ error: '缺少目标语言' });
-      return await translateText({ text: String(body.text), target: String(body.target), configId: body.configId });
+      return await translateText({
+        text: String(body.text),
+        target: String(body.target),
+        configId: body.configId,
+        noCache: Boolean(body.noCache),
+      });
     } catch (e) {
       return fail(reply, e);
     }
@@ -470,6 +486,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/settings', async () => ({
     defaultLang: getSetting('default_lang', 'zh'),
     autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+    asrConfigId: getSetting('asr_config_id', ''),
+    asrModel: getSetting('asr_model', 'whisper-1'),
     publicBaseUrl: config.publicBaseUrl,
   }));
 
@@ -485,9 +503,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         body.autoTranslateInbound ? '1' : '0',
       );
     }
+    if (typeof body.asrConfigId === 'string') {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('asr_config_id', body.asrConfigId);
+    }
+    if (typeof body.asrModel === 'string') {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('asr_model', body.asrModel);
+    }
     return {
       defaultLang: getSetting('default_lang', 'zh'),
       autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+      asrConfigId: getSetting('asr_config_id', ''),
+      asrModel: getSetting('asr_model', 'whisper-1'),
       publicBaseUrl: config.publicBaseUrl,
     };
   });
@@ -540,7 +566,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.0',
+    version: '0.3.1',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

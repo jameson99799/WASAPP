@@ -50,6 +50,8 @@ export interface MessageRow {
   sender_name: string | null;
   sender_id: string | null;
   reaction: string | null;
+  transcript: string | null;
+  transcript_translation: string | null;
   status: string;
   created_at: number;
   raw: string | null;

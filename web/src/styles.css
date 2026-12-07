@@ -300,6 +300,14 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px;
 }
 .preview-text { flex: 1; display: flex; gap: 6px; align-items: flex-start; line-height: 1.4; }
+.preview-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.voice-box { margin-top: 6px; }
+.voice-transcript { font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
+.media-view { display: grid; gap: 10px; }
+.media-preview {
+  width: 100%; max-height: 60vh; object-fit: contain;
+  border-radius: 12px; background: #000;
+}
 .composer-error { color: var(--danger); font-size: 12px; padding: 0 4px 6px; }
 .composer-row { display: flex; align-items: flex-end; gap: 6px; }
 .composer-input {

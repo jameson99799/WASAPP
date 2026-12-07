@@ -81,6 +81,7 @@ export function Avatar({ name, size = 48, src }: { name: string; size?: number; 
 }
 
 export function timeOf(ts: number): string {
+  if (!ts) return '--:--';
   const d = new Date(ts);
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
@@ -88,6 +89,7 @@ export function timeOf(ts: number): string {
 }
 
 export function listTime(ts: number): string {
+  if (!ts) return '';
   const d = new Date(ts);
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();

@@ -19,7 +19,13 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [aiConfigs, setAiConfigs] = useState<AiConfig[]>([]);
   const [templates, setTemplates] = useState<ChatTemplate[]>([]);
-  const [settings, setSettings] = useState<SettingsInfo>({ defaultLang: 'zh', autoTranslateInbound: true, publicBaseUrl: '' });
+  const [settings, setSettings] = useState<SettingsInfo>({
+    defaultLang: 'zh',
+    autoTranslateInbound: true,
+    asrConfigId: '',
+    asrModel: 'whisper-1',
+    publicBaseUrl: '',
+  });
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [query, setQuery] = useState('');
