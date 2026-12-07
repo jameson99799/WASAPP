@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenWA gateway (wasapp, baileys engine)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/WASAPP/OpenWA
+EnvironmentFile=/home/ubuntu/WASAPP/OpenWA/.env
+ExecStart=/opt/node24/bin/node dist/main.js
+Restart=always
+RestartSec=5
+MemoryMax=1200M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

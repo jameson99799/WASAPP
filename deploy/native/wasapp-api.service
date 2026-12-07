@@ -1,0 +1,19 @@
+[Unit]
+Description=WA CRM API (wasapp)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/WASAPP/server
+EnvironmentFile=/home/ubuntu/WASAPP/server/.env
+ExecStart=/opt/node24/bin/node dist/index.js
+Restart=always
+RestartSec=3
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
