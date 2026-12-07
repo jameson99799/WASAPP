@@ -3,6 +3,8 @@ import { providerFor, type ProviderAccount } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
 
 export function getSetting(key: string, fallback = ''): string {
@@ -314,12 +316,13 @@ export function ingest(
   const direction = event.fromMe ? 'out' : 'in';
   const eventType = event.type ?? 'text';
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
     id,
     conv.id,
     accountId,
     event.waMessageId ?? null,
+    event.waChatId,
     direction,
     eventType,
     event.text,
@@ -775,7 +778,7 @@ export async function markConversationRead(conversationId: string) {
   return { ok: true };
 }
 
-/** Returns stored media bytes for a message (proxied from OpenWA). */
+/** Returns stored media bytes for a message (proxied from OpenWA, with a local disk cache). */
 export async function getMessageMedia(messageId: string) {
   const db = getDb();
   const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
@@ -786,7 +789,57 @@ export async function getMessageMedia(messageId: string) {
   const provider = await providerFor(toProviderAccount(account));
   if (!provider.getMedia) throw new Error('该账号类型不支持媒体下载');
   if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID');
-  return provider.getMedia(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id);
+
+  const cacheDir = path.join(config.dataDir, 'media-cache');
+  if (!existsSync(cacheDir)) mkdirSync(cacheDir, { recursive: true });
+  const cacheKey = messageId.replace(/[^A-Za-z0-9_-]/g, '_');
+  const cacheBin = path.join(cacheDir, `${cacheKey}.bin`);
+  const cacheMeta = path.join(cacheDir, `${cacheKey}.json`);
+  if (existsSync(cacheBin) && existsSync(cacheMeta)) {
+    try {
+      const meta = JSON.parse(readFileSync(cacheMeta, 'utf8')) as { contentType?: string };
+      const bytes = readFileSync(cacheBin);
+      return {
+        status: 200,
+        contentType: meta.contentType || 'application/octet-stream',
+        bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+        detail: 'cache',
+      };
+    } catch {
+      /* fall through to OpenWA */
+    }
+  }
+
+  const digits = String(conv.wa_chat_id).replace(/@.*$/, '');
+  const candidates = [
+    m.wa_chat_id,
+    conv.wa_chat_id,
+    digits ? `${digits}@c.us` : '',
+    digits ? `${digits}@s.whatsapp.net` : '',
+    digits ? `${digits}@lid` : '',
+  ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
+
+  let last: { status: number; contentType: string; bytes: ArrayBuffer; detail?: string } | null = null;
+  for (const chatId of candidates) {
+    const result = await provider.getMedia(toProviderAccount(account), chatId, m.wa_message_id);
+    if (result.status === 200) {
+      try {
+        writeFileSync(cacheBin, Buffer.from(result.bytes));
+        writeFileSync(cacheMeta, JSON.stringify({ contentType: result.contentType, at: Date.now() }));
+      } catch {
+        /* cache is best effort */
+      }
+      return result;
+    }
+    let detail = '';
+    try {
+      detail = Buffer.from(result.bytes).toString('utf8').slice(0, 200);
+    } catch {
+      detail = '';
+    }
+    last = { ...result, detail };
+  }
+  return last ?? { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0), detail: '' };
 }
 
 /** Deletes one message (locally and on WhatsApp). */
@@ -1060,11 +1113,7 @@ export async function transcribeMessage(messageId: string) {
     if (!m) throw new Error('消息不存在');
     if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID');
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
-    const account = accountRow(m.account_id);
-    if (!account) throw new Error('账号不存在');
-    const provider = await providerFor(toProviderAccount(account));
-    if (!provider.getMedia) throw new Error('该账号类型不支持媒体下载');
-    const media = await provider.getMedia(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id);
+    const media = await getMessageMedia(messageId);
     if (media.status !== 200) {
       throw new Error('语音文件不可用：请在 OpenWA 设置 CHAT_MEDIA_ARCHIVE_ENABLED=true 并重新同步该会话');
     }

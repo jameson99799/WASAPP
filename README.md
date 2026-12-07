@@ -131,6 +131,14 @@ node scripts/mock-ai.mjs    # 监听 9911
 
 然后新增接口 `http://localhost:9911/v1`、模型 `mock-translate-v1`，译文会返回 `【mock 译文】...`。
 
+## 媒体、语音与表情
+
+- **媒体显示**：设置 → 偏好 → 「媒体自动显示」可分别开启自动显示图片、视频、自动加载语音。打开后聊天里直接呈现，无需逐条点击。
+- **媒体不可用**：历史消息的图片/视频/语音依赖 OpenWA 保存副本。请在 `OpenWA/.env` 加 `CHAT_MEDIA_ARCHIVE_ENABLED=true`（发送的媒体还可加 `CHAT_MEDIA_ARCHIVE_OUTBOUND=true`）并重启；之后收到的新媒体会自动落盘，服务端也会缓存到 `server/data/media-cache`。
+- **语音转文字**：设置 → AI 翻译 → 语音转文字，先选接口，再点「拉取模型」从下拉中选择 Whisper 模型（也可手动填写）。
+- **草稿语言**：设置 → 偏好 → 「草稿翻译语言」可增删、排序；输入框下拉按这个顺序显示，名称用中文，翻译时仍使用标准语言代码。
+- **表情**：WhatsApp 没有独立的“表情 API”，表情本身是 Unicode 字符。输入框旁的 😊 内置分类、搜索和最近使用；服务端会把表情原样作为文本发送。
+
 ## 常见问题
 
 **翻译报 400 `The model you requested is unknown`**

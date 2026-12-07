@@ -1,8 +1,11 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { del, getToken, get, patch, post } from '../api';
-import type { ChatTemplate, Conversation, Message } from '../types';
-import { LANGS, langLabel } from '../types';
+import { del, get, patch, post } from '../api';
+import type { ChatTemplate, Conversation, Message, SettingsInfo } from '../types';
+import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
+import { regionOf, localTime } from '../timezone';
 import { WhatsAppText } from './format';
+import { EmojiPicker } from './EmojiPicker';
+import { MediaInline, fetchMediaBlob } from './MediaInline';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
   LangPill, Sheet, timeOf,
@@ -13,6 +16,7 @@ interface Props {
   messages: Message[];
   templates: ChatTemplate[];
   conversations: Conversation[];
+  settings: SettingsInfo;
   typing: boolean;
   onBack: () => void;
   onSent: (message: Message) => void;
@@ -20,49 +24,6 @@ interface Props {
   onConversationUpdated: (conversation: Conversation) => Promise<void>;
   onPinToggle: () => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
-}
-
-const COUNTRIES: Record<string, { name: string; tz: string }> = {
-  '55': { name: '巴西', tz: 'America/Sao_Paulo' },
-  '1': { name: '美国/加拿大', tz: 'America/New_York' },
-  '49': { name: '德国', tz: 'Europe/Berlin' },
-  '62': { name: '印尼', tz: 'Asia/Jakarta' },
-  '86': { name: '中国', tz: 'Asia/Shanghai' },
-  '44': { name: '英国', tz: 'Europe/London' },
-  '91': { name: '印度', tz: 'Asia/Kolkata' },
-  '234': { name: '尼日利亚', tz: 'Africa/Lagos' },
-  '971': { name: '阿联酋', tz: 'Asia/Dubai' },
-  '90': { name: '土耳其', tz: 'Europe/Istanbul' },
-  '7': { name: '俄罗斯', tz: 'Europe/Moscow' },
-  '81': { name: '日本', tz: 'Asia/Tokyo' },
-  '82': { name: '韩国', tz: 'Asia/Seoul' },
-  '84': { name: '越南', tz: 'Asia/Ho_Chi_Minh' },
-  '66': { name: '泰国', tz: 'Asia/Bangkok' },
-  '60': { name: '马来西亚', tz: 'Asia/Kuala_Lumpur' },
-  '65': { name: '新加坡', tz: 'Asia/Singapore' },
-  '63': { name: '菲律宾', tz: 'Asia/Manila' },
-};
-
-function regionOf(waId: string) {
-  const digits = (waId || '').replace(/\D/g, '');
-  for (const len of [3, 2, 1]) {
-    const hit = COUNTRIES[digits.slice(0, len)];
-    if (hit) return hit;
-  }
-  return null;
-}
-
-function localTime(tz: string): string {
-  try {
-    return new Intl.DateTimeFormat('zh-CN', {
-      timeZone: tz,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(new Date());
-  } catch {
-    return '';
-  }
 }
 
 function dayLabel(ts: number): string {
@@ -92,7 +53,7 @@ function Ticks({ status }: { status: string }) {
   return <span className="ticks"><IconCheck size={14} /></span>;
 }
 
-export function Chat({ conversation, messages, templates, conversations, typing, onBack, onSent, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -107,6 +68,7 @@ export function Chat({ conversation, messages, templates, conversations, typing,
   const [reactFor, setReactFor] = useState<string | null>(null);
   const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
   const [mediaView, setMediaView] = useState<{ url: string; type: string; name: string } | null>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
   const [transcribing, setTranscribing] = useState<string[]>([]);
   const [menuMsg, setMenuMsg] = useState<Message | null>(null);
   const [editMsg, setEditMsg] = useState<Message | null>(null);
@@ -240,6 +202,21 @@ export function Chat({ conversation, messages, templates, conversations, typing,
     ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
   }
 
+  function insertEmoji(emoji: string) {
+    const ta = taRef.current;
+    const start = ta?.selectionStart ?? text.length;
+    const end = ta?.selectionEnd ?? text.length;
+    const next = text.slice(0, start) + emoji + text.slice(end);
+    setText(next);
+    if (preview) setPreview(null);
+    requestAnimationFrame(() => {
+      ta?.focus();
+      const pos = start + emoji.length;
+      ta?.setSelectionRange(pos, pos);
+      grow();
+    });
+  }
+
   function draftTarget(): string {
     const configured = conversation.draftLang || '';
     if (configured === 'contact') return conversation.contact.language || 'en';
@@ -343,24 +320,16 @@ export function Chat({ conversation, messages, templates, conversations, typing,
 
   async function openMedia(message: Message) {
     try {
-      const res = await fetch(`/api/messages/${message.id}/media`, {
-        headers: { Authorization: `Bearer ${getToken()}` },
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        throw new Error(text.slice(0, 200) || '媒体不可用（OpenWA 可能未保存该媒体）');
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      const blob = await fetchMediaBlob(message.id);
       if (mediaView) URL.revokeObjectURL(mediaView.url);
-      setMediaView({ url, type: blob.type || 'application/octet-stream', name: message.text || 'file' });
+      // Keep the shared cache entry alive: openMedia reuses its object URL.
+      setMediaView({ url: blob.url, type: blob.type, name: message.text || 'file' });
     } catch (e: any) {
       onToast('err', e.message);
     }
   }
 
   function closeMedia() {
-    if (mediaView) URL.revokeObjectURL(mediaView.url);
     setMediaView(null);
   }
 
@@ -459,6 +428,12 @@ export function Chat({ conversation, messages, templates, conversations, typing,
   }
 
   const region = regionOf(conversation.contact.waId);
+  const draftChoices = (settings.draftLangs && settings.draftLangs.length > 0 ? settings.draftLangs : DEFAULT_DRAFT_LANGS).filter(
+    (code) => code === 'contact' || LANGS.some((l) => l.code === code),
+  );
+  const currentDraft = conversation.draftLang ?? '';
+  const missingDraft = currentDraft && currentDraft !== 'contact' && !draftChoices.includes(currentDraft);
+  const regionClock = region ? localTime(region.tz) : '';
 
   return (
     <section className="chat">
@@ -477,8 +452,8 @@ export function Chat({ conversation, messages, templates, conversations, typing,
               {conversation.isGroup && <span className="mini-tag">群</span>}
             </strong>
             <span className="muted">
-              {conversation.contact.waId} · {langLabel(conversation.contact.language)}
-              {region ? ` · ${region.name} ${localTime(region.tz)}` : ''}
+              {conversation.contact.waId} · {langZh(conversation.contact.language)}
+              {region ? ` · ${region.name} ${regionClock}` : ''}
             </span>
           </div>
         </button>
@@ -533,11 +508,19 @@ export function Chat({ conversation, messages, templates, conversations, typing,
                   )}
                   <div className="bubble-text"><WhatsAppText text={m.text} /></div>
                   {m.type !== 'text' && m.waMessageId && (
-                    <button className="media-btn" onClick={() => openMedia(m)}>
-                      {m.type === 'audio' || m.type === 'voice'
-                        ? '播放语音'
-                        : `查看 / 下载${m.type === 'image' ? '图片' : m.type === 'video' ? '视频' : '文件'}`}
-                    </button>
+                    <MediaInline
+                      message={m}
+                      auto={
+                        (m.type === 'image' || m.type === 'sticker')
+                          ? settings.autoLoadImages
+                          : m.type === 'video'
+                            ? settings.autoLoadVideos
+                            : m.type === 'audio' || m.type === 'voice' || m.type === 'ptt'
+                              ? settings.autoLoadAudio
+                              : false
+                      }
+                      onOpen={() => openMedia(m)}
+                    />
                   )}
                   {(m.type === 'audio' || m.type === 'voice') && (
                     <div className="voice-box">
@@ -660,10 +643,12 @@ export function Chat({ conversation, messages, templates, conversations, typing,
             }}
           >
             <option value="">自动</option>
-            <option value="contact">跟随对方</option>
-            {LANGS.map((l) => (
-              <option key={l.code} value={l.code}>{l.label}</option>
+            {draftChoices.map((code) => (
+              <option key={code} value={code}>
+                {code === 'contact' ? '跟随对方' : langZh(code)}
+              </option>
             ))}
+            {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
           </select>
           <button className="icon-btn" title="发送图片/文件" onClick={() => fileRef.current?.click()}>
             <IconPaperclip />
@@ -691,6 +676,13 @@ export function Chat({ conversation, messages, templates, conversations, typing,
             }}
           />
           <button
+            className={`icon-btn ${emojiOpen ? 'on' : ''}`}
+            title="表情"
+            onClick={() => setEmojiOpen((prev) => !prev)}
+          >
+            😊
+          </button>
+          <button
             className="icon-btn accent"
             title={preview ? '重新翻译草稿' : '翻译草稿'}
             disabled={!text.trim() || busy !== null}
@@ -707,6 +699,7 @@ export function Chat({ conversation, messages, templates, conversations, typing,
             {busy === 'send' ? <span className="spinner" /> : <IconSend />}
           </button>
         </div>
+        <EmojiPicker open={emojiOpen} onPick={insertEmoji} onClose={() => setEmojiOpen(false)} />
       </footer>
 
       <Sheet open={tplOpen} title="话术模板" onClose={() => setTplOpen(false)} tall>
@@ -742,7 +735,7 @@ export function Chat({ conversation, messages, templates, conversations, typing,
               <span className="muted">{conversation.contact.waId}</span>
               {region && <span className="muted">{region.name} · 当地 {localTime(region.tz)}</span>}
               <span className="muted">
-                {conversation.isGroup ? '群组会话' : '个人会话'} · 对方语言 {langLabel(conversation.contact.language)}
+                {conversation.isGroup ? '群组会话' : '个人会话'} · 对方语言 {langZh(conversation.contact.language)}
               </span>
             </div>
           </div>
@@ -759,7 +752,7 @@ export function Chat({ conversation, messages, templates, conversations, typing,
               value={contactForm.language}
               onChange={(e) => setContactForm({ ...contactForm, language: e.target.value })}
             >
-              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
             </select>
           </Field>
           <Field label="翻译成（你阅读的语言）">
@@ -768,7 +761,7 @@ export function Chat({ conversation, messages, templates, conversations, typing,
               value={contactForm.targetLang}
               onChange={(e) => setContactForm({ ...contactForm, targetLang: e.target.value })}
             >
-              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
             </select>
           </Field>
           <Field label="备注">

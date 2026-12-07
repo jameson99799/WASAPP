@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { del, get, patch, post, put } from '../api';
 import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
-import { LANGS } from '../types';
+import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import {
   Avatar, Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
@@ -55,6 +55,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [globalSync, setGlobalSync] = useState<any>(null);
   const [asrForm, setAsrForm] = useState({ configId: '', model: 'whisper-1' });
+  const [asrModels, setAsrModels] = useState<string[]>([]);
+  const [asrModelsLoading, setAsrModelsLoading] = useState(false);
+  const [draftLangs, setDraftLangs] = useState<string[]>(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
+  const [addLang, setAddLang] = useState('');
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -86,6 +90,19 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   useEffect(() => {
     setAsrForm({ configId: settings.asrConfigId ?? '', model: settings.asrModel || 'whisper-1' });
   }, [settings.asrConfigId, settings.asrModel]);
+
+  useEffect(() => {
+    setDraftLangs(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
+  }, [settings.draftLangs]);
+
+  useEffect(() => {
+    if (!asrForm.configId) {
+      setAsrModels([]);
+      return;
+    }
+    void loadAsrModels(asrForm.configId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asrForm.configId]);
 
   useEffect(() => {
     if (tab !== 'sync') return;
@@ -290,6 +307,49 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
+  async function loadAsrModels(configId: string) {
+    setAsrModelsLoading(true);
+    try {
+      const r = await get<{ models: string[] }>(`/ai-configs/${configId}/models`);
+      setAsrModels(r.models.slice(0, 300));
+      if (r.models.length === 0) onToast('err', '接口没有返回模型，可直接手动填写模型名');
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setAsrModelsLoading(false);
+    }
+  }
+
+  function moveDraftLang(index: number, delta: number) {
+    setDraftLangs((prev) => {
+      const next = [...prev];
+      const target = index + delta;
+      if (target < 0 || target >= next.length) return prev;
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  }
+
+  function removeDraftLang(code: string) {
+    setDraftLangs((prev) => prev.filter((c) => c !== code));
+  }
+
+  function addDraftLang() {
+    if (!addLang || draftLangs.includes(addLang)) return;
+    setDraftLangs((prev) => [...prev, addLang]);
+    setAddLang('');
+  }
+
+  async function saveDraftLangs() {
+    try {
+      await put('/settings', { draftLangs });
+      await onRefresh();
+      onToast('ok', '草稿语言已保存');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
   async function startFullSync(conv: Conversation) {
     setSyncBusy(conv.id);
     try {
@@ -459,12 +519,25 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                 <span>模型</span>
                 <input
                   className="input input-inline"
+                  list="asr-model-options"
                   value={asrForm.model}
                   onChange={(e) => setAsrForm({ ...asrForm, model: e.target.value })}
-                  placeholder="whisper-1 / whisper-large-v3"
+                  placeholder="点击右侧拉取，或直接填写"
                 />
+                <datalist id="asr-model-options">
+                  {asrModels.map((m) => <option key={m} value={m} />)}
+                </datalist>
+                <button
+                  className="btn-mini"
+                  disabled={!asrForm.configId || asrModelsLoading}
+                  onClick={() => loadAsrModels(asrForm.configId)}
+                >
+                  {asrModelsLoading ? '拉取中…' : '拉取模型'}
+                </button>
               </div>
-              <p className="field-hint">复用所选接口的地址与 Key，自动请求 /audio/transcriptions。</p>
+              <p className="field-hint">
+                复用所选接口的地址与 Key，自动请求 /audio/transcriptions。选好接口后点「拉取模型」，输入框会列出该接口的全部模型，可直接选择。
+              </p>
               <button className="btn btn-ghost btn-block" onClick={saveAsr}>保存语音设置</button>
             </div>
           </>
@@ -615,7 +688,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   value={settings.defaultLang}
                   onChange={(e) => updatePrefs({ defaultLang: e.target.value })}
                 >
-                  {LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+                  {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
                 </select>
               </div>
               <div className="kv"><span>收到消息自动翻译</span>
@@ -632,6 +705,77 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               </div>
               <p className="field-hint">电脑浏览器/PWA 用系统通知；APK 用本地通知（首次会请求权限）。</p>
             </div>
+
+            <div className="settings-card">
+              <div className="card-head">
+                <div className="card-title"><strong>媒体自动显示</strong></div>
+              </div>
+              <div className="kv"><span>自动显示图片</span>
+                <button
+                  className={`switch ${settings.autoLoadImages ? 'on' : ''}`}
+                  onClick={() => updatePrefs({ autoLoadImages: !settings.autoLoadImages })}
+                >
+                  <span />
+                </button>
+              </div>
+              <div className="kv"><span>自动显示视频</span>
+                <button
+                  className={`switch ${settings.autoLoadVideos ? 'on' : ''}`}
+                  onClick={() => updatePrefs({ autoLoadVideos: !settings.autoLoadVideos })}
+                >
+                  <span />
+                </button>
+              </div>
+              <div className="kv"><span>自动加载语音</span>
+                <button
+                  className={`switch ${settings.autoLoadAudio ? 'on' : ''}`}
+                  onClick={() => updatePrefs({ autoLoadAudio: !settings.autoLoadAudio })}
+                >
+                  <span />
+                </button>
+              </div>
+              <p className="field-hint">
+                打开后聊天里直接显示图片/视频/语音播放器，和 WhatsApp 一样，不用每次点击。
+                历史消息能否显示取决于 OpenWA 是否保存了媒体：在 ~/WASAPP/OpenWA/.env 加
+                CHAT_MEDIA_ARCHIVE_ENABLED=true 并重启，之后收到的媒体会持久保存。
+              </p>
+            </div>
+
+            <div className="settings-card">
+              <div className="card-head">
+                <div className="card-title"><strong>草稿翻译语言</strong></div>
+                <button className="btn-mini" onClick={saveDraftLangs}>保存</button>
+              </div>
+              <p className="field-hint">这里调整输入框语言下拉的显示顺序与内容；显示为中文，翻译时使用标准语言代码。</p>
+              <div className="draft-lang-list">
+                {draftLangs.map((code, index) => (
+                  <div key={code} className="draft-lang-row">
+                    <span className="draft-lang-index">{index + 1}</span>
+                    <strong>{langZh(code)}</strong>
+                    <span className="muted">{code === 'contact' ? '跟随联系人语言' : code}</span>
+                    <button className="icon-btn" title="上移" onClick={() => moveDraftLang(index, -1)}>↑</button>
+                    <button className="icon-btn" title="下移" onClick={() => moveDraftLang(index, 1)}>↓</button>
+                    <button className="icon-btn danger" title="移除" onClick={() => removeDraftLang(code)}>
+                      <IconTrash size={15} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <div className="kv" style={{ marginTop: 10 }}>
+                <select className="input input-inline" value={addLang} onChange={(e) => setAddLang(e.target.value)}>
+                  <option value="">选择要添加的语言…</option>
+                  {LANGS.filter((l) => !draftLangs.includes(l.code)).map((l) => (
+                    <option key={l.code} value={l.code}>{l.zh}（{l.label}）</option>
+                  ))}
+                </select>
+                <button className="btn-mini" disabled={!addLang} onClick={addDraftLang}>添加</button>
+              </div>
+              <div className="kv">
+                <span>恢复常用默认</span>
+                <button className="btn-mini" onClick={() => setDraftLangs([...DEFAULT_DRAFT_LANGS])}>恢复默认顺序</button>
+              </div>
+            </div>
+
             <div className="settings-card">
               <div className="kv"><span>服务端地址</span><code>{settings.publicBaseUrl || '未设置 PUBLIC_BASE_URL'}</code></div>
               <div className="kv"><span>数据位置</span><code>server/data/wa-crm.db</code></div>

@@ -56,6 +56,7 @@ export interface MessageRow {
   transcript: string | null;
   transcript_translation: string | null;
   starred: number;
+  wa_chat_id: string | null;
   status: string;
   created_at: number;
   raw: string | null;

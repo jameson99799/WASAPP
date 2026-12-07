@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import type { Account, Conversation, ContactListItem } from '../types';
+import { countryClock } from '../timezone';
 import { Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
 
 export interface SearchHit {
@@ -35,6 +37,12 @@ export function ConversationList(props: Props) {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
   } = props;
+
+  const [, setClockTick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   return (
     <div className="list-wrap">
@@ -118,6 +126,7 @@ export function ConversationList(props: Props) {
           const last = c.lastMessage;
           const preview = last ? last.translation || last.text : '暂无消息';
           const isOut = last?.direction === 'out';
+          const clock = countryClock(c.contact.waId);
           return (
             <button
               key={c.id}
@@ -133,6 +142,11 @@ export function ConversationList(props: Props) {
                     {c.muted && <span className="mini-tag">静音</span>}
                     {c.archived && <span className="mini-tag">归档</span>}
                     {c.pinned && <IconPin size={13} className="pin" />}
+                    {clock && (
+                      <span className="country-clock" title={`${clock.name}当地时间`}>
+                        {clock.name} {clock.time}
+                      </span>
+                    )}
                   </span>
                   <span className="conv-time">{last ? listTime(last.createdAt) : ''}</span>
                 </div>

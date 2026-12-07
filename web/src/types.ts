@@ -106,31 +106,70 @@ export interface SettingsInfo {
   autoTranslateInbound: boolean;
   asrConfigId: string;
   asrModel: string;
+  autoLoadImages: boolean;
+  autoLoadVideos: boolean;
+  autoLoadAudio: boolean;
+  draftLangs: string[];
   publicBaseUrl: string;
 }
 
-export const LANGS: { code: string; label: string }[] = [
-  { code: 'zh', label: '中文（简体）' },
-  { code: 'zh-TW', label: '中文（繁體）' },
-  { code: 'en', label: 'English' },
-  { code: 'pt', label: 'Português' },
-  { code: 'es', label: 'Español' },
-  { code: 'de', label: 'Deutsch' },
-  { code: 'fr', label: 'Français' },
-  { code: 'id', label: 'Bahasa Indonesia' },
-  { code: 'vi', label: 'Tiếng Việt' },
-  { code: 'th', label: 'ไทย' },
-  { code: 'ja', label: '日本語' },
-  { code: 'ko', label: '한국어' },
-  { code: 'ru', label: 'Русский' },
-  { code: 'ar', label: 'العربية' },
-  { code: 'tr', label: 'Türkçe' },
-  { code: 'it', label: 'Italiano' },
-  { code: 'nl', label: 'Nederlands' },
-  { code: 'pl', label: 'Polski' },
-  { code: 'hi', label: 'हिन्दी' },
+export const LANGS: { code: string; label: string; zh: string }[] = [
+  { code: 'zh', label: '中文（简体）', zh: '简体中文' },
+  { code: 'zh-TW', label: '中文（繁體）', zh: '繁体中文' },
+  { code: 'en', label: 'English', zh: '英语' },
+  { code: 'pt', label: 'Português', zh: '葡萄牙语' },
+  { code: 'es', label: 'Español', zh: '西班牙语' },
+  { code: 'de', label: 'Deutsch', zh: '德语' },
+  { code: 'fr', label: 'Français', zh: '法语' },
+  { code: 'id', label: 'Bahasa Indonesia', zh: '印尼语' },
+  { code: 'vi', label: 'Tiếng Việt', zh: '越南语' },
+  { code: 'th', label: 'ไทย', zh: '泰语' },
+  { code: 'ja', label: '日本語', zh: '日语' },
+  { code: 'ko', label: '한국어', zh: '韩语' },
+  { code: 'ru', label: 'Русский', zh: '俄语' },
+  { code: 'ar', label: 'العربية', zh: '阿拉伯语' },
+  { code: 'tr', label: 'Türkçe', zh: '土耳其语' },
+  { code: 'it', label: 'Italiano', zh: '意大利语' },
+  { code: 'nl', label: 'Nederlands', zh: '荷兰语' },
+  { code: 'pl', label: 'Polski', zh: '波兰语' },
+  { code: 'hi', label: 'हिन्दी', zh: '印地语' },
+  { code: 'ms', label: 'Bahasa Melayu', zh: '马来语' },
+  { code: 'fil', label: 'Filipino', zh: '菲律宾语' },
+  { code: 'ur', label: 'اردو', zh: '乌尔都语' },
+  { code: 'fa', label: 'فارسی', zh: '波斯语' },
+  { code: 'he', label: 'עברית', zh: '希伯来语' },
+  { code: 'uk', label: 'Українська', zh: '乌克兰语' },
+  { code: 'ro', label: 'Română', zh: '罗马尼亚语' },
+  { code: 'sv', label: 'Svenska', zh: '瑞典语' },
+  { code: 'cs', label: 'Čeština', zh: '捷克语' },
+  { code: 'hu', label: 'Magyar', zh: '匈牙利语' },
+  { code: 'el', label: 'Ελληνικά', zh: '希腊语' },
+  { code: 'da', label: 'Dansk', zh: '丹麦语' },
+  { code: 'fi', label: 'Suomi', zh: '芬兰语' },
+  { code: 'no', label: 'Norsk', zh: '挪威语' },
+  { code: 'sw', label: 'Kiswahili', zh: '斯瓦希里语' },
+  { code: 'bn', label: 'বাংলা', zh: '孟加拉语' },
+  { code: 'ta', label: 'தமிழ்', zh: '泰米尔语' },
+  { code: 'te', label: 'తెలుగు', zh: '泰卢固语' },
+  { code: 'mr', label: 'मराठी', zh: '马拉地语' },
+  { code: 'gu', label: 'ગુજરાતી', zh: '古吉拉特语' },
+  { code: 'pa', label: 'ਪੰਜਾਬੀ', zh: '旁遮普语' },
+  { code: 'ne', label: 'नेपाली', zh: '尼泊尔语' },
+  { code: 'km', label: 'ខ្មែរ', zh: '高棉语' },
+  { code: 'lo', label: 'ລາວ', zh: '老挝语' },
+  { code: 'my', label: 'မြန်မာ', zh: '缅甸语' },
+  { code: 'si', label: 'සිංහල', zh: '僧伽罗语' },
+  { code: 'am', label: 'አማርኛ', zh: '阿姆哈拉语' },
 ];
 
 export function langLabel(code: string): string {
   return LANGS.find((l) => l.code === code)?.label ?? code.toUpperCase();
 }
+
+export function langZh(code: string): string {
+  if (code === 'contact') return '跟随对方';
+  if (code === 'auto') return '自动';
+  return LANGS.find((l) => l.code === code)?.zh ?? code.toUpperCase();
+}
+
+export const DEFAULT_DRAFT_LANGS = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];

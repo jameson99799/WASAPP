@@ -361,7 +361,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     try {
       const result = await getMessageMedia((req.params as any).id);
       if (result.status !== 200) {
-        return reply.code(result.status === 404 ? 404 : 502).send({ error: '媒体不可用' });
+        const detail = String((result as any).detail ?? '').trim();
+        return reply.code(result.status === 404 ? 404 : 502).send({
+          error: '媒体不可用',
+          status: result.status,
+          detail:
+            detail ||
+            (result.status === 404
+              ? 'OpenWA 没有这条消息的媒体副本。历史同步的消息通常不含媒体；请在 OpenWA 的 .env 开启 CHAT_MEDIA_ARCHIVE_ENABLED=true 并重启，之后新收到的图片/视频/语音会自动保存。'
+              : 'OpenWA 返回错误，请检查账号连接状态。'),
+        });
       }
       return reply.type(result.contentType).send(Buffer.from(result.bytes));
     } catch (e) {
@@ -579,13 +588,33 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- settings ----------
-  app.get('/api/settings', async () => ({
-    defaultLang: getSetting('default_lang', 'zh'),
-    autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
-    asrConfigId: getSetting('asr_config_id', ''),
-    asrModel: getSetting('asr_model', 'whisper-1'),
-    publicBaseUrl: config.publicBaseUrl,
-  }));
+  const defaultDraftLangs = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];
+
+  function settingsPayload() {
+    let draftLangs: string[] = defaultDraftLangs;
+    try {
+      const raw = getSetting('draft_langs', '');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) draftLangs = parsed;
+      }
+    } catch {
+      /* keep defaults */
+    }
+    return {
+      defaultLang: getSetting('default_lang', 'zh'),
+      autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+      asrConfigId: getSetting('asr_config_id', ''),
+      asrModel: getSetting('asr_model', 'whisper-1'),
+      autoLoadImages: getSetting('auto_load_images', '1') === '1',
+      autoLoadVideos: getSetting('auto_load_videos', '0') === '1',
+      autoLoadAudio: getSetting('auto_load_audio', '1') === '1',
+      draftLangs,
+      publicBaseUrl: config.publicBaseUrl,
+    };
+  }
+
+  app.get('/api/settings', async () => settingsPayload());
 
   app.put('/api/settings', async (req) => {
     const body = (req.body ?? {}) as any;
@@ -605,13 +634,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (typeof body.asrModel === 'string') {
       db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('asr_model', body.asrModel);
     }
-    return {
-      defaultLang: getSetting('default_lang', 'zh'),
-      autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
-      asrConfigId: getSetting('asr_config_id', ''),
-      asrModel: getSetting('asr_model', 'whisper-1'),
-      publicBaseUrl: config.publicBaseUrl,
-    };
+    for (const [field, key] of [
+      ['autoLoadImages', 'auto_load_images'],
+      ['autoLoadVideos', 'auto_load_videos'],
+      ['autoLoadAudio', 'auto_load_audio'],
+    ] as const) {
+      if (typeof body[field] === 'boolean') {
+        db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(key, body[field] ? '1' : '0');
+      }
+    }
+    if (Array.isArray(body.draftLangs)) {
+      const codes = body.draftLangs.filter((v: unknown): v is string => typeof v === 'string' && v.length > 0);
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(
+        'draft_langs',
+        JSON.stringify(codes),
+      );
+    }
+    return settingsPayload();
   });
 
   app.get('/api/accounts/:id/webhook-url', async (req) => {
@@ -680,7 +719,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.3',
+    version: '0.3.4',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

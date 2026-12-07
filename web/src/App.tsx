@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { get, getToken, patch, post, setToken, wsUrl } from './api';
 import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
 import { Login } from './components/Login';
@@ -27,6 +28,10 @@ export default function App() {
     autoTranslateInbound: true,
     asrConfigId: '',
     asrModel: 'whisper-1',
+    autoLoadImages: true,
+    autoLoadVideos: false,
+    autoLoadAudio: true,
+    draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'],
     publicBaseUrl: '',
   });
   const [tab, setTab] = useState<Tab>('chats');
@@ -36,6 +41,10 @@ export default function App() {
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
   const [typing, setTyping] = useState<{ conversationId: string; at: number } | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [listWidth, setListWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('wa-crm-list-width'));
+    return Number.isFinite(saved) && saved >= 300 ? Math.min(saved, 620) : 384;
+  });
   const activeRef = useRef<Conversation | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
   const accountRef = useRef('');
@@ -336,13 +345,34 @@ export default function App() {
   const unreadTotal = useMemo(() => conversations.reduce((n, c) => n + c.unread, 0), [conversations]);
   const canSimulate = useMemo(() => accounts.some((a) => a.provider === 'mock'), [accounts]);
 
+  function startResize(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = listWidth;
+    const target = event.currentTarget;
+    target.setPointerCapture(event.pointerId);
+    const move = (e: PointerEvent) => {
+      const next = Math.max(300, Math.min(620, startWidth + (e.clientX - startX)));
+      setListWidth(next);
+    };
+    const up = (e: PointerEvent) => {
+      const next = Math.max(300, Math.min(620, startWidth + (e.clientX - startX)));
+      setListWidth(next);
+      localStorage.setItem('wa-crm-list-width', String(next));
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+
   if (!token) {
     return <Login onLogin={() => setTokenState(getToken())} />;
   }
 
   return (
     <div className={`app ${activeConv ? 'chat-open' : ''}`}>
-      <div className="shell">
+      <div className="shell" style={{ '--list-width': `${listWidth}px` } as CSSProperties}>
         <aside className="list-pane">
           {tab === 'chats' ? (
             <ConversationList
@@ -387,6 +417,7 @@ export default function App() {
               <span>设置</span>
             </button>
           </nav>
+          <div className="pane-resizer" onPointerDown={startResize} title="拖动调整会话栏宽度" />
         </aside>
 
         <main className="chat-pane">
@@ -396,6 +427,7 @@ export default function App() {
               messages={messages}
               templates={templates}
               conversations={conversations}
+              settings={settings}
               typing={typing?.conversationId === activeConv.id}
               onBack={() => setActiveConv(null)}
               onSent={onSent}

@@ -1,0 +1,158 @@
+import { useEffect, useState } from 'react';
+import { getToken } from '../api';
+import type { Message } from '../types';
+
+const cache = new Map<string, { url: string; type: string }>();
+const failures = new Map<string, string>();
+const pending = new Map<string, Promise<{ url: string; type: string }>>();
+let active = 0;
+const queue: Array<() => void> = [];
+
+function pumpQueue() {
+  while (active < 3 && queue.length > 0) {
+    const job = queue.shift();
+    if (!job) break;
+    active += 1;
+    job();
+  }
+}
+
+function schedule<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    queue.push(() => {
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          active -= 1;
+          pumpQueue();
+        });
+    });
+    pumpQueue();
+  });
+}
+
+export function clearMediaCache() {
+  for (const item of cache.values()) URL.revokeObjectURL(item.url);
+  cache.clear();
+  failures.clear();
+}
+
+interface Props {
+  message: Message;
+  auto: boolean;
+  onOpen: () => void;
+}
+
+function isImage(type: string) {
+  return type === 'image' || type === 'sticker';
+}
+
+function isVideo(type: string) {
+  return type === 'video';
+}
+
+function isAudio(type: string) {
+  return type === 'audio' || type === 'voice' || type === 'ptt';
+}
+
+export async function fetchMediaBlob(messageId: string): Promise<{ url: string; type: string }> {
+  const cached = cache.get(messageId);
+  if (cached) return cached;
+  const inflight = pending.get(messageId);
+  if (inflight) return inflight;
+  const task = schedule(async () => {
+    const res = await fetch(`/api/messages/${messageId}/media`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    });
+    if (!res.ok) {
+      let detail = '媒体不可用';
+      try {
+        const payload = await res.json();
+        detail = [payload.error, payload.detail].filter(Boolean).join('；') || detail;
+      } catch {
+        detail = (await res.text().catch(() => '')) || detail;
+      }
+      failures.set(messageId, detail);
+      throw new Error(detail);
+    }
+    const blob = await res.blob();
+    const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream' };
+    cache.set(messageId, entry);
+    failures.delete(messageId);
+    return entry;
+  });
+  pending.set(messageId, task);
+  try {
+    return await task;
+  } finally {
+    pending.delete(messageId);
+  }
+}
+
+export function MediaInline({ message, auto, onOpen }: Props) {
+  const wantedImage = isImage(message.type);
+  const wantedVideo = isVideo(message.type);
+  const wantedAudio = isAudio(message.type);
+  const [media, setMedia] = useState<{ url: string; type: string } | null>(
+    cache.get(message.id) ?? null,
+  );
+  const [error, setError] = useState<string>(failures.get(message.id) ?? '');
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!auto || media || loading) return;
+    if (!wantedImage && !wantedVideo && !wantedAudio) return;
+    setLoading(true);
+    fetchMediaBlob(message.id)
+      .then(setMedia)
+      .catch((e: any) => setError(e?.message ?? '媒体不可用'))
+      .finally(() => setLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [message.id, auto]);
+
+  if (loading && !media) {
+    return (
+      <div className="media-inline-loading">
+        <span className="spinner small" />
+        <span>{wantedVideo ? '加载视频…' : wantedAudio ? '加载语音…' : '加载图片…'}</span>
+      </div>
+    );
+  }
+
+  if (media) {
+    if (wantedImage) {
+      return (
+        <button className="media-inline-btn" onClick={onOpen} title="点击放大">
+          <img className="media-inline" src={media.url} alt={message.text || '图片'} loading="lazy" />
+        </button>
+      );
+    }
+    if (wantedVideo) {
+      return (
+        <div className="media-inline-wrap">
+          <video className="media-inline" src={media.url} controls playsInline preload="metadata" />
+          <button className="media-inline-open" onClick={onOpen}>全屏</button>
+        </div>
+      );
+    }
+    if (wantedAudio) {
+      return <audio className="media-audio" src={media.url} controls preload="metadata" />;
+    }
+  }
+
+  return (
+    <button
+      className={`media-btn ${error ? 'media-btn-error' : ''}`}
+      onClick={onOpen}
+      title={error || undefined}
+    >
+      {wantedAudio
+        ? error ? '语音不可用，点击重试' : '播放语音'
+        : wantedImage
+          ? error ? '图片不可用，点击重试' : '查看 / 下载图片'
+          : wantedVideo
+            ? error ? '视频不可用，点击重试' : '查看 / 下载视频'
+            : '查看 / 下载文件'}
+    </button>
+  );
+}
