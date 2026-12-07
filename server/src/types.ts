@@ -31,6 +31,8 @@ export interface ConversationRow {
   pinned: number;
   is_group: number;
   draft_lang: string | null;
+  muted: number;
+  archived: number;
   sync_status: string | null;
   sync_total: number;
   sync_fetched: number;
@@ -53,6 +55,7 @@ export interface MessageRow {
   reaction: string | null;
   transcript: string | null;
   transcript_translation: string | null;
+  starred: number;
   status: string;
   created_at: number;
   raw: string | null;

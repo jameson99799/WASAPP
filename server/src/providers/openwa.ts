@@ -31,6 +31,18 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function postJson(account: ProviderAccount, path: string, body: unknown, timeoutMs = 30_000): Promise<any> {
+  const res = await fetch(`${base(account)}${path}`, {
+    method: 'POST',
+    headers: headers(account),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(`${path.split('?')[0]} 返回 ${res.status}: ${JSON.stringify(data).slice(0, 160)}`);
+  return data;
+}
+
 /** GET with retry/backoff for OpenWA's rate limiter (429) and transient errors. */
 async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000, retries = 5): Promise<any> {
   let lastError: any = null;
@@ -80,7 +92,7 @@ export async function registerWebhook(
     const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
       method: 'POST',
       headers: headers(account),
-      body: JSON.stringify({ url, events: ['message.received'] }),
+      body: JSON.stringify({ url, events: ['message.received', 'presence.update'] }),
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
@@ -399,6 +411,59 @@ export const openWaProvider: WhatsAppProvider = {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return null;
     return getContactById(account, sessionId, contactId);
+  },
+
+  async deleteMessage(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/delete`, { chatId, messageId, forEveryone });
+  },
+
+  async editMessage(account: ProviderAccount, chatId: string, messageId: string, body: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/edit`, { chatId, messageId, body });
+  },
+
+  async forwardMessage(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/forward`, {
+      fromChatId,
+      toChatId,
+      messageId,
+    });
+    return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
+  },
+
+  async setTyping(account: ProviderAccount, chatId: string, state: 'typing' | 'recording' | 'paused') {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return;
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/typing`, { chatId, state }).catch(() => {});
+  },
+
+  async archiveChat(account: ProviderAccount, chatId: string, archive: boolean) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/archive`, { chatId, archive });
+  },
+
+  async muteChat(account: ProviderAccount, chatId: string, muteUntil: number | null) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/mute`, { chatId, muteUntil });
+  },
+
+  async markUnread(account: ProviderAccount, chatId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return;
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/unread`, { chatId }).catch(() => {});
+  },
+
+  async starMessage(account: ProviderAccount, chatId: string, messageId: string, star: boolean) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/star`, { chatId, messageId, star });
   },
 
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {

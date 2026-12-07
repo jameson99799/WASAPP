@@ -41,6 +41,17 @@ export const mockProvider: WhatsAppProvider = {
     return null;
   },
 
+  async deleteMessage(): Promise<void> {},
+  async editMessage(): Promise<void> {},
+  async forwardMessage(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+  async setTyping(): Promise<void> {},
+  async archiveChat(): Promise<void> {},
+  async muteChat(): Promise<void> {},
+  async markUnread(): Promise<void> {},
+  async starMessage(): Promise<void> {},
+
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {
     if (!payload?.text || !payload?.waChatId) return null;
     return {

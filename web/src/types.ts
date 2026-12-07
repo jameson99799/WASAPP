@@ -9,6 +9,14 @@ export interface Contact {
   isBusiness: boolean;
 }
 
+export interface ContactListItem extends Contact {
+  accountId: string;
+  isGroup: boolean;
+  conversationId: string | null;
+  lastMessageAt: number;
+  unread: number;
+}
+
 export interface LastMessage {
   text: string;
   translation: string | null;
@@ -24,6 +32,8 @@ export interface Conversation {
   unread: number;
   pinned: boolean;
   isGroup: boolean;
+  muted: boolean;
+  archived: boolean;
   syncStatus: string | null;
   syncTotal: number;
   syncFetched: number;
@@ -47,6 +57,7 @@ export interface Message {
   reaction: string | null;
   transcript: string | null;
   transcriptTranslation: string | null;
+  starred: boolean;
   status: string;
   createdAt: number;
 }

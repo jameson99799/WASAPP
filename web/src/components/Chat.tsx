@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { getToken, get, patch, post } from '../api';
+import { del, getToken, get, patch, post } from '../api';
 import type { ChatTemplate, Conversation, Message } from '../types';
 import { LANGS, langLabel } from '../types';
 import { WhatsAppText } from './format';
@@ -12,6 +12,8 @@ interface Props {
   conversation: Conversation;
   messages: Message[];
   templates: ChatTemplate[];
+  conversations: Conversation[];
+  typing: boolean;
   onBack: () => void;
   onSent: (message: Message) => void;
   onRefreshMessages: () => Promise<void>;
@@ -90,7 +92,7 @@ function Ticks({ status }: { status: string }) {
   return <span className="ticks"><IconCheck size={14} /></span>;
 }
 
-export function Chat({ conversation, messages, templates, onBack, onSent, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, conversations, typing, onBack, onSent, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -106,6 +108,11 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
   const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
   const [mediaView, setMediaView] = useState<{ url: string; type: string; name: string } | null>(null);
   const [transcribing, setTranscribing] = useState<string[]>([]);
+  const [menuMsg, setMenuMsg] = useState<Message | null>(null);
+  const [editMsg, setEditMsg] = useState<Message | null>(null);
+  const [editText, setEditText] = useState('');
+  const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
+  const [headerMenu, setHeaderMenu] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -121,6 +128,76 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     setReplyTo(null);
     setReactFor(null);
   }, [conversation.id]);
+
+  useEffect(() => {
+    if (!text.trim()) {
+      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void post(`/conversations/${conversation.id}/typing`, { state: 'typing' }).catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [text, conversation.id]);
+
+  async function copyMessage(message: Message) {
+    await navigator.clipboard.writeText(message.text).catch(() => {});
+    onToast('ok', '已复制');
+  }
+
+  async function deleteMsg(message: Message) {
+    if (!window.confirm('删除这条消息（所有人）？')) return;
+    try {
+      await del(`/messages/${message.id}`);
+      await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveEdit() {
+    if (!editMsg || !editText.trim()) return;
+    try {
+      await patch(`/messages/${editMsg.id}`, { text: editText });
+      setEditMsg(null);
+      await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function toggleStar(message: Message) {
+    try {
+      await patch(`/messages/${message.id}`, { starred: !message.starred });
+      await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function forwardTo(target: Conversation) {
+    if (!forwardMsg) return;
+    try {
+      await post(`/messages/${forwardMsg.id}/forward`, { conversationId: target.id });
+      setForwardMsg(null);
+      await onRefreshMessages();
+      onToast('ok', `已转发给 ${target.contact.name}`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function applyFlag(input: { muted?: boolean; archived?: boolean; unread?: boolean }) {
+    setHeaderMenu(false);
+    try {
+      const updated = await patch<Conversation>(`/conversations/${conversation.id}`, input);
+      await onConversationUpdated(updated);
+      onToast('ok', input.unread ? '已标为未读' : input.muted !== undefined ? (input.muted ? '已静音' : '已取消静音') : input.archived ? '已归档' : '已取消归档');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -191,25 +268,46 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
     }
   }
 
-  async function doSend(originalOnly = false) {
+  async function doSend() {
     if (!text.trim() || busy) return;
     setBusy('send');
     setError('');
     try {
-      const useTranslated = Boolean(preview) && !originalOnly;
-      const message = await post<Message>(`/conversations/${conversation.id}/messages`, useTranslated
-        ? {
-            text,
-            sendText: preview,
-            originalText: text,
-            targetLang: draftTarget(),
-            replyToWaId: replyTo?.waMessageId,
-          }
-        : { text, replyToWaId: replyTo?.waMessageId });
+      const message = await post<Message>(`/conversations/${conversation.id}/messages`, {
+        text,
+        replyToWaId: replyTo?.waMessageId,
+      });
       onSent(message);
       setText('');
       setPreview(null);
       setReplyTo(null);
+      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
+      if (taRef.current) taRef.current.style.height = 'auto';
+    } catch (e: any) {
+      setError(e.message ?? '发送失败');
+      onToast('err', e.message ?? '发送失败');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function sendTranslated() {
+    if (!preview || !text.trim() || busy) return;
+    setBusy('send');
+    setError('');
+    try {
+      const message = await post<Message>(`/conversations/${conversation.id}/messages`, {
+        text,
+        sendText: preview,
+        originalText: text,
+        targetLang: draftTarget(),
+        replyToWaId: replyTo?.waMessageId,
+      });
+      onSent(message);
+      setText('');
+      setPreview(null);
+      setReplyTo(null);
+      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
       if (taRef.current) taRef.current.style.height = 'auto';
     } catch (e: any) {
       setError(e.message ?? '发送失败');
@@ -394,7 +492,12 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
         <button className={`icon-btn ${conversation.pinned ? 'on' : ''}`} onClick={onPinToggle} title="置顶">
           <IconPin />
         </button>
+        <button className="icon-btn" title="更多" onClick={() => setHeaderMenu(true)}>
+          ⋮
+        </button>
       </header>
+
+      {typing && <div className="typing-indicator">{conversation.contact.name} 正在输入…</div>}
 
       {syncJob && (syncJob.status === 'running' || syncJob.status === 'done' || syncJob.status === 'error') && (
         <div className="sync-banner">
@@ -477,6 +580,7 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
                         {translating.includes(m.id) ? '…' : '译'}
                       </button>
                     )}
+                    {m.starred && <span className="msg-star">★</span>}
                     {m.waMessageId && (
                       <>
                         <button
@@ -486,12 +590,8 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
                         >
                           ↩
                         </button>
-                        <button
-                          className="msg-act"
-                          title="表情回应"
-                          onClick={() => setReactFor(reactFor === m.id ? null : m.id)}
-                        >
-                          🙂
+                        <button className="msg-act" title="更多操作" onClick={() => setMenuMsg(m)}>
+                          ⋮
                         </button>
                       </>
                     )}
@@ -531,8 +631,8 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
               <span>{preview}</span>
             </div>
             <div className="preview-actions">
-              <button className="btn-mini" disabled={busy !== null} onClick={() => doSend(true)}>
-                发原文
+              <button className="btn-mini" disabled={busy !== null} onClick={sendTranslated}>
+                发送译文
               </button>
               <button className="btn-mini" disabled={busy !== null} onClick={doTranslate}>
                 {busy === 'translate' ? '翻译中…' : '重新翻译'}
@@ -684,6 +784,72 @@ export function Chat({ conversation, messages, templates, onBack, onSent, onRefr
           </button>
         </div>
       </Sheet>
+      <Sheet open={headerMenu} title="会话操作" onClose={() => setHeaderMenu(false)}>
+        <div className="menu-list">
+          <button onClick={() => applyFlag({ muted: !conversation.muted })}>
+            {conversation.muted ? '取消静音' : '静音'}
+          </button>
+          <button onClick={() => applyFlag({ archived: !conversation.archived })}>
+            {conversation.archived ? '取消归档' : '归档'}
+          </button>
+          <button onClick={() => applyFlag({ unread: true })}>标为未读</button>
+        </div>
+      </Sheet>
+
+      <Sheet open={!!menuMsg} title="消息操作" onClose={() => setMenuMsg(null)}>
+        {menuMsg && (
+          <div className="menu-list">
+            <button
+              onClick={() => {
+                setReplyTo({ id: menuMsg.id, waMessageId: menuMsg.waMessageId ?? '', text: menuMsg.text });
+                setMenuMsg(null);
+              }}
+            >
+              回复
+            </button>
+            <button onClick={() => { setReactFor(reactFor === menuMsg.id ? null : menuMsg.id); setMenuMsg(null); }}>
+              表情回应
+            </button>
+            <button onClick={() => { void copyMessage(menuMsg); setMenuMsg(null); }}>复制</button>
+            <button onClick={() => { setForwardMsg(menuMsg); setMenuMsg(null); }}>转发</button>
+            <button onClick={() => { void toggleStar(menuMsg); setMenuMsg(null); }}>
+              {menuMsg.starred ? '取消收藏' : '收藏'}
+            </button>
+            {menuMsg.direction === 'out' && (
+              <button onClick={() => { setEditMsg(menuMsg); setEditText(menuMsg.text); setMenuMsg(null); }}>
+                编辑
+              </button>
+            )}
+            <button className="danger" onClick={() => { void deleteMsg(menuMsg); setMenuMsg(null); }}>删除</button>
+          </div>
+        )}
+      </Sheet>
+
+      <Sheet open={!!editMsg} title="编辑消息" onClose={() => setEditMsg(null)}>
+        <div className="form">
+          <textarea className="input textarea" rows={4} value={editText} onChange={(e) => setEditText(e.target.value)} />
+          <button className="btn btn-primary btn-block" onClick={saveEdit}>保存</button>
+        </div>
+      </Sheet>
+
+      <Sheet open={!!forwardMsg} title="转发到" onClose={() => setForwardMsg(null)} tall>
+        <div className="tpl-list">
+          {conversations.filter((c) => c.id !== conversation.id && c.accountId === conversation.accountId).length === 0 && (
+            <p className="muted">没有其他会话可转发</p>
+          )}
+          {conversations
+            .filter((c) => c.id !== conversation.id && c.accountId === conversation.accountId)
+            .map((c) => (
+              <button key={c.id} className="tpl-item" onClick={() => forwardTo(c)}>
+                <div className="tpl-item-head">
+                  <strong>{c.contact.name}</strong>
+                  <span className="mini-tag">{c.isGroup ? '群' : '个人'}</span>
+                </div>
+              </button>
+            ))}
+        </div>
+      </Sheet>
+
       <Sheet open={!!mediaView} title="媒体" onClose={closeMedia} tall>
         {mediaView && (
           <div className="media-view">

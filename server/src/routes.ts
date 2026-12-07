@@ -8,21 +8,30 @@ import {
   connectAccount,
   conversationDto,
   createAccount,
+  createConversationForContact,
   deleteAccount,
+  deleteMessageById,
+  editMessageById,
+  forwardMessageById,
   getGlobalSyncJob,
   getMessageMedia,
   getSetting,
   getSyncJob,
   ingest,
   listAccounts,
+  listContacts,
   listConversations,
   listMessages,
   listSyncJobs,
   markConversationRead,
   reactToMessage,
   refreshAccountStatus,
+  searchMessages,
   sendMediaMessage,
   sendMessage,
+  sendTyping,
+  setConversationFlags,
+  starMessageById,
   startFullConversationSync,
   startGlobalSync,
   syncAccountHistory,
@@ -33,6 +42,7 @@ import {
   translateMessage,
   updateAccountConfig,
 } from './service.js';
+import { broadcast } from './ws.js';
 import { providerFor } from './providers/index.js';
 import { listConfigs, listModels, testConfig, translateText } from './translation.js';
 import type { AiConfigRow, TemplateRow } from './types.js';
@@ -163,6 +173,32 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return listConversations(accountId || undefined);
   });
 
+  app.post('/api/conversations', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      if (!body.accountId || !body.waId) return reply.code(400).send({ error: '缺少 accountId / waId' });
+      return createConversationForContact(
+        String(body.accountId),
+        String(body.waId),
+        String(body.name ?? ''),
+        Boolean(body.isGroup),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/contacts', async (req) => {
+    const { accountId } = req.query as any;
+    return listContacts(accountId || undefined);
+  });
+
+  app.get('/api/search', async (req, reply) => {
+    const { q, accountId } = req.query as any;
+    if (!q || !String(q).trim()) return [];
+    return searchMessages(String(q), accountId || undefined);
+  });
+
   app.get('/api/conversations/:id', async (req, reply) => {
     const dto = conversationDto((req.params as any).id);
     if (!dto) return reply.code(404).send({ error: '会话不存在' });
@@ -211,6 +247,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/sync-all', async () => startGlobalSync());
 
   app.get('/api/sync-all/status', async () => getGlobalSyncJob() ?? { running: false, total: 0, completed: 0, messages: 0 });
+
+  app.post('/api/conversations/:id/typing', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      const state = ['typing', 'recording', 'paused'].includes(body.state) ? body.state : 'typing';
+      return await sendTyping((req.params as any).id, state);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.post('/api/conversations/:id/read', async (req, reply) => {
     try {
@@ -275,6 +321,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any;
     if (!conv) return reply.code(404).send({ error: '会话不存在' });
     const body = (req.body ?? {}) as any;
+    if (typeof body.muted === 'boolean' || typeof body.archived === 'boolean' || body.unread === true) {
+      try {
+        return await setConversationFlags(id, {
+          muted: typeof body.muted === 'boolean' ? body.muted : undefined,
+          archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+          unread: body.unread === true,
+        });
+      } catch (e) {
+        return fail(reply, e);
+      }
+    }
     if (typeof body.pinned === 'boolean') {
       getDb().prepare('UPDATE conversations SET pinned = ? WHERE id = ?').run(body.pinned ? 1 : 0, id);
     }
@@ -332,6 +389,36 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/messages/:id/transcribe', async (req, reply) => {
     try {
       return await transcribeMessage((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/messages/:id', async (req, reply) => {
+    try {
+      const forEveryone = String((req.query as any).forEveryone ?? 'true') !== 'false';
+      return await deleteMessageById((req.params as any).id, forEveryone);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.patch('/api/messages/:id', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      if (typeof body.text === 'string') return await editMessageById((req.params as any).id, body.text);
+      if (typeof body.starred === 'boolean') return await starMessageById((req.params as any).id, body.starred);
+      return reply.code(400).send({ error: '缺少 text 或 starred' });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/:id/forward', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      if (!body.conversationId) return reply.code(400).send({ error: '缺少目标会话' });
+      return await forwardMessageById((req.params as any).id, String(body.conversationId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -543,6 +630,24 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
       if (got !== config.webhookSecret) return reply.code(401).send({ error: 'invalid webhook secret' });
     }
+    const payload = req.body as any;
+    if (payload?.event === 'chat.typing' || payload?.event === 'presence.update') {
+      const data = payload.data ?? {};
+      const raw = String(data.chatId ?? data.id ?? '');
+      const chatId = raw.replace(/@s\.whatsapp\.net$/i, '@c.us');
+      const db = getDb();
+      const conv =
+        (db.prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?').get(accountId, chatId) as any) ||
+        (db
+          .prepare(
+            'SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND ct.wa_id = ?',
+          )
+          .get(accountId, chatId.replace(/@.*$/, '')) as any);
+      if (conv) {
+        broadcast({ type: 'chat.typing', conversationId: conv.id, state: String(data.state ?? data.presence ?? 'typing') });
+      }
+      return { ok: true };
+    }
     try {
       const impl = await providerFor(toProviderAccount(account));
       const event = impl.parseWebhook(toProviderAccount(account), req.body);
@@ -575,7 +680,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.2',
+    version: '0.3.3',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

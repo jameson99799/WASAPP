@@ -25,6 +25,14 @@ export interface WhatsAppProvider {
   ): Promise<{ id?: string }>;
   getMedia?(account: ProviderAccount, chatId: string, messageId: string): Promise<{ status: number; contentType: string; bytes: ArrayBuffer }>;
   getContact?(account: ProviderAccount, contactId: string): Promise<any>;
+  deleteMessage?(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean): Promise<void>;
+  editMessage?(account: ProviderAccount, chatId: string, messageId: string, body: string): Promise<void>;
+  forwardMessage?(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string): Promise<{ id?: string }>;
+  setTyping?(account: ProviderAccount, chatId: string, state: 'typing' | 'recording' | 'paused'): Promise<void>;
+  archiveChat?(account: ProviderAccount, chatId: string, archive: boolean): Promise<void>;
+  muteChat?(account: ProviderAccount, chatId: string, muteUntil: number | null): Promise<void>;
+  markUnread?(account: ProviderAccount, chatId: string): Promise<void>;
+  starMessage?(account: ProviderAccount, chatId: string, messageId: string, star: boolean): Promise<void>;
 }
 
 export async function providerFor(account: ProviderAccount): Promise<WhatsAppProvider> {

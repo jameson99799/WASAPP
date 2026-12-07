@@ -3,12 +3,15 @@ import { get, getToken, patch, post, setToken, wsUrl } from './api';
 import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
 import { Login } from './components/Login';
 import { ConversationList } from './components/ConversationList';
+import type { SearchHit } from './components/ConversationList';
 import { Chat } from './components/Chat';
 import { Settings } from './components/Settings';
 import { Templates } from './components/Templates';
+import { Contacts } from './components/Contacts';
+import type { ContactListItem } from './types';
 import { Avatar, IconBook, IconChat, IconSettings } from './components/ui';
 
-type Tab = 'chats' | 'templates';
+type Tab = 'chats' | 'templates' | 'contacts';
 
 export default function App() {
   const [token, setTokenState] = useState<string>(getToken());
@@ -30,6 +33,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
+  const [typing, setTyping] = useState<{ conversationId: string; at: number } | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const activeRef = useRef<Conversation | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
@@ -106,6 +111,22 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeAccount, token]);
 
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        setSearchResults(await get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`));
+      } catch {
+        setSearchResults([]);
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
   // Realtime channel
   useEffect(() => {
     if (!token) return;
@@ -151,6 +172,19 @@ export default function App() {
           if (evt.job && !evt.job.running) {
             notify('同步完成', `${evt.job.completed ?? 0} 个会话 / ${evt.job.messages ?? 0} 条消息`);
           }
+        } else if (evt.type === 'chat.typing') {
+          const state = String(evt.state ?? '').toLowerCase();
+          if (state === 'paused' || state === 'available') {
+            setTyping(null);
+          } else {
+            const current = { conversationId: String(evt.conversationId), at: Date.now() };
+            setTyping(current);
+            window.setTimeout(() => {
+              setTyping((prev) =>
+                prev && prev.conversationId === current.conversationId && Date.now() - prev.at >= 3900 ? null : prev,
+              );
+            }, 4000);
+          }
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
         }
@@ -178,11 +212,34 @@ export default function App() {
     } catch (e: any) {
       showToast('err', e.message);
     }
-    if (conv.unread > 0) {
-      void post(`/conversations/${conv.id}/read`).catch(() => {});
-      void refreshConversations().catch(() => {});
-    } else {
-      void post(`/conversations/${conv.id}/read`).catch(() => {});
+    void post(`/conversations/${conv.id}/read`).catch(() => {});
+    if (conv.unread > 0) void refreshConversations().catch(() => {});
+  }
+
+  async function openSearchHit(hit: SearchHit) {
+    try {
+      const conv = await get<Conversation>(`/conversations/${hit.conversationId}`);
+      await openConversation(conv);
+      setQuery('');
+    } catch (e: any) {
+      showToast('err', e.message);
+    }
+  }
+
+  async function openContactItem(item: ContactListItem) {
+    try {
+      const conv = item.conversationId
+        ? await get<Conversation>(`/conversations/${item.conversationId}`)
+        : await post<Conversation>('/conversations', {
+            accountId: item.accountId,
+            waId: item.waId,
+            name: item.name,
+            isGroup: item.isGroup,
+          });
+      await openConversation(conv);
+      await refreshConversations();
+    } catch (e: any) {
+      showToast('err', e.message);
     }
   }
 
@@ -294,17 +351,21 @@ export default function App() {
               activeAccount={activeAccount}
               activeId={activeConv?.id ?? null}
               query={query}
+              searchResults={searchResults}
               onAccountChange={setActiveAccount}
               onQuery={setQuery}
               onSelect={openConversation}
+              onOpenHit={openSearchHit}
               onOpenSettings={() => setSettingsOpen(true)}
               onSimulate={simulate}
               onSyncAll={syncAll}
               syncing={syncing}
               canSimulate={canSimulate}
             />
-          ) : (
+          ) : tab === 'templates' ? (
             <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} />
+          ) : (
+            <Contacts accounts={accounts} onOpen={openContactItem} />
           )}
 
           <nav className="bottom-nav">
@@ -316,6 +377,10 @@ export default function App() {
             <button className={tab === 'templates' ? 'on' : ''} onClick={() => setTab('templates')}>
               <IconBook size={20} />
               <span>话术</span>
+            </button>
+            <button className={tab === 'contacts' ? 'on' : ''} onClick={() => setTab('contacts')}>
+              <IconChat size={20} />
+              <span>联系人</span>
             </button>
             <button onClick={() => setSettingsOpen(true)}>
               <IconSettings size={20} />
@@ -330,6 +395,8 @@ export default function App() {
               conversation={activeConv}
               messages={messages}
               templates={templates}
+              conversations={conversations}
+              typing={typing?.conversationId === activeConv.id}
               onBack={() => setActiveConv(null)}
               onSent={onSent}
               onRefreshMessages={refreshActiveMessages}

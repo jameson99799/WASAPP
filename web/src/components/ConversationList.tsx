@@ -1,5 +1,16 @@
-import type { Account, Conversation } from '../types';
+import type { Account, Conversation, ContactListItem } from '../types';
 import { Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
+
+export interface SearchHit {
+  id: string;
+  conversationId: string;
+  accountId: string;
+  contactName: string;
+  direction: string;
+  text: string;
+  translation: string | null;
+  createdAt: number;
+}
 
 interface Props {
   conversations: Conversation[];
@@ -7,9 +18,11 @@ interface Props {
   activeAccount: string;
   activeId: string | null;
   query: string;
+  searchResults: SearchHit[];
   onAccountChange: (id: string) => void;
   onQuery: (q: string) => void;
   onSelect: (conv: Conversation) => void;
+  onOpenHit: (hit: SearchHit) => void;
   onOpenSettings: () => void;
   onSimulate: () => void;
   onSyncAll: () => void;
@@ -19,8 +32,8 @@ interface Props {
 
 export function ConversationList(props: Props) {
   const {
-    conversations, accounts, activeAccount, activeId, query,
-    onAccountChange, onQuery, onSelect, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
+    conversations, accounts, activeAccount, activeId, query, searchResults,
+    onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
   } = props;
 
   return (
@@ -79,7 +92,23 @@ export function ConversationList(props: Props) {
       </div>
 
       <div className="conv-list">
-        {conversations.length === 0 && (
+        {query.trim() && searchResults.length > 0 && (
+          <>
+            <h4 className="tpl-cat">消息搜索结果</h4>
+            {searchResults.slice(0, 30).map((hit) => (
+              <button key={hit.id} className="conv search-hit" onClick={() => onOpenHit(hit)}>
+                <div className="conv-main">
+                  <div className="conv-row">
+                    <span className="conv-name">{hit.contactName}</span>
+                    <span className="conv-time">{listTime(hit.createdAt)}</span>
+                  </div>
+                  <span className="conv-preview">{hit.translation || hit.text}</span>
+                </div>
+              </button>
+            ))}
+          </>
+        )}
+        {conversations.length === 0 && !query.trim() && (
           <div className="empty-list">
             <p>还没有会话</p>
             <p className="muted">连接 WhatsApp 账号或模拟一条消息开始测试</p>
@@ -101,6 +130,8 @@ export function ConversationList(props: Props) {
                   <span className="conv-name">
                     {c.contact.name}
                     {c.isGroup && <span className="mini-tag">群</span>}
+                    {c.muted && <span className="mini-tag">静音</span>}
+                    {c.archived && <span className="mini-tag">归档</span>}
                     {c.pinned && <IconPin size={13} className="pin" />}
                   </span>
                   <span className="conv-time">{last ? listTime(last.createdAt) : ''}</span>
