@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS contacts (
   name TEXT NOT NULL,
   language TEXT NOT NULL DEFAULT 'en',
   avatar TEXT,
+  note TEXT,
   UNIQUE(account_id, wa_id)
 );
 CREATE TABLE IF NOT EXISTS conversations (
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   target_lang TEXT NOT NULL DEFAULT 'zh',
   unread INTEGER NOT NULL DEFAULT 0,
   pinned INTEGER NOT NULL DEFAULT 0,
+  is_group INTEGER NOT NULL DEFAULT 0,
   last_message_at INTEGER NOT NULL,
   UNIQUE(account_id, wa_chat_id)
 );
@@ -44,6 +46,8 @@ CREATE TABLE IF NOT EXISTS messages (
   text TEXT NOT NULL,
   translation TEXT,
   translated_lang TEXT,
+  sender_name TEXT,
+  sender_id TEXT,
   status TEXT NOT NULL DEFAULT 'sent',
   created_at INTEGER NOT NULL,
   raw TEXT
@@ -84,9 +88,25 @@ export function getDb(): DatabaseSync {
   if (instance) return instance;
   const db = new DatabaseSync(path.join(config.dataDir, 'wa-crm.db'));
   db.exec(SCHEMA);
+  migrate(db);
   instance = db;
   seedIfEmpty(db);
   return db;
+}
+
+/** Adds columns introduced after the first release (SQLite has no IF NOT EXISTS for columns). */
+function migrate(db: DatabaseSync): void {
+  const columns = (table: string): string[] =>
+    (db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]).map((c) => c.name);
+
+  const add = (table: string, column: string, ddl: string) => {
+    if (!columns(table).includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+  };
+
+  add('messages', 'sender_name', 'TEXT');
+  add('messages', 'sender_id', 'TEXT');
+  add('conversations', 'is_group', 'INTEGER NOT NULL DEFAULT 0');
+  add('contacts', 'note', 'TEXT');
 }
 
 function seedIfEmpty(db: DatabaseSync): void {

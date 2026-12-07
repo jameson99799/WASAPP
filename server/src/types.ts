@@ -16,6 +16,7 @@ export interface ContactRow {
   name: string;
   language: string;
   avatar: string | null;
+  note: string | null;
 }
 
 export interface ConversationRow {
@@ -26,6 +27,7 @@ export interface ConversationRow {
   target_lang: string;
   unread: number;
   pinned: number;
+  is_group: number;
   last_message_at: number;
 }
 
@@ -39,6 +41,8 @@ export interface MessageRow {
   text: string;
   translation: string | null;
   translated_lang: string | null;
+  sender_name: string | null;
+  sender_id: string | null;
   status: string;
   created_at: number;
   raw: string | null;
@@ -72,6 +76,9 @@ export interface IncomingEvent {
   text: string;
   fromMe?: boolean;
   timestamp?: number;
+  isGroup?: boolean;
+  senderName?: string;
+  senderId?: string;
 }
 
 export interface ConnectResult {

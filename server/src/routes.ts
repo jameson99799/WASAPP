@@ -236,6 +236,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (typeof body.language === 'string' && body.language) {
       getDb().prepare('UPDATE contacts SET language = ? WHERE id = ?').run(body.language, conv.contact_id);
     }
+    if (typeof body.name === 'string' && body.name.trim()) {
+      getDb().prepare('UPDATE contacts SET name = ? WHERE id = ?').run(body.name.trim(), conv.contact_id);
+    }
+    if (typeof body.note === 'string') {
+      getDb().prepare('UPDATE contacts SET note = ? WHERE id = ?').run(body.note, conv.contact_id);
+    }
     return conversationDto(id);
   });
 
@@ -460,6 +466,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- health ----------
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
+
+  app.get('/api/version', async () => ({
+    version: '0.2.0',
+    apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
+    repoUrl: 'https://github.com/jameson99799/WASAPP',
+  }));
 }
 
 function aiSafeAccount(row: any) {

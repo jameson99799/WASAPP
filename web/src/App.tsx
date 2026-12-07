@@ -23,6 +23,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const activeRef = useRef<Conversation | null>(null);
   const accountRef = useRef('');
@@ -179,6 +180,41 @@ export default function App() {
     }
   }
 
+  async function syncAll() {
+    if (syncing) return;
+    const targets = accounts.filter((a) => a.provider === 'openwa');
+    if (targets.length === 0) {
+      showToast('err', '还没有 OpenWA 账号');
+      return;
+    }
+    setSyncing(true);
+    let conversations = 0;
+    let messages = 0;
+    let failed = 0;
+    try {
+      for (const account of targets) {
+        try {
+          const r = await post<{ conversations: number; messages: number; failed?: number }>(
+            `/accounts/${account.id}/sync-history`,
+            { chatLimit: 60, messagesPerChat: 30 },
+          );
+          conversations += r.conversations;
+          messages += r.messages;
+          failed += r.failed ?? 0;
+        } catch (e: any) {
+          showToast('err', `${account.name}: ${e.message}`);
+        }
+      }
+      await refreshConversations();
+      showToast(
+        failed ? 'err' : 'ok',
+        `同步完成：${conversations} 个会话 / ${messages} 条消息${failed ? `，${failed} 个被限流跳过` : ''}`,
+      );
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   function logout() {
     setToken(null);
     setTokenState('');
@@ -221,6 +257,8 @@ export default function App() {
               onSelect={openConversation}
               onOpenSettings={() => setSettingsOpen(true)}
               onSimulate={simulate}
+              onSyncAll={syncAll}
+              syncing={syncing}
               canSimulate={canSimulate}
             />
           ) : (
@@ -253,6 +291,10 @@ export default function App() {
               onBack={() => setActiveConv(null)}
               onSent={onSent}
               onRefreshMessages={refreshActiveMessages}
+              onConversationUpdated={async (updated) => {
+                setActiveConv(updated);
+                await refreshConversations();
+              }}
               onPinToggle={async () => {
                 try {
                   const updated = await patch<Conversation>(`/conversations/${activeConv.id}`, {

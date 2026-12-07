@@ -1,5 +1,5 @@
 import type { Account, Conversation } from '../types';
-import { Avatar, IconPin, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
+import { Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
 
 interface Props {
   conversations: Conversation[];
@@ -12,13 +12,15 @@ interface Props {
   onSelect: (conv: Conversation) => void;
   onOpenSettings: () => void;
   onSimulate: () => void;
+  onSyncAll: () => void;
+  syncing: boolean;
   canSimulate: boolean;
 }
 
 export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query,
-    onAccountChange, onQuery, onSelect, onOpenSettings, onSimulate, canSimulate,
+    onAccountChange, onQuery, onSelect, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
   } = props;
 
   return (
@@ -29,6 +31,16 @@ export function ConversationList(props: Props) {
           <span className="brand-sub">WA 客服台</span>
         </div>
         <div className="list-actions">
+          {accounts.some((a) => a.provider === 'openwa') && (
+            <button
+              className="icon-btn"
+              title="同步所有账号的历史消息"
+              onClick={onSyncAll}
+              disabled={syncing}
+            >
+              <IconRefresh />
+            </button>
+          )}
           {canSimulate && (
             <button className="icon-btn" title="模拟一条客户消息（测试翻译链路）" onClick={onSimulate}>
               <IconZap />
@@ -88,6 +100,7 @@ export function ConversationList(props: Props) {
                 <div className="conv-row">
                   <span className="conv-name">
                     {c.contact.name}
+                    {c.isGroup && <span className="mini-tag">群</span>}
                     {c.pinned && <IconPin size={13} className="pin" />}
                   </span>
                   <span className="conv-time">{last ? listTime(last.createdAt) : ''}</span>

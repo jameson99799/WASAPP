@@ -4,6 +4,7 @@ export interface Contact {
   waId: string;
   language: string;
   avatar: string | null;
+  note: string | null;
 }
 
 export interface LastMessage {
@@ -19,6 +20,7 @@ export interface Conversation {
   targetLang: string;
   unread: number;
   pinned: boolean;
+  isGroup: boolean;
   lastMessageAt: number;
   contact: Contact;
   lastMessage: LastMessage | null;
@@ -32,6 +34,8 @@ export interface Message {
   text: string;
   translation: string | null;
   translatedLang: string | null;
+  senderName: string | null;
+  senderId: string | null;
   status: string;
   createdAt: number;
 }

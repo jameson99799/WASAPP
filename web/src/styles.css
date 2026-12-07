@@ -182,6 +182,20 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .chat-title { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .chat-title strong { font-size: 15.5px; }
 .chat-title .muted { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-identity {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
+  text-align: left; padding: 4px; border-radius: 12px;
+}
+.chat-identity:hover { background: var(--panel-2); }
+.sender-line {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11.5px; font-weight: 650; color: var(--accent);
+  margin-bottom: 4px;
+}
+.contact-top { display: flex; align-items: center; gap: 14px; padding: 4px 0 8px; }
+.contact-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.contact-meta strong { font-size: 17px; }
+.contact-meta .muted { font-size: 12px; }
 .only-mobile { display: inline-flex; }
 @media (min-width: 900px) { .only-mobile { display: none; } }
 
@@ -456,6 +470,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .switch.on span { transform: translateX(18px); }
 
 .model-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.model-grid-scroll { max-height: 50vh; overflow-y: auto; margin-top: 10px; }
 .model-pick-row { display: flex; gap: 8px; align-items: center; }
 .model-pick-row .input { flex: 1; }
 .form-model-grid { margin-top: 8px; max-height: 140px; overflow-y: auto; }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { del, get, patch, post, put } from '../api';
 import type { Account, AiConfig, SettingsInfo } from '../types';
 import { LANGS } from '../types';
+import { APP_VERSION } from '../version';
 import {
   Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
@@ -46,7 +47,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
   const [aiForm, setAiForm] = useState<AiForm>(emptyAi);
   const [modelsView, setModelsView] = useState<{ cfg: AiConfig; models: string[] } | null>(null);
+  const [modelQuery, setModelQuery] = useState('');
   const [loadingModels, setLoadingModels] = useState(false);
+  const [formModelQuery, setFormModelQuery] = useState('');
+  const [versionInfo, setVersionInfo] = useState<{ version: string; apkUrl: string } | null>(null);
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -68,6 +72,12 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       }
     }
   }, [accounts]);
+
+  useEffect(() => {
+    get<{ version: string; apkUrl: string }>('/version')
+      .then(setVersionInfo)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!qr) return;
@@ -94,6 +104,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   function openNewAi() {
     setAiForm(emptyAi);
     setFormModels([]);
+    setFormModelQuery('');
     setAiEditing('new');
   }
 
@@ -103,6 +114,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       systemPrompt: cfg.systemPrompt, temperature: cfg.temperature, isDefault: cfg.isDefault,
     });
     setFormModels([]);
+    setFormModelQuery('');
     setAiEditing(cfg);
   }
 
@@ -154,6 +166,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
 
   async function loadModels(cfg: AiConfig) {
     setLoadingModels(true);
+    setModelQuery('');
     try {
       const r = await get<{ models: string[] }>(`/ai-configs/${cfg.id}/models`);
       setModelsView({ cfg, models: r.models.slice(0, 200) });
@@ -429,7 +442,31 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div className="kv"><span>服务端地址</span><code>{settings.publicBaseUrl || '未设置 PUBLIC_BASE_URL'}</code></div>
               <div className="kv"><span>数据位置</span><code>server/data/wa-crm.db</code></div>
             </div>
-            <p className="muted center">WA 客服台 v0.1 · 自建部署</p>
+
+            <div className="settings-card">
+              <div className="card-head">
+                <div className="card-title"><strong>手机版</strong></div>
+                <span className="badge-soft">v{APP_VERSION}</span>
+              </div>
+              <div className="kv"><span>服务器版本</span><code>{versionInfo?.version ?? '…'}</code></div>
+              {versionInfo && versionInfo.version !== APP_VERSION && (
+                <div className="notice">
+                  服务器已更新到 v{versionInfo.version}。下载并安装即可覆盖升级，无需卸载；聊天数据都在服务器，不会丢失。
+                </div>
+              )}
+              <a
+                className="btn btn-primary btn-block"
+                href={versionInfo?.apkUrl ?? 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk'}
+                target="_blank"
+                rel="noreferrer"
+              >
+                下载最新手机版 APK
+              </a>
+              <p className="field-hint">
+                Android 安装时会提示「更新」，确认即可覆盖安装。PWA 用户重新打开页面即是最新版本。
+              </p>
+            </div>
+            <p className="muted center">WA 客服台 v{APP_VERSION} · 自建部署</p>
           </>
         )}
       </div>
@@ -454,18 +491,28 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               </button>
             </div>
             {formModels.length > 0 && (
-              <div className="model-grid form-model-grid">
-                {formModels.map((m) => (
-                  <button
-                    type="button"
-                    key={m}
-                    className={`model-chip ${aiForm.model === m ? 'on' : ''}`}
-                    onClick={() => setAiForm({ ...aiForm, model: m })}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
+              <>
+                <input
+                  className="input"
+                  placeholder="搜索模型…"
+                  value={formModelQuery}
+                  onChange={(e) => setFormModelQuery(e.target.value)}
+                />
+                <div className="model-grid form-model-grid">
+                  {formModels
+                    .filter((m) => !formModelQuery || m.toLowerCase().includes(formModelQuery.toLowerCase()))
+                    .map((m) => (
+                      <button
+                        type="button"
+                        key={m}
+                        className={`model-chip ${aiForm.model === m ? 'on' : ''}`}
+                        onClick={() => setAiForm({ ...aiForm, model: m })}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                </div>
+              </>
             )}
           </Field>
           <Field label="系统提示词（可选）" hint="留空使用内置翻译提示词；${to} 会替换成目标语言">
@@ -485,14 +532,24 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       {/* 模型列表 */}
       <Sheet open={modelsView !== null} title="选择模型" onClose={() => setModelsView(null)} tall>
         {modelsView && (
-          <div className="model-grid">
-            {modelsView.models.length === 0 && <p className="muted">接口没有返回模型列表，请手动填写模型名</p>}
-            {modelsView.models.map((m) => (
-              <button key={m} className={`model-chip ${modelsView.cfg.model === m ? 'on' : ''}`} onClick={() => useModel(modelsView.cfg, m)}>
-                {m}
-              </button>
-            ))}
-          </div>
+          <>
+            <input
+              className="input"
+              placeholder="搜索模型…"
+              value={modelQuery}
+              onChange={(e) => setModelQuery(e.target.value)}
+            />
+            <div className="model-grid model-grid-scroll">
+              {modelsView.models.length === 0 && <p className="muted">接口没有返回模型列表，请手动填写模型名</p>}
+              {modelsView.models
+                .filter((m) => !modelQuery || m.toLowerCase().includes(modelQuery.toLowerCase()))
+                .map((m) => (
+                  <button key={m} className={`model-chip ${modelsView.cfg.model === m ? 'on' : ''}`} onClick={() => useModel(modelsView.cfg, m)}>
+                    {m}
+                  </button>
+                ))}
+            </div>
+          </>
         )}
       </Sheet>
 

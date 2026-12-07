@@ -295,6 +295,8 @@ export const openWaProvider: WhatsAppProvider = {
       message?.chatId ?? data?.chatId ?? message?.from ?? data?.from ?? message?.remoteJid ?? '';
     if (!rawChat) return null;
 
+    const isGroup = Boolean(message?.isGroup ?? data?.isGroup ?? /@g\.us$/i.test(String(rawChat)));
+
     return {
       waMessageId: String(message?.id?._serialized ?? message?.id ?? data?.id ?? '') || undefined,
       waChatId: normalizeChatId(String(rawChat)),
@@ -307,6 +309,9 @@ export const openWaProvider: WhatsAppProvider = {
       text: String(text),
       fromMe: Boolean(message?.fromMe ?? data?.fromMe ?? false),
       timestamp: toMillis(message?.timestamp ?? data?.timestamp),
+      isGroup,
+      senderName: isGroup ? data?.chatName ?? message?.chatName ?? undefined : undefined,
+      senderId: isGroup ? data?.author ?? message?.author ?? undefined : undefined,
     };
   },
 };
