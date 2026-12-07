@@ -27,6 +27,17 @@ async function readJson(res: Response): Promise<any> {
   }
 }
 
+/** Reads the session's current status from OpenWA. */
+export async function readSessionStatus(account: ProviderAccount, sessionId: string): Promise<string> {
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}`, {
+    headers: headers(account),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) return res.status === 404 ? 'disconnected' : 'error';
+  const data = await readJson(res);
+  return String(data.status ?? data.state ?? 'unknown');
+}
+
 /** Registers our webhook endpoint on the OpenWA session (best effort). */
 export async function registerWebhook(
   account: ProviderAccount,
@@ -123,19 +134,17 @@ export const openWaProvider: WhatsAppProvider = {
       const qr = await readJson(qrRes);
       return { status: String(qr.status ?? 'qr_ready'), qrCode: qr.qrCode, sessionId };
     }
-    return { status: 'starting', sessionId };
+
+    // No QR means either "not ready yet" or "already authenticated" (HTTP 400).
+    // Always report the session's real status instead of a fixed "starting".
+    const current = await readSessionStatus(account, sessionId);
+    return { status: current, sessionId };
   },
 
   async status(account: ProviderAccount): Promise<string> {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return 'disconnected';
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}`, {
-      headers: headers(account),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) return res.status === 404 ? 'disconnected' : 'error';
-    const data = await readJson(res);
-    return String(data.status ?? data.state ?? 'unknown');
+    return readSessionStatus(account, sessionId);
   },
 
   async sendText(account: ProviderAccount, chatId: string, text: string): Promise<{ id?: string }> {

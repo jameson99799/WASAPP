@@ -113,7 +113,20 @@ export function accountQr(id: string) {
     const provider = await providerFor(pa);
     const result = await provider.connect(pa);
     if (result.sessionId) updateAccountConfig(id, { sessionId: result.sessionId }, result.status);
+    else updateAccountConfig(id, {}, result.status);
     return result;
+  })();
+}
+
+export function refreshAccountStatus(id: string) {
+  const row = accountRow(id);
+  if (!row) throw new Error('账号不存在');
+  return (async () => {
+    const pa = toProviderAccount(row);
+    const provider = await providerFor(pa);
+    const status = await provider.status(pa);
+    updateAccountConfig(id, {}, status);
+    return { status };
   })();
 }
 

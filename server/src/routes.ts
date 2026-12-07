@@ -14,6 +14,7 @@ import {
   listAccounts,
   listConversations,
   listMessages,
+  refreshAccountStatus,
   sendMessage,
   toProviderAccount,
   updateAccountConfig,
@@ -104,6 +105,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const body = (req.body ?? {}) as any;
       if (!body.phoneNumber) return reply.code(400).send({ error: '缺少 phoneNumber' });
       return await accountPairingCode(id, String(body.phoneNumber));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/status', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      return await refreshAccountStatus(id);
     } catch (e) {
       return fail(reply, e);
     }

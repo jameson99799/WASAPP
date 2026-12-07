@@ -24,6 +24,21 @@ type AiForm = {
 
 const emptyAi: AiForm = { name: '', url: '', apiKey: '', model: '', systemPrompt: '', temperature: 0.2, isDefault: false };
 
+function isOnlineStatus(status: string): boolean {
+  const v = (status || '').toLowerCase();
+  return ['connected', 'ready', 'authenticated', 'online', 'open'].some((k) => v.includes(k));
+}
+
+function statusLabel(status: string): string {
+  const v = (status || '').toLowerCase();
+  if (v.includes('disconnect') || v.includes('logout') || v.includes('closed')) return '未连接';
+  if (isOnlineStatus(v)) return '在线';
+  if (v.includes('qr')) return '等待扫码';
+  if (v.includes('starting') || v.includes('connect') || v.includes('initial')) return '连接中';
+  if (v.includes('error') || v.includes('fail')) return '异常';
+  return status || '未知';
+}
+
 export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, onLogout, onToast }: Props) {
   const [tab, setTab] = useState<'ai' | 'accounts' | 'prefs'>('ai');
 
@@ -62,7 +77,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
         const r = await get<{ status: string; qrCode?: string }>(`/accounts/${qr.account.id}/qr`);
         if (stopped) return;
         setQr((prev) => (prev ? { ...prev, status: r.status, qrCode: r.qrCode ?? prev.qrCode } : prev));
-        if (String(r.status).includes('connected')) {
+        if (isOnlineStatus(r.status)) {
           stopped = true;
           onToast('ok', '账号已连接');
           await onRefresh();
@@ -209,6 +224,16 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
+  async function refreshStatus(acc: Account) {
+    try {
+      const r = await post<{ status: string }>(`/accounts/${acc.id}/status`);
+      await onRefresh();
+      onToast('ok', `状态：${statusLabel(r.status)}`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
   async function requestPairCode() {
     if (!qr) return;
     setPairBusy(true);
@@ -320,6 +345,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                     <button className="btn-mini" onClick={() => connect(acc)}>
                       <IconQr size={14} /> 连接
                     </button>
+                    <button className="icon-btn" title="刷新状态" onClick={() => refreshStatus(acc)}>
+                      <IconRefresh size={16} />
+                    </button>
                     <button className="icon-btn" onClick={() => removeAccount(acc)}><IconTrash size={16} /></button>
                   </div>
                 </div>
@@ -347,7 +375,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                 {acc.provider === 'cloud' && (
                   <div className="kv"><span>Phone Number ID</span><code>{acc.config.phoneNumberId || '未填写'}</code></div>
                 )}
-                <div className="kv"><span>状态</span><code>{acc.status}</code></div>
+                <div className="kv"><span>状态</span><code>{statusLabel(acc.status)}</code></div>
               </div>
             ))}
           </>
@@ -495,7 +523,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div className="qr-placeholder"><IconQr size={64} /><span>正在生成二维码…</span></div>
             )}
             <p className="muted">手机 WhatsApp → 设置 → 关联设备 → 关联新设备</p>
-            <p className="kv"><span>状态</span><code>{qr.status}</code></p>
+            <p className="kv"><span>状态</span><code>{statusLabel(qr.status)}（{qr.status}）</code></p>
             <div className="pair-box">
               <div className="pair-head">同一台手机？用手机号配对</div>
               <div className="pair-row">
