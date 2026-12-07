@@ -52,7 +52,7 @@ function aiDto(row: AiConfigRow) {
     temperature: row.temperature,
     isDefault: Boolean(row.is_default),
     hasKey: Boolean(row.api_key),
-    keyHint: row.api_key ? `鈥⑩€⑩€⑩€?{row.api_key.slice(-4)}` : '',
+    keyHint: row.api_key ? `••••${row.api_key.slice(-4)}` : '',
   };
 }
 
@@ -61,7 +61,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/auth/login', async (req, reply) => {
     const body = (req.body ?? {}) as any;
     if (!checkAccessKey(String(body.key ?? ''))) {
-      return reply.code(401).send({ error: '璁块棶瀵嗛挜涓嶆纭? });
+      return reply.code(401).send({ error: '访问密钥不正确' });
     }
     return { token: issueToken() };
   });
@@ -82,7 +82,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/accounts', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      if (!body.name) return reply.code(400).send({ error: '缂哄皯璐﹀彿鍚嶇О' });
+      if (!body.name) return reply.code(400).send({ error: '缺少账号名称' });
       const provider = ['mock', 'openwa', 'cloud'].includes(body.provider) ? body.provider : 'mock';
       const row = createAccount({ name: String(body.name), provider, config: body.config ?? {} });
       return aiSafeAccount(row);
@@ -93,9 +93,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/accounts/:id/connect', async (req, reply) => {
     try {
-      const { id } = req.params as any;
-      const result = await connectAccount(id);
-      return result;
+      return await connectAccount((req.params as any).id);
     } catch (e) {
       return fail(reply, e);
     }
@@ -103,8 +101,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/accounts/:id/qr', async (req, reply) => {
     try {
-      const { id } = req.params as any;
-      return await accountQr(id);
+      return await accountQr((req.params as any).id);
     } catch (e) {
       return fail(reply, e);
     }
@@ -112,10 +109,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/accounts/:id/pairing-code', async (req, reply) => {
     try {
-      const { id } = req.params as any;
       const body = (req.body ?? {}) as any;
-      if (!body.phoneNumber) return reply.code(400).send({ error: '缂哄皯 phoneNumber' });
-      return await accountPairingCode(id, String(body.phoneNumber));
+      if (!body.phoneNumber) return reply.code(400).send({ error: '缺少 phoneNumber' });
+      return await accountPairingCode((req.params as any).id, String(body.phoneNumber));
     } catch (e) {
       return fail(reply, e);
     }
@@ -123,8 +119,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/accounts/:id/status', async (req, reply) => {
     try {
-      const { id } = req.params as any;
-      return await refreshAccountStatus(id);
+      return await refreshAccountStatus((req.params as any).id);
     } catch (e) {
       return fail(reply, e);
     }
@@ -132,9 +127,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/accounts/:id/sync-history', async (req, reply) => {
     try {
-      const { id } = req.params as any;
       const body = (req.body ?? {}) as any;
-      return await syncAccountHistory(id, {
+      return await syncAccountHistory((req.params as any).id, {
         chatLimit: Number(body.chatLimit) || undefined,
         messagesPerChat: Number(body.messagesPerChat) || undefined,
       });
@@ -144,8 +138,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/accounts/:id', async (req) => {
-    const { id } = req.params as any;
-    deleteAccount(id);
+    deleteAccount((req.params as any).id);
     return { ok: true };
   });
 
@@ -168,68 +161,20 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id', async (req, reply) => {
-    const { id } = req.params as any;
-    const dto = conversationDto(id);
-    if (!dto) return reply.code(404).send({ error: '浼氳瘽涓嶅瓨鍦? });
+    const dto = conversationDto((req.params as any).id);
+    if (!dto) return reply.code(404).send({ error: '会话不存在' });
     return dto;
   });
 
   app.get('/api/conversations/:id/messages', async (req) => {
-    const { id } = req.params as any;
     const { limit } = req.query as any;
-    return listMessages(id, Math.min(Number(limit) || 1000, 2000));
+    return listMessages((req.params as any).id, Math.min(Number(limit) || 1000, 2000));
   });
 
   app.post('/api/conversations/:id/sync-history', async (req, reply) => {
     try {
-      const { id } = req.params as any;
       const body = (req.body ?? {}) as any;
-      return await syncConversationHistory(id, Number(body.limit) || 100);
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
-  app.post('/api/conversations/:id/translate-messages', async (req, reply) => {
-    try {
-      const { id } = req.params as any;
-      const body = (req.body ?? {}) as any;
-      return await translateConversationMessages(id, Number(body.limit) || 200);
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
-  app.post('/api/messages/:id/translate', async (req, reply) => {
-    try {
-      const { id } = req.params as any;
-      return await translateMessage(id);
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
-  app.post('/api/conversations/:id/messages', async (req, reply) => {
-    try {
-      const { id } = req.params as any;
-      const dto = conversationDto(id);
-      if (!dto) return reply.code(404).send({ error: '浼氳瘽涓嶅瓨鍦? });
-      const body = (req.body ?? {}) as any;
-      if (!body.text?.trim()) return reply.code(400).send({ error: '娑堟伅涓嶈兘涓虹┖' });
-      const message = await sendMessage(dto.accountId, id, String(body.text), {
-        translate: Boolean(body.translate),
-        targetLang: body.targetLang,
-        replyToWaId: body.replyToWaId ? String(body.replyToWaId) : undefined,
-      });
-      return message;
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
-  app.post('/api/conversations/:id/read', async (req, reply) => {
-    try {
-      return await markConversationRead((req.params as any).id);
+      return await syncConversationHistory((req.params as any).id, Number(body.limit) || 100);
     } catch (e) {
       return fail(reply, e);
     }
@@ -248,7 +193,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const job = getSyncJob(id);
     if (job) return job;
     const conv = conversationDto(id);
-    if (!conv) return reply.code(404).send({ error: '浼氳瘽涓嶅瓨鍦? });
+    if (!conv) return reply.code(404).send({ error: '会话不存在' });
     return {
       conversationId: id,
       status: conv.syncStatus ?? 'idle',
@@ -260,17 +205,51 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/sync-jobs', async () => listSyncJobs());
 
+  app.post('/api/conversations/:id/read', async (req, reply) => {
+    try {
+      return await markConversationRead((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/translate-messages', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      return await translateConversationMessages((req.params as any).id, Number(body.limit) || 200);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/messages', async (req, reply) => {
+    try {
+      const { id } = req.params as any;
+      const dto = conversationDto(id);
+      if (!dto) return reply.code(404).send({ error: '会话不存在' });
+      const body = (req.body ?? {}) as any;
+      if (!body.text?.trim()) return reply.code(400).send({ error: '消息不能为空' });
+      return await sendMessage(dto.accountId, id, String(body.text), {
+        translate: Boolean(body.translate),
+        targetLang: body.targetLang,
+        replyToWaId: body.replyToWaId ? String(body.replyToWaId) : undefined,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.post('/api/conversations/:id/media', async (req, reply) => {
     try {
       const { id } = req.params as any;
       const dto = conversationDto(id);
-      if (!dto) return reply.code(404).send({ error: '浼氳瘽涓嶅瓨鍦? });
+      if (!dto) return reply.code(404).send({ error: '会话不存在' });
       const body = (req.body ?? {}) as any;
-      if (!body.base64 || !body.mimetype) return reply.code(400).send({ error: '缂哄皯鏂囦欢鏁版嵁' });
+      if (!body.base64 || !body.mimetype) return reply.code(400).send({ error: '缺少文件数据' });
       const raw = String(body.base64).replace(/^data:[^;]+;base64,/, '');
       const buffer = Buffer.from(raw, 'base64');
-      if (buffer.length === 0) return reply.code(400).send({ error: '鏂囦欢涓虹┖' });
-      if (buffer.length > 25 * 1024 * 1024) return reply.code(413).send({ error: '鏂囦欢瓒呰繃 25MB' });
+      if (buffer.length === 0) return reply.code(400).send({ error: '文件为空' });
+      if (buffer.length > 25 * 1024 * 1024) return reply.code(413).send({ error: '文件超过 25MB' });
       return await sendMediaMessage(dto.accountId, id, {
         buffer,
         mimetype: String(body.mimetype),
@@ -282,30 +261,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/messages/:id/media', async (req, reply) => {
-    try {
-      const result = await getMessageMedia((req.params as any).id);
-      if (result.status !== 200) return reply.code(result.status === 404 ? 404 : 502).send({ error: '濯掍綋涓嶅彲鐢? });
-      return reply.type(result.contentType).send(Buffer.from(result.bytes));
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
-  app.post('/api/messages/:id/react', async (req, reply) => {
-    try {
-      const { id } = req.params as any;
-      const body = (req.body ?? {}) as any;
-      return await reactToMessage(id, String(body.emoji ?? ''));
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
   app.patch('/api/conversations/:id', async (req, reply) => {
     const { id } = req.params as any;
     const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any;
-    if (!conv) return reply.code(404).send({ error: '浼氳瘽涓嶅瓨鍦? });
+    if (!conv) return reply.code(404).send({ error: '会话不存在' });
     const body = (req.body ?? {}) as any;
     if (typeof body.pinned === 'boolean') {
       getDb().prepare('UPDATE conversations SET pinned = ? WHERE id = ?').run(body.pinned ? 1 : 0, id);
@@ -328,12 +287,42 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return conversationDto(id);
   });
 
+  // ---------- messages ----------
+  app.get('/api/messages/:id/media', async (req, reply) => {
+    try {
+      const result = await getMessageMedia((req.params as any).id);
+      if (result.status !== 200) {
+        return reply.code(result.status === 404 ? 404 : 502).send({ error: '媒体不可用' });
+      }
+      return reply.type(result.contentType).send(Buffer.from(result.bytes));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/:id/react', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      return await reactToMessage((req.params as any).id, String(body.emoji ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/:id/translate', async (req, reply) => {
+    try {
+      return await translateMessage((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   // ---------- translate ----------
   app.post('/api/translate', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      if (!body.text?.trim()) return reply.code(400).send({ error: '鏂囨湰涓嶈兘涓虹┖' });
-      if (!body.target) return reply.code(400).send({ error: '缂哄皯鐩爣璇█' });
+      if (!body.text?.trim()) return reply.code(400).send({ error: '文本不能为空' });
+      if (!body.target) return reply.code(400).send({ error: '缺少目标语言' });
       return await translateText({ text: String(body.text), target: String(body.target), configId: body.configId });
     } catch (e) {
       return fail(reply, e);
@@ -345,7 +334,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/ai-configs', async (req, reply) => {
     const body = (req.body ?? {}) as any;
-    if (!body.name) return reply.code(400).send({ error: '缂哄皯閰嶇疆鍚嶇О' });
+    if (!body.name) return reply.code(400).send({ error: '缺少配置名称' });
     const id = uid('ai');
     const db = getDb();
     if (body.isDefault) db.prepare('UPDATE ai_configs SET is_default = 0').run();
@@ -368,13 +357,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.patch('/api/ai-configs/:id', async (req, reply) => {
     const { id } = req.params as any;
     const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
-    if (!row) return reply.code(404).send({ error: '閰嶇疆涓嶅瓨鍦? });
+    if (!row) return reply.code(404).send({ error: '配置不存在' });
     const body = (req.body ?? {}) as any;
     const db = getDb();
     if (body.isDefault) db.prepare('UPDATE ai_configs SET is_default = 0').run();
-    // Empty key means "keep the saved one" (the form shows a masked placeholder).
+    // 空 Key 表示保留已保存的 Key（表单里显示的是掩码）
     const apiKey =
-      typeof body.apiKey === 'string' && body.apiKey.trim() && !body.apiKey.startsWith('鈥⑩€⑩€⑩€?)
+      typeof body.apiKey === 'string' && body.apiKey.trim() && !body.apiKey.startsWith('••••')
         ? body.apiKey.trim()
         : row.api_key;
     db.prepare(
@@ -393,22 +382,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/ai-configs/:id', async (req) => {
-    const { id } = req.params as any;
-    getDb().prepare('DELETE FROM ai_configs WHERE id = ?').run(id);
+    getDb().prepare('DELETE FROM ai_configs WHERE id = ?').run((req.params as any).id);
     return { ok: true };
   });
 
   app.post('/api/ai-configs/:id/test', async (req, reply) => {
-    const { id } = req.params as any;
-    const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
-    if (!row) return reply.code(404).send({ error: '閰嶇疆涓嶅瓨鍦? });
+    const row = getDb()
+      .prepare('SELECT * FROM ai_configs WHERE id = ?')
+      .get((req.params as any).id) as unknown as AiConfigRow | undefined;
+    if (!row) return reply.code(404).send({ error: '配置不存在' });
     return testConfig(row);
   });
 
   app.get('/api/ai-configs/:id/models', async (req, reply) => {
-    const { id } = req.params as any;
-    const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
-    if (!row) return reply.code(404).send({ error: '閰嶇疆涓嶅瓨鍦? });
+    const row = getDb()
+      .prepare('SELECT * FROM ai_configs WHERE id = ?')
+      .get((req.params as any).id) as unknown as AiConfigRow | undefined;
+    if (!row) return reply.code(404).send({ error: '配置不存在' });
     try {
       return { models: await listModels({ url: row.url, api_key: row.api_key }) };
     } catch (e) {
@@ -416,19 +406,21 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  // Fetch models for config values that are not saved yet (used by the config form).
+  // 未保存的配置也能先拉模型
   app.post('/api/ai/models', async (req, reply) => {
     const body = (req.body ?? {}) as any;
     let url = String(body.url ?? '');
     let apiKey = String(body.apiKey ?? '');
     if (body.configId) {
-      const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(String(body.configId)) as unknown as AiConfigRow | undefined;
+      const row = getDb()
+        .prepare('SELECT * FROM ai_configs WHERE id = ?')
+        .get(String(body.configId)) as unknown as AiConfigRow | undefined;
       if (row) {
         url = url || row.url;
         apiKey = apiKey || row.api_key;
       }
     }
-    if (!url) return reply.code(400).send({ error: '璇峰厛濉啓鎺ュ彛鍦板潃' });
+    if (!url) return reply.code(400).send({ error: '请先填写接口地址' });
     try {
       return { models: await listModels({ url, api_key: apiKey }) };
     } catch (e) {
@@ -443,18 +435,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/templates', async (req, reply) => {
     const body = (req.body ?? {}) as any;
-    if (!body.title || !body.body) return reply.code(400).send({ error: '鏍囬鍜屽唴瀹逛笉鑳戒负绌? });
+    if (!body.title || !body.body) return reply.code(400).send({ error: '标题和内容不能为空' });
     const id = uid('tpl');
     getDb()
       .prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)')
-      .run(id, String(body.title), String(body.body), String(body.category ?? '閫氱敤'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
+      .run(id, String(body.title), String(body.body), String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
     return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
   });
 
   app.patch('/api/templates/:id', async (req, reply) => {
     const { id } = req.params as any;
     const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id) as any;
-    if (!row) return reply.code(404).send({ error: '璇濇湳涓嶅瓨鍦? });
+    if (!row) return reply.code(404).send({ error: '话术不存在' });
     const body = (req.body ?? {}) as any;
     getDb()
       .prepare('UPDATE templates SET title = ?, body = ?, category = ?, lang = ?, sort = ? WHERE id = ?')
@@ -470,8 +462,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/templates/:id', async (req) => {
-    const { id } = req.params as any;
-    getDb().prepare('DELETE FROM templates WHERE id = ?').run(id);
+    getDb().prepare('DELETE FROM templates WHERE id = ?').run((req.params as any).id);
     return { ok: true };
   });
 
@@ -503,24 +494,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/accounts/:id/webhook-url', async (req) => {
     const { id } = req.params as any;
-    const base = config.publicBaseUrl || 'https://<浣犵殑鍩熷悕>';
+    const base = config.publicBaseUrl || 'https://<你的域名>';
     const secret = config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : '';
     return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
   });
 
   // ---------- webhooks (public) ----------
   app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
-    const { provider, accountId } = req.params as any;
+    const { accountId } = req.params as any;
     const account = accountRow(accountId);
     if (!account) return reply.code(404).send({ error: 'account not found' });
-    const pa = toProviderAccount(account);
     if (config.webhookSecret) {
       const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
       if (got !== config.webhookSecret) return reply.code(401).send({ error: 'invalid webhook secret' });
     }
     try {
-      const impl = await providerFor(pa);
-      const event = impl.parseWebhook(pa, req.body);
+      const impl = await providerFor(toProviderAccount(account));
+      const event = impl.parseWebhook(toProviderAccount(account), req.body);
       if (!event) return { ok: true, ignored: true };
       const message = ingest(accountId, event);
       return { ok: true, messageId: message?.id ?? null };
@@ -533,14 +523,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/dev/simulate', async (req, reply) => {
     const body = (req.body ?? {}) as any;
     const accounts = listAccounts();
-    const accountId =
-      body.accountId || accounts.find((a) => a.provider === 'mock')?.id || accounts[0]?.id;
-    if (!accountId) return reply.code(400).send({ error: '娌℃湁鍙敤璐﹀彿' });
+    const accountId = body.accountId || accounts.find((a) => a.provider === 'mock')?.id || accounts[0]?.id;
+    if (!accountId) return reply.code(400).send({ error: '没有可用账号' });
     const message = ingest(accountId, {
       waMessageId: `sim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       waChatId: String(body.waChatId ?? '5511987654321@c.us'),
       contactName: body.contactName ?? 'Ana Souza',
-      text: String(body.text ?? 'Ol谩! Qual o pre莽o do produto?'),
+      text: String(body.text ?? 'Olá! Qual o preço do produto?'),
       fromMe: false,
       timestamp: Date.now(),
     });
@@ -576,4 +565,3 @@ function aiSafeAccount(row: any) {
     },
   };
 }
-
