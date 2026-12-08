@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { get } from '../api';
+import { get, post } from '../api';
 import type { Account, ContactListItem } from '../types';
 import { contactTitle, formatPhone } from '../contact';
-import { Avatar, IconSearch } from './ui';
+import { Avatar, IconRefresh, IconSearch } from './ui';
 
 interface Props {
   accounts: Account[];
@@ -12,11 +12,24 @@ interface Props {
 export function Contacts({ accounts, onOpen }: Props) {
   const [contacts, setContacts] = useState<ContactListItem[]>([]);
   const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  async function load(syncDirectory = false) {
+    setLoading(true);
+    try {
+      const list = syncDirectory
+        ? await post<ContactListItem[]>('/contacts/sync')
+        : await get<ContactListItem[]>('/contacts');
+      setContacts(list);
+    } catch {
+      /* keep the old list */
+    } finally {
+      setLoading(false);
+    }
+  }
 
   useEffect(() => {
-    get<ContactListItem[]>('/contacts')
-      .then(setContacts)
-      .catch(() => {});
+    void load(false);
   }, []);
 
   const filtered = useMemo(() => {
@@ -37,6 +50,9 @@ export function Contacts({ accounts, onOpen }: Props) {
           <h1>联系人</h1>
           <span className="brand-sub">{contacts.length} 个</span>
         </div>
+        <button className="icon-btn" title="从 OpenWA 刷新联系人" onClick={() => load(true)} disabled={loading}>
+          <IconRefresh />
+        </button>
       </header>
 
       <div className="search">
@@ -82,7 +98,14 @@ export function Contacts({ accounts, onOpen }: Props) {
         </button>
       ))}
 
-      {filtered.length === 0 && <p className="muted center" style={{ padding: 30 }}>没有找到联系人</p>}
+      {loading && <p className="muted center" style={{ padding: 16 }}>正在读取联系人…</p>}
+      {filtered.length === 0 && !loading && (
+        <div className="empty-list">
+          <p>还没有联系人</p>
+          <p className="muted">点右上角刷新按钮，从 OpenWA 拉取通讯录</p>
+          <button className="btn btn-ghost" onClick={() => load(true)}>刷新联系人</button>
+        </div>
+      )}
       <div className="bottom-spacer" />
     </div>
   );

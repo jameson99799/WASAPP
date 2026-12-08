@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getToken } from '../api';
+import { getApiBase, getToken } from '../api';
 import type { Message } from '../types';
 
 const cache = new Map<string, { url: string; type: string }>();
@@ -61,7 +61,7 @@ export async function fetchMediaBlob(messageId: string): Promise<{ url: string; 
   const inflight = pending.get(messageId);
   if (inflight) return inflight;
   const task = schedule(async () => {
-    const res = await fetch(`/api/messages/${messageId}/media`, {
+    const res = await fetch(`${getApiBase()}/api/messages/${messageId}/media`, {
       headers: { Authorization: `Bearer ${getToken()}` },
     });
     if (!res.ok) {

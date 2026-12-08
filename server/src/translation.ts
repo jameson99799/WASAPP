@@ -72,9 +72,9 @@ function plainPromptFor(target: string): string {
 }
 
 function looksLikeRefusal(text: string): boolean {
-  if (!text || text.length > 240) return false;
-  return /(无法翻译|不能翻译|抱歉|对不起|作为.{0,8}(AI|人工智能)|cannot translate|can't translate|unable to translate|I'm sorry|I am sorry|as an ai)/i.test(
-    text,
+  if (!text || text.length > 120) return false;
+  return /^(我(无法|不能)(翻译|完成)|作为.{0,8}(AI|人工智能)|(sorry|as an ai|i (cannot|can't|am unable to) (translate|help|assist)))/i.test(
+    text.trim(),
   );
 }
 

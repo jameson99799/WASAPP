@@ -435,12 +435,28 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
           onToast('err', '系统没有授予通知权限，请到手机设置 → 应用 → 通知里开启');
           return;
         }
+        await LocalNotifications.createChannel({
+          id: 'wa-messages',
+          name: '新消息',
+          description: '收到 WhatsApp 新消息时提醒',
+          importance: 4,
+          visibility: 1,
+          vibration: true,
+          lights: true,
+          lightColor: '#5b5bd6',
+          sound: 'default',
+        }).catch(() => {});
         await LocalNotifications.schedule({
           notifications: [
             {
               id: 1,
               title: 'WA 客服台',
               body: '本地通知已开启，收到新消息会提醒你。',
+              channelId: 'wa-messages',
+              smallIcon: 'ic_stat_wa',
+              iconColor: '#5b5bd6',
+              sound: 'default',
+              group: 'wa-messages',
             },
           ],
         });

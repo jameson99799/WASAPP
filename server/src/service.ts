@@ -291,9 +291,10 @@ export function listMessages(conversationId: string, limit = 2000) {
     }
   }
   const missing = rows
-    .filter((row) => !row.sender_id || !row.sender_name)
+    .filter((row) => !row.sender_id || row.sender_name === '?')
     .map((row) => row.wa_message_id ?? '')
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 120);
   const storedSenders = sessionId && missing.length > 0 ? lookupStoredSenders(sessionId, missing) : new Map();
 
   // History rows often carry only a LID as sender_id/sender_phone. Resolve those to real

@@ -17,7 +17,7 @@ await app.register(websocket);
 app.addHook('preHandler', async (req, reply) => {
   const url = req.raw.url ?? '';
   if (!url.startsWith('/api/')) return;
-  if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/')) return;
+  if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/') || url.startsWith('/api/avatar')) return;
   const auth = req.headers.authorization ?? '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
   if (!verifyToken(token)) {

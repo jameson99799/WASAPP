@@ -1,5 +1,6 @@
 import React from 'react';
 import { langLabel } from '../types';
+import { avatarSrc } from '../avatar';
 
 type P = { size?: number; className?: string };
 
@@ -58,7 +59,7 @@ export function Avatar({ name, size = 48, src }: { name: string; size?: number; 
     return (
       <img
         className="avatar avatar-img"
-        src={src}
+        src={avatarSrc(src) ?? undefined}
         alt={name}
         style={{ width: size, height: size }}
         onError={() => setFailed(true)}

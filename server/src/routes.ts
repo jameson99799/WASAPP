@@ -1,4 +1,7 @@
 ﻿import type { FastifyInstance, FastifyReply } from 'fastify';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueToken } from './auth.js';
 import {
@@ -197,6 +200,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/contacts', async (req) => {
     const { accountId } = req.query as any;
     return listContacts(accountId || undefined);
+  });
+
+  app.post('/api/contacts/sync', async (req, reply) => {
+    try {
+      const requested = String((req.body as any)?.accountId ?? '');
+      const accounts = listAccounts().filter((a) => a.provider === 'openwa' && (!requested || a.id === requested));
+      for (const account of accounts) {
+        await refreshAccountDirectory(account.id).catch(() => {});
+      }
+      return listContacts(requested || undefined);
+    } catch (e) {
+      return fail(reply, e);
+    }
   });
 
   app.get('/api/search', async (req, reply) => {
@@ -651,6 +667,59 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true };
   });
 
+  // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
+  app.get('/api/avatar', async (req, reply) => {
+    const raw = String((req.query as any).url ?? '');
+    let target: URL;
+    try {
+      target = new URL(raw);
+    } catch {
+      return reply.code(400).send({ error: 'bad url' });
+    }
+    if (!/^https?:$/i.test(target.protocol)) return reply.code(400).send({ error: 'bad protocol' });
+    const host = target.hostname.toLowerCase();
+    const allowed =
+      /(^|\.)whatsapp\.net$/i.test(host) ||
+      /(^|\.)whatsapp\.com$/i.test(host) ||
+      /(^|\.)fbcdn\.net$/i.test(host) ||
+      host === 'graph.facebook.com' ||
+      host === 'lookaside.fbsbx.com';
+    if (!allowed) return reply.code(403).send({ error: 'host not allowed' });
+
+    const dir = path.join(config.dataDir, 'avatar-cache');
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const key = createHash('sha256').update(raw).digest('hex');
+    const bin = path.join(dir, `${key}.bin`);
+    const meta = path.join(dir, `${key}.json`);
+    if (existsSync(bin) && existsSync(meta)) {
+      try {
+        const info = JSON.parse(readFileSync(meta, 'utf8')) as { contentType?: string };
+        return reply.type(info.contentType || 'image/jpeg').send(readFileSync(bin));
+      } catch {
+        /* refetch */
+      }
+    }
+    try {
+      const res = await fetch(raw, {
+        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*,*/*' },
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok) return reply.code(404).send({ error: 'avatar unavailable' });
+      const bytes = Buffer.from(await res.arrayBuffer());
+      if (bytes.length > 6 * 1024 * 1024) return reply.code(413).send({ error: 'avatar too large' });
+      const contentType = res.headers.get('content-type') || 'image/jpeg';
+      try {
+        writeFileSync(bin, bytes);
+        writeFileSync(meta, JSON.stringify({ contentType, at: Date.now() }));
+      } catch {
+        /* cache is best effort */
+      }
+      return reply.type(contentType).send(bytes);
+    } catch {
+      return reply.code(404).send({ error: 'avatar unavailable' });
+    }
+  });
+
   // ---------- settings ----------
   const defaultDraftLangs = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];
 
@@ -798,7 +867,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.4.4',
+    version: '0.4.5',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

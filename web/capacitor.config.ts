@@ -9,6 +9,13 @@ const config: CapacitorConfig = {
     androidScheme: 'http',
     cleartext: true,
   },
+  plugins: {
+    LocalNotifications: {
+      smallIcon: 'ic_stat_wa',
+      iconColor: '#5b5bd6',
+      sound: 'default',
+    },
+  },
 };
 
 export default config;

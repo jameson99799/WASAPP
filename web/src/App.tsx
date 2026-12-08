@@ -50,6 +50,7 @@ export default function App() {
   });
   const activeRef = useRef<Conversation | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
+  const messagesCache = useRef<Map<string, Message[]>>(new Map());
   const accountRef = useRef('');
   const toastTimer = useRef<number | null>(null);
 
@@ -70,7 +71,8 @@ export default function App() {
   const refreshActiveMessages = useCallback(async () => {
     const conv = activeRef.current;
     if (!conv) return;
-    const list = await get<Message[]>(`/conversations/${conv.id}/messages`);
+    const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
+    messagesCache.current.set(conv.id, list);
     setMessages(list);
   }, []);
 
@@ -160,9 +162,20 @@ export default function App() {
           const msg: Message = evt.message;
           if (activeRef.current?.id === evt.conversationId) {
             setMessages((prev) => {
-              if (evt.type === 'message.updated') return prev.map((m) => (m.id === msg.id ? msg : m));
-              return prev.some((m) => m.id === msg.id) ? prev : [...prev, msg];
+              const next =
+                evt.type === 'message.updated'
+                  ? prev.map((m) => (m.id === msg.id ? msg : m))
+                  : prev.some((m) => m.id === msg.id)
+                    ? prev
+                    : [...prev, msg];
+              messagesCache.current.set(evt.conversationId, next);
+              return next;
             });
+          } else {
+            const cached = messagesCache.current.get(evt.conversationId);
+            if (cached && !cached.some((m) => m.id === msg.id)) {
+              messagesCache.current.set(evt.conversationId, [...cached, msg]);
+            }
           }
           if (evt.type === 'message.new' && document.hidden) {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
@@ -218,9 +231,11 @@ export default function App() {
   async function openConversation(conv: Conversation) {
     setActiveConv(conv);
     setTab('chats');
-    setMessages([]);
+    const cached = messagesCache.current.get(conv.id);
+    setMessages(cached ?? []);
     try {
-      const list = await get<Message[]>(`/conversations/${conv.id}/messages`);
+      const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
+      messagesCache.current.set(conv.id, list);
       setMessages(list);
     } catch (e: any) {
       showToast('err', e.message);
@@ -257,7 +272,11 @@ export default function App() {
   }
 
   function onSent(message: Message) {
-    setMessages((prev) => (prev.some((m) => m.id === message.id) ? prev : [...prev, message]));
+    setMessages((prev) => {
+      const next = prev.some((m) => m.id === message.id) ? prev : [...prev, message];
+      messagesCache.current.set(message.conversationId, next);
+      return next;
+    });
     void refreshConversations().catch(() => {});
   }
 
@@ -321,8 +340,30 @@ export default function App() {
       const { Capacitor } = await import('@capacitor/core');
       if (!Capacitor.isNativePlatform()) return;
       const { LocalNotifications } = await import('@capacitor/local-notifications');
+      await LocalNotifications.createChannel({
+        id: 'wa-messages',
+        name: '新消息',
+        description: '收到 WhatsApp 新消息时提醒',
+        importance: 4,
+        visibility: 1,
+        vibration: true,
+        lights: true,
+        lightColor: '#5b5bd6',
+        sound: 'default',
+      }).catch(() => {});
       await LocalNotifications.schedule({
-        notifications: [{ id: Math.floor(Date.now() % 2147483647), title, body }],
+        notifications: [
+          {
+            id: Math.floor(Date.now() % 2147483647),
+            title,
+            body,
+            channelId: 'wa-messages',
+            smallIcon: 'ic_stat_wa',
+            iconColor: '#5b5bd6',
+            sound: 'default',
+            group: 'wa-messages',
+          },
+        ],
       });
     } catch {
       /* plugin unavailable on web */
@@ -334,6 +375,7 @@ export default function App() {
     setTokenState('');
     setActiveConv(null);
     setMessages([]);
+    messagesCache.current.clear();
     setSettingsOpen(false);
   }
 
