@@ -596,6 +596,8 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   white-space: nowrap; vertical-align: middle;
 }
 .media-inline-btn { display: block; border: none; padding: 0; margin: 4px 0; max-width: 260px; }
+.media-inline-host { display: block; max-width: 260px; }
+.media-pending { display: block; height: 2px; }
 .media-inline {
   max-width: 260px; max-height: 300px; width: auto; display: block;
   border-radius: 12px; background: #000; object-fit: contain;
@@ -686,6 +688,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 8px 0;
 }
 .wa-media-grid .media-inline-btn, .wa-media-grid .media-inline-wrap { width: 100%; max-width: none; margin: 0; }
+.wa-media-grid .media-inline-host { width: 100%; max-width: none; }
 .wa-media-grid .media-inline, .wa-media-grid .media-audio { width: 100%; max-width: none; height: 92px; object-fit: cover; }
 .wa-media-grid .media-inline-loading { height: 92px; justify-content: center; border-radius: 10px; background: var(--panel-2); }
 .wa-participants { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow-y: auto; }

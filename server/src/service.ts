@@ -901,6 +901,20 @@ export async function markConversationRead(conversationId: string) {
   return { ok: true };
 }
 
+/** Serializes OpenWA media downloads so auto-loading a chat cannot trip its 10 req/s limit. */
+let mediaGate: Promise<void> = Promise.resolve();
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function withMediaSlot<T>(task: () => Promise<T>): Promise<T> {
+  const run = mediaGate.then(task, task);
+  mediaGate = run.then(
+    () => delay(280),
+    () => delay(280),
+  );
+  return run;
+}
+
 /** Returns stored media bytes for a message (proxied from OpenWA, with a local disk cache). */
 export async function getMessageMedia(messageId: string) {
   const db = getDb();
@@ -944,8 +958,20 @@ export async function getMessageMedia(messageId: string) {
 
   let last: { status: number; contentType: string; bytes: ArrayBuffer; detail?: string } | null = null;
   const pa = toProviderAccount(account);
+  const waMessageId = m.wa_message_id;
+  const getMedia = provider.getMedia!;
   for (const chatId of candidates) {
-    const result = await provider.getMedia(pa, chatId, m.wa_message_id);
+    const result = await withMediaSlot(async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const attemptResult = await getMedia(pa, chatId, waMessageId);
+        if (attemptResult.status === 429 && attempt < 2) {
+          await delay(1500 * (attempt + 1));
+          continue;
+        }
+        return attemptResult;
+      }
+      return { status: 429, contentType: 'text/plain', bytes: new ArrayBuffer(0) };
+    });
     if (result.status === 200) {
       try {
         writeFileSync(cacheBin, Buffer.from(result.bytes));

@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { getApiBase, getToken } from '../api';
 import type { Message } from '../types';
 
@@ -9,7 +10,7 @@ let active = 0;
 const queue: Array<() => void> = [];
 
 function pumpQueue() {
-  while (active < 3 && queue.length > 0) {
+  while (active < 2 && queue.length > 0) {
     const job = queue.shift();
     if (!job) break;
     active += 1;
@@ -93,6 +94,8 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   const wantedImage = isImage(message.type);
   const wantedVideo = isVideo(message.type);
   const wantedAudio = isAudio(message.type);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
   const [media, setMedia] = useState<{ url: string; type: string } | null>(
     cache.get(message.id) ?? null,
   );
@@ -100,7 +103,24 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (!auto || media || loading) return;
+    const el = hostRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) setVisible(true);
+      },
+      { rootMargin: '240px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!auto || !visible || media || loading) return;
     if (!wantedImage && !wantedVideo && !wantedAudio) return;
     setLoading(true);
     fetchMediaBlob(message.id)
@@ -108,51 +128,56 @@ export function MediaInline({ message, auto, onOpen }: Props) {
       .catch((e: any) => setError(e?.message ?? '媒体不可用'))
       .finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [message.id, auto]);
+  }, [message.id, auto, visible]);
 
-  if (loading && !media) {
-    return (
-      <div className="media-inline-loading">
-        <span className="spinner small" />
-        <span>{wantedVideo ? '加载视频…' : wantedAudio ? '加载语音…' : '加载图片…'}</span>
-      </div>
-    );
-  }
-
+  let body: ReactNode;
   if (media) {
     if (wantedImage) {
-      return (
+      body = (
         <button className="media-inline-btn" onClick={onOpen} title="点击放大">
           <img className="media-inline" src={media.url} alt={message.text || '图片'} loading="lazy" />
         </button>
       );
-    }
-    if (wantedVideo) {
-      return (
+    } else if (wantedVideo) {
+      body = (
         <div className="media-inline-wrap">
           <video className="media-inline" src={media.url} controls playsInline preload="metadata" />
           <button className="media-inline-open" onClick={onOpen}>全屏</button>
         </div>
       );
+    } else {
+      body = <audio className="media-audio" src={media.url} controls preload="metadata" />;
     }
-    if (wantedAudio) {
-      return <audio className="media-audio" src={media.url} controls preload="metadata" />;
-    }
+  } else if (loading) {
+    body = (
+      <div className="media-inline-loading">
+        <span className="spinner small" />
+        <span>{wantedVideo ? '加载视频…' : wantedAudio ? '加载语音…' : '加载图片…'}</span>
+      </div>
+    );
+  } else if (auto && !visible) {
+    body = <span className="media-pending" />;
+  } else {
+    body = (
+      <button
+        className={`media-btn ${error ? 'media-btn-error' : ''}`}
+        onClick={onOpen}
+        title={error || undefined}
+      >
+        {wantedAudio
+          ? error ? '语音不可用，点击重试' : '播放语音'
+          : wantedImage
+            ? error ? '图片不可用，点击重试' : '查看 / 下载图片'
+            : wantedVideo
+              ? error ? '视频不可用，点击重试' : '查看 / 下载视频'
+              : '查看 / 下载文件'}
+      </button>
+    );
   }
 
   return (
-    <button
-      className={`media-btn ${error ? 'media-btn-error' : ''}`}
-      onClick={onOpen}
-      title={error || undefined}
-    >
-      {wantedAudio
-        ? error ? '语音不可用，点击重试' : '播放语音'
-        : wantedImage
-          ? error ? '图片不可用，点击重试' : '查看 / 下载图片'
-          : wantedVideo
-            ? error ? '视频不可用，点击重试' : '查看 / 下载视频'
-            : '查看 / 下载文件'}
-    </button>
+    <div ref={hostRef} className="media-inline-host">
+      {body}
+    </div>
   );
 }
