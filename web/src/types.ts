@@ -120,6 +120,7 @@ export interface SettingsInfo {
   timeColor: string;
   chatSyncLimit: number;
   accessKey: string;
+  serverAddress: string;
   publicBaseUrl: string;
 }
 

@@ -35,6 +35,7 @@ export default function App() {
     timeColor: '#667781',
     chatSyncLimit: 500,
     accessKey: '',
+    serverAddress: 'http://43.159.129.164:18787',
     publicBaseUrl: '',
   });
   const [tab, setTab] = useState<Tab>('chats');

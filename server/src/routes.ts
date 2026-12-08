@@ -88,6 +88,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { token: issueToken() };
   });
 
+  app.get('/api/public-config', async () => ({
+    serverAddress: getSetting('server_address', config.publicBaseUrl || 'http://43.159.129.164:18787'),
+    appName: 'WA 客服台',
+  }));
+
   app.get('/api/me', async () => ({ ok: true }));
 
   app.get('/api/overview', async () => {
@@ -788,6 +793,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       timeColor: getSetting('time_color', '#667781'),
       chatSyncLimit: Number(getSetting('chat_sync_limit', '500')) || 500,
       accessKey: currentAccessKey(),
+      serverAddress: getSetting('server_address', config.publicBaseUrl || 'http://43.159.129.164:18787'),
       publicBaseUrl: config.publicBaseUrl,
     };
   }
@@ -840,12 +846,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       if (key.length < 6) return reply.code(400).send({ error: '访问密钥至少 6 位' });
       db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('access_key', key);
     }
+    if (typeof body.serverAddress === 'string') {
+      const address = body.serverAddress.trim().replace(/\/+$/, '');
+      if (address && !/^https?:\/\/[^\s]+$/i.test(address)) {
+        return reply.code(400).send({ error: '服务器地址必须以 http:// 或 https:// 开头' });
+      }
+      if (address) {
+        db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('server_address', address);
+      } else {
+        db.prepare('DELETE FROM settings WHERE key = ?').run('server_address');
+      }
+    }
     return settingsPayload();
   });
 
   app.get('/api/accounts/:id/webhook-url', async (req) => {
     const { id } = req.params as any;
-    const base = config.publicBaseUrl || 'https://<你的域名>';
+    const base = getSetting('server_address', config.publicBaseUrl) || 'https://<你的域名>';
     const secret = config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : '';
     return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
   });
@@ -909,7 +926,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.5.3',
+    version: '0.5.4',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

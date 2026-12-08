@@ -1,16 +1,52 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { post, setApiBase, setToken } from '../api';
 import { IconChat, IconSpark } from './ui';
 
+const FALLBACK_SERVER = ((import.meta as any).env?.VITE_DEFAULT_API_BASE || 'http://43.159.129.164:18787').replace(/\/+$/, '');
+const nativeLike =
+  typeof location !== 'undefined' &&
+  (location.hostname === 'localhost' || location.protocol === 'file:' || location.hostname === '127.0.0.1');
+
 export function Login({ onLogin }: { onLogin: () => void }) {
   const [key, setKey] = useState('');
-  const [server, setServer] = useState(localStorage.getItem('wa_api_base') ?? '');
+  const [server, setServer] = useState(
+    localStorage.getItem('wa_api_base') ?? (nativeLike ? FALLBACK_SERVER : ''),
+  );
   const [showServer, setShowServer] = useState(
-    Boolean(localStorage.getItem('wa_api_base')) || location.hostname === 'localhost',
+    Boolean(localStorage.getItem('wa_api_base')) || nativeLike,
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const stored = localStorage.getItem('wa_api_base');
+    if (stored) return;
+    const base = nativeLike ? FALLBACK_SERVER : '';
+    if (!base) return;
+    let cancelled = false;
+    fetch(`${base}/api/public-config`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.serverAddress) setServer(String(data.serverAddress).replace(/\/+$/, ''));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function useDefaultServer() {
+    localStorage.removeItem('wa_api_base');
+    setApiBase('');
+    try {
+      const res = await fetch(`${FALLBACK_SERVER}/api/public-config`);
+      const data = res.ok ? await res.json() : null;
+      setServer(String(data?.serverAddress || FALLBACK_SERVER).replace(/\/+$/, ''));
+    } catch {
+      setServer(FALLBACK_SERVER);
+    }
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -70,6 +106,9 @@ export function Login({ onLogin }: { onLogin: () => void }) {
               onChange={(e) => setServer(e.target.value)}
             />
             <span className="field-hint">留空 = 与当前页面同源；填服务器地址后保存在本机</span>
+            <button type="button" className="link-btn" onClick={useDefaultServer}>
+              使用后台默认地址
+            </button>
           </label>
         )}
         {error && <div className="form-error">{error}</div>}

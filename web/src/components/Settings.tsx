@@ -61,7 +61,8 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [addLang, setAddLang] = useState('');
   const [notifyPermission, setNotifyPermission] = useState<string>('');
   const [accessKeyForm, setAccessKeyForm] = useState('');
-  const serverAddress = settings.publicBaseUrl || getApiBase() || window.location.origin;
+  const [serverAddressForm, setServerAddressForm] = useState(settings.serverAddress ?? '');
+  const serverAddress = settings.serverAddress || settings.publicBaseUrl || getApiBase() || window.location.origin;
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -105,6 +106,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   useEffect(() => {
     setAccessKeyForm(settings.accessKey ?? '');
   }, [settings.accessKey]);
+
+  useEffect(() => {
+    setServerAddressForm(settings.serverAddress ?? '');
+  }, [settings.serverAddress]);
 
   useEffect(() => {
     if (!asrForm.configId) {
@@ -371,6 +376,21 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       await put('/settings', { accessKey: key });
       await onRefresh();
       onToast('ok', '访问密钥已保存，新登录立即使用新密钥');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveServerAddress() {
+    const address = serverAddressForm.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\/[^\s]+$/i.test(address)) {
+      onToast('err', '服务器地址必须以 http:// 或 https:// 开头');
+      return;
+    }
+    try {
+      await put('/settings', { serverAddress: address });
+      await onRefresh();
+      onToast('ok', '服务器地址已保存，手机端默认登录地址会使用它');
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -848,11 +868,17 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               </div>
               <div className="kv">
                 <span>服务器地址</span>
-                <input className="input input-inline" readOnly value={serverAddress} />
+                <input
+                  className="input input-inline"
+                  value={serverAddressForm}
+                  onChange={(e) => setServerAddressForm(e.target.value)}
+                  placeholder="http://43.159.129.164:18787"
+                />
+                <button className="btn-mini" onClick={saveServerAddress}>保存</button>
                 <button
                   className="icon-btn"
                   title="复制服务器地址"
-                  onClick={() => copyText(serverAddress)}
+                  onClick={() => copyText(serverAddressForm || serverAddress)}
                 >
                   <IconCopy size={15} />
                 </button>
