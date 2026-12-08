@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { del, get, getApiBase, getToken, patch, post } from '../api';
+import { del, get, getApiBase, getToken, patch, post, put } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
@@ -92,6 +92,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
   });
   const [groupForm, setGroupForm] = useState({ subject: '', description: '', member: '' });
   const [invite, setInvite] = useState('');
+  const [groupSettings, setGroupSettings] = useState<{ isAnnounce: boolean; isLocked: boolean } | null>(null);
+  const [joinRequests, setJoinRequests] = useState<any[]>([]);
   const [labels, setLabels] = useState<any[]>([]);
   const [chatLabels, setChatLabels] = useState<any[]>([]);
   const [details, setDetails] = useState<ConversationDetails | null>(null);
@@ -101,6 +103,13 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [memberView, setMemberView] = useState<GroupParticipant | null>(null);
   const [receiptView, setReceiptView] = useState<{ status: string; receipts: any } | null>(null);
   const [reactionsView, setReactionsView] = useState<any[] | null>(null);
+  const [voteMsg, setVoteMsg] = useState<Message | null>(null);
+  const [voteOptions, setVoteOptions] = useState('');
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [providerTemplates, setProviderTemplates] = useState<any[]>([]);
+  const [templateVars, setTemplateVars] = useState('');
+  const [supportsTemplate, setSupportsTemplate] = useState(true);
+  const groupPicRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
@@ -282,6 +291,134 @@ export function Chat({ conversation, messages, templates, conversations, setting
     try {
       await post(`/messages/${message.id}/pin`, { pinned });
       onToast('ok', pinned ? '已置顶消息' : '已取消置顶');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function submitVote() {
+    if (!voteMsg) return;
+    const options = voteOptions.split('\n').map((v) => v.trim()).filter(Boolean);
+    if (options.length === 0) return;
+    try {
+      await post(`/conversations/${conversation.id}/poll/vote`, {
+        pollMessageId: voteMsg.waMessageId || voteMsg.id,
+        options,
+      });
+      setVoteMsg(null);
+      setVoteOptions('');
+      onToast('ok', '已投票');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function openTemplates() {
+    setTemplateOpen(true);
+    try {
+      const list = await get<any[]>(`/provider-templates?accountId=${encodeURIComponent(conversation.accountId)}`);
+      setProviderTemplates(Array.isArray(list) ? list : []);
+      setSupportsTemplate(true);
+    } catch {
+      setSupportsTemplate(false);
+      setProviderTemplates([]);
+    }
+  }
+
+  async function sendTemplate(tpl: any) {
+    const vars: Record<string, string> = {};
+    templateVars
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .forEach((line) => {
+        const [k, ...rest] = line.split('=');
+        if (k && rest.length) vars[k.trim()] = rest.join('=').trim();
+      });
+    try {
+      await post(`/conversations/${conversation.id}/template`, {
+        templateId: tpl?.id,
+        templateName: tpl?.name,
+        vars,
+      });
+      setTemplateOpen(false);
+      await onRefreshMessages();
+      onToast('ok', '模板消息已发送');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function uploadGroupPic(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) return onToast('err', '请选择图片');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await put(`/conversations/${conversation.id}/group/picture`, {
+          base64: String(reader.result).split(',')[1],
+          mimetype: file.type,
+        });
+        onToast('ok', '群头像已更新');
+      } catch (e: any) {
+        onToast('err', e.message);
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function removeGroupPic() {
+    try {
+      await del(`/conversations/${conversation.id}/group/picture`);
+      onToast('ok', '群头像已删除');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function revokeInvite() {
+    try {
+      const data = await post<any>(`/conversations/${conversation.id}/group/invite/revoke`);
+      setInvite(String(data?.inviteLink ?? data?.link ?? ''));
+      onToast('ok', '已重置邀请链接');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveMemberLabel() {
+    const label = window.prompt('设置我在本群的昵称标签（留空清除）：');
+    if (label === null) return;
+    try {
+      await put(`/conversations/${conversation.id}/group/member-label`, { label });
+      onToast('ok', '群昵称标签已更新');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function pinChatProvider() {
+    try {
+      await post(`/conversations/${conversation.id}/pin`, { pinned: !conversation.pinned });
+      onToast('ok', conversation.pinned ? '已取消置顶会话' : '已置顶会话');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function clickButton(message: Message) {
+    const buttonId = window.prompt('输入按钮 ID（或按钮文字）：');
+    if (!buttonId) return;
+    try {
+      await post(`/conversations/${conversation.id}/button`, {
+        messageId: message.waMessageId || message.id,
+        buttonId,
+        text: buttonId,
+      });
+      onToast('ok', '已点击按钮');
+      await onRefreshMessages();
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -661,6 +798,44 @@ export function Chat({ conversation, messages, templates, conversations, setting
     try {
       const data = await get<any>(`/conversations/${conversation.id}/group/invite`);
       setInvite(String(data?.inviteLink ?? data?.link ?? ''));
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function loadGroupAdmin() {
+    try {
+      const [settings, requests] = await Promise.all([
+        get<any>(`/conversations/${conversation.id}/group/settings`),
+        get<any[]>(`/conversations/${conversation.id}/group/requests`),
+      ]);
+      if (settings) {
+        setGroupSettings({
+          isAnnounce: Boolean(settings.isAnnounce ?? settings.announce),
+          isLocked: Boolean(settings.isLocked ?? settings.restrict),
+        });
+      }
+      setJoinRequests(Array.isArray(requests) ? requests : []);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveGroupSettings(next: { isAnnounce: boolean; isLocked: boolean }) {
+    try {
+      await put(`/conversations/${conversation.id}/group/settings`, next);
+      setGroupSettings(next);
+      onToast('ok', '群设置已保存');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function handleRequest(request: any, approve: boolean) {
+    try {
+      await post(`/conversations/${conversation.id}/group/requests/${encodeURIComponent(request.id)}`, { approve });
+      setJoinRequests((prev) => prev.filter((item) => item.id !== request.id));
+      onToast('ok', approve ? '已同意入群' : '已拒绝入群');
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1184,6 +1359,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <button onClick={() => { setAttachOpen(false); setRichMode('poll'); }}>
             <span>📊</span>投票
           </button>
+          <button onClick={() => { setAttachOpen(false); void openTemplates(); }}>
+            <span>📄</span>模板消息
+          </button>
         </div>
       </Sheet>
 
@@ -1249,6 +1427,66 @@ export function Chat({ conversation, messages, templates, conversations, setting
             </>
           )}
           <button className="btn btn-primary btn-block" onClick={sendRich}>发送</button>
+        </div>
+      </Sheet>
+
+      <Sheet open={!!voteMsg} title="参与投票" onClose={() => { setVoteMsg(null); setVoteOptions(''); }}>
+        <div className="form">
+          <p className="muted">{voteMsg?.text}</p>
+          <Field label="选择选项（每行一个，与投票选项完全一致）">
+            <textarea
+              className="input textarea"
+              rows={4}
+              value={voteOptions}
+              onChange={(e) => setVoteOptions(e.target.value)}
+              placeholder={'选项 1\n选项 2'}
+            />
+          </Field>
+          <button className="btn btn-primary btn-block" onClick={submitVote}>提交投票</button>
+        </div>
+      </Sheet>
+
+      <Sheet open={templateOpen} title="模板消息" onClose={() => setTemplateOpen(false)}>
+        <div className="form">
+          <Field label="变量（每行 key=value）">
+            <textarea
+              className="input textarea"
+              rows={3}
+              value={templateVars}
+              onChange={(e) => setTemplateVars(e.target.value)}
+              placeholder={'name=张三\norder=12345'}
+            />
+          </Field>
+          {providerTemplates.length > 0 ? (
+            providerTemplates.map((tpl) => (
+              <button key={tpl.id || tpl.name} className="settings-card feature-main" onClick={() => sendTemplate(tpl)}>
+                <strong>{tpl.name || tpl.id}</strong>
+                {tpl.body && <p className="muted">{String(tpl.body).slice(0, 120)}</p>}
+              </button>
+            ))
+          ) : supportsTemplate ? (
+            <div className="form">
+              <Field label="模板名称 / ID">
+                <input
+                  className="input"
+                  id="tpl-name"
+                  placeholder="输入模板名称后发送"
+                />
+              </Field>
+              <button
+                className="btn btn-primary btn-block"
+                onClick={() => {
+                  const el = document.getElementById('tpl-name') as HTMLInputElement | null;
+                  const name = el?.value?.trim();
+                  if (name) void sendTemplate({ name });
+                }}
+              >
+                发送模板
+              </button>
+            </div>
+          ) : (
+            <p className="muted">当前账号没有可用的模板</p>
+          )}
         </div>
       </Sheet>
 
@@ -1422,6 +1660,46 @@ export function Chat({ conversation, messages, templates, conversations, setting
                     <button className="icon-btn" onClick={() => navigator.clipboard.writeText(invite)}>
                       <IconCopy size={15} />
                     </button>
+                  </div>
+                )}
+                <div className="kv">
+                  <button className="btn-mini" onClick={revokeInvite}>重置邀请链接</button>
+                  <button className="btn-mini" onClick={saveMemberLabel}>设置群昵称标签</button>
+                  <button className="btn-mini" onClick={() => groupPicRef.current?.click()}>更换群头像</button>
+                  <button className="btn-mini danger" onClick={removeGroupPic}>删除群头像</button>
+                  <input ref={groupPicRef} type="file" accept="image/*" hidden onChange={uploadGroupPic} />
+                </div>
+                <button className="btn btn-ghost btn-block" onClick={loadGroupAdmin}>群设置 / 进群申请</button>
+                {groupSettings && (
+                  <div className="form">
+                    <label className="switch-row">
+                      <span>仅管理员可发言</span>
+                      <input
+                        type="checkbox"
+                        checked={groupSettings.isAnnounce}
+                        onChange={(e) => saveGroupSettings({ ...groupSettings, isAnnounce: e.target.checked })}
+                      />
+                    </label>
+                    <label className="switch-row">
+                      <span>仅管理员可修改群信息</span>
+                      <input
+                        type="checkbox"
+                        checked={groupSettings.isLocked}
+                        onChange={(e) => saveGroupSettings({ ...groupSettings, isLocked: e.target.checked })}
+                      />
+                    </label>
+                  </div>
+                )}
+                {joinRequests.length > 0 && (
+                  <div className="form">
+                    <div className="wa-section-head"><span>待审批进群申请</span></div>
+                    {joinRequests.map((request) => (
+                      <div className="kv" key={request.id}>
+                        <span>{request.name || formatPhone(String(request.number || request.id))}</span>
+                        <button className="btn-mini" onClick={() => handleRequest(request, true)}>同意</button>
+                        <button className="btn-mini danger" onClick={() => handleRequest(request, false)}>拒绝</button>
+                      </div>
+                    ))}
                   </div>
                 )}
                 <button
@@ -1638,6 +1916,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <button onClick={() => { setHeaderMenu(false); onPinToggle(); }}>
             {conversation.pinned ? '取消置顶' : '置顶会话'}
           </button>
+          <button onClick={() => { setHeaderMenu(false); void pinChatProvider(); }}>
+            在 WhatsApp 同步置顶
+          </button>
           <button onClick={() => { setHeaderMenu(false); void translateAll(); }}>重试失败翻译</button>
           <button
             onClick={async () => {
@@ -1731,6 +2012,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
             </button>
             <button onClick={() => { void copyMessage(menuMsg); setMenuMsg(null); }}>复制</button>
             <button onClick={() => { setForwardMsg(menuMsg); setMenuMsg(null); }}>转发</button>
+            {menuMsg.type === 'poll' && (
+              <button onClick={() => { setVoteMsg(menuMsg); setVoteOptions(''); setMenuMsg(null); }}>参与投票</button>
+            )}
+            {menuMsg.type === 'buttons' || menuMsg.type === 'button' || menuMsg.type === 'list' ? (
+              <button onClick={() => { void clickButton(menuMsg); setMenuMsg(null); }}>点击按钮</button>
+            ) : null}
             <button onClick={() => { void toggleStar(menuMsg); setMenuMsg(null); }}>
               {menuMsg.starred ? '取消收藏' : '收藏'}
             </button>

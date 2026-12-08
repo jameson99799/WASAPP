@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { get, getApiBase, getToken, post, put } from '../api';
-import type { Account } from '../types';
+import { del, get, getApiBase, getToken, post, put } from '../api';
+import type { Account, Conversation } from '../types';
 import { Field, Sheet } from './ui';
 
 interface Props {
   accounts: Account[];
+  conversations: Conversation[];
   activeAccount: string;
   onToast: (kind: 'ok' | 'err', text: string) => void;
 }
 
-type Tab = 'status' | 'channels' | 'catalog' | 'profile';
+type Tab = 'status' | 'channels' | 'catalog' | 'labels' | 'bulk' | 'profile';
 
-export function Features({ accounts, activeAccount, onToast }: Props) {
+export function Features({ accounts, conversations, activeAccount, onToast }: Props) {
   const openwa = accounts.filter((a) => a.provider === 'openwa');
   const accountId = activeAccount || openwa[0]?.id || '';
   const [tab, setTab] = useState<Tab>('status');
@@ -27,6 +28,15 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
   const [busy, setBusy] = useState(false);
   const statusFileRef = useRef<HTMLInputElement>(null);
   const [statusKind, setStatusKind] = useState<'image' | 'video' | 'voice'>('image');
+  const [channelForm, setChannelForm] = useState({ name: '', description: '' });
+  const [targetConversation, setTargetConversation] = useState('');
+  const [labels, setLabels] = useState<any[]>([]);
+  const [labelForm, setLabelForm] = useState({ id: '', name: '', color: 0 });
+  const [bulkText, setBulkText] = useState('');
+  const [bulkTargets, setBulkTargets] = useState<string[]>([]);
+  const [bulkResult, setBulkResult] = useState<any>(null);
+  const [presenceOn, setPresenceOn] = useState(true);
+  const avatarRef = useRef<HTMLInputElement>(null);
 
   async function load() {
     if (!accountId) return;
@@ -42,10 +52,158 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
         setCatalog(info);
         setProducts(list);
       }
+      if (tab === 'labels') {
+        const data = await get<any[]>(`/labels?accountId=${encodeURIComponent(accountId)}`);
+        setLabels(Array.isArray(data) ? data : []);
+      }
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function createChannel() {
+    if (!channelForm.name.trim()) return;
+    try {
+      await post('/channels', { accountId, ...channelForm });
+      setChannelForm({ name: '', description: '' });
+      onToast('ok', '频道已创建');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function removeChannel(channel: any) {
+    if (!window.confirm(`删除频道「${channel.name}」？`)) return;
+    try {
+      await del(`/channels/${encodeURIComponent(channel.id)}?accountId=${encodeURIComponent(accountId)}`);
+      onToast('ok', '频道已删除');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function muteChannel(channel: any) {
+    try {
+      await post(`/channels/${encodeURIComponent(channel.id)}/mute`, { accountId, mute: true });
+      onToast('ok', '已静音频道');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function deleteStatus(status: any) {
+    if (!window.confirm('删除这条动态？')) return;
+    try {
+      await del(`/status/${encodeURIComponent(status.id)}?accountId=${encodeURIComponent(accountId)}`);
+      onToast('ok', '动态已删除');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function sendProduct(product: any) {
+    if (!targetConversation) {
+      onToast('err', '请先选择发送到哪个会话');
+      return;
+    }
+    try {
+      await post(`/conversations/${targetConversation}/product`, { productId: product.id });
+      onToast('ok', '商品已发送');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveLabel() {
+    if (!labelForm.id.trim() || !labelForm.name.trim()) {
+      onToast('err', '请填写标签 ID 和名称');
+      return;
+    }
+    try {
+      await put(`/labels/${encodeURIComponent(labelForm.id.trim())}`, {
+        accountId,
+        name: labelForm.name.trim(),
+        color: labelForm.color,
+      });
+      setLabelForm({ id: '', name: '', color: 0 });
+      onToast('ok', '标签已保存');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function removeLabel(label: any) {
+    if (!window.confirm(`删除标签「${label.name}」？`)) return;
+    try {
+      await del(`/labels/${encodeURIComponent(label.id)}?accountId=${encodeURIComponent(accountId)}`);
+      onToast('ok', '标签已删除');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function sendBulk() {
+    if (bulkTargets.length === 0 || !bulkText.trim()) {
+      onToast('err', '请选择接收人并填写内容');
+      return;
+    }
+    try {
+      const messages = bulkTargets.map((id) => {
+        const conv = conversations.find((c) => c.id === id);
+        return { chatId: conv?.contact?.waId || conv?.id || id, text: bulkText };
+      });
+      const res = await post<any>('/messages/bulk', { accountId, messages });
+      setBulkResult(res);
+      onToast('ok', '群发任务已提交');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function uploadAvatar(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) return onToast('err', '请选择图片');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await put('/profile/picture', {
+          accountId,
+          base64: String(reader.result).split(',')[1],
+          mimetype: file.type,
+        });
+        onToast('ok', '头像已更新');
+      } catch (e: any) {
+        onToast('err', e.message);
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function removeAvatar() {
+    try {
+      await del(`/profile/picture?accountId=${encodeURIComponent(accountId)}`);
+      onToast('ok', '头像已删除');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function togglePresence() {
+    try {
+      await put('/presence', { accountId, available: !presenceOn });
+      setPresenceOn((v) => !v);
+      onToast('ok', '在线状态已更新');
+    } catch (e: any) {
+      onToast('err', e.message);
     }
   }
 
@@ -153,6 +311,8 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
           ['status', '动态'],
           ['channels', '频道'],
           ['catalog', '商品'],
+          ['labels', '标签'],
+          ['bulk', '群发'],
           ['profile', '我的资料'],
         ] as [Tab, string][]).map(([id, label]) => (
           <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
@@ -204,7 +364,10 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                     <strong>{status.contact?.name || status.contact?.pushName || status.contact?.id || '联系人'}</strong>
                     <span className="badge-soft">{status.type || 'text'}</span>
                   </div>
-                  <span className="muted">{status.timestamp ? new Date(status.timestamp).toLocaleString('zh-CN') : ''}</span>
+                  <div className="row-actions">
+                    <span className="muted">{status.timestamp ? new Date(status.timestamp).toLocaleString('zh-CN') : ''}</span>
+                    <button className="btn-mini danger" onClick={() => deleteStatus(status)}>删除</button>
+                  </div>
                 </div>
                 {status.caption && <p>{status.caption}</p>}
                 {status.type === 'text' && status.text && <p>{status.text}</p>}
@@ -247,16 +410,111 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                 <button className="btn-mini" onClick={subscribe}>关注</button>
               </div>
             </div>
+            <div className="settings-card">
+              <div className="card-head"><div className="card-title"><strong>创建频道</strong></div></div>
+              <Field label="频道名称">
+                <input className="input" value={channelForm.name} onChange={(e) => setChannelForm({ ...channelForm, name: e.target.value })} />
+              </Field>
+              <Field label="频道描述">
+                <textarea className="input textarea" rows={2} value={channelForm.description} onChange={(e) => setChannelForm({ ...channelForm, description: e.target.value })} />
+              </Field>
+              <button className="btn btn-primary btn-block" disabled={!channelForm.name.trim()} onClick={createChannel}>创建频道</button>
+            </div>
             {channels.map((channel) => (
-              <button className="settings-card feature-row" key={channel.id} onClick={() => openChannel(channel)}>
-                <div>
-                  <strong>{channel.name}</strong>
-                  <p className="muted">{channel.description || channel.id}</p>
+              <div className="settings-card" key={channel.id}>
+                <div className="feature-row">
+                  <button className="feature-main" onClick={() => openChannel(channel)}>
+                    <strong>{channel.name}</strong>
+                    <p className="muted">{channel.description || channel.id}</p>
+                  </button>
+                  <div className="row-actions">
+                    <button className="btn-mini" onClick={() => muteChannel(channel)}>静音</button>
+                    <button className="btn-mini danger" onClick={() => removeChannel(channel)}>删除</button>
+                  </div>
                 </div>
-                <span>›</span>
-              </button>
+              </div>
             ))}
             {!busy && channels.length === 0 && <p className="muted center">暂无频道（当前引擎可能不支持）</p>}
+          </>
+        )}
+
+        {tab === 'labels' && (
+          <>
+            <div className="settings-card">
+              <div className="card-head"><div className="card-title"><strong>新建 / 修改标签</strong></div></div>
+              <Field label="标签 ID（自定义，如 1、2、vip）">
+                <input className="input" value={labelForm.id} onChange={(e) => setLabelForm({ ...labelForm, id: e.target.value })} />
+              </Field>
+              <Field label="标签名称">
+                <input className="input" value={labelForm.name} onChange={(e) => setLabelForm({ ...labelForm, name: e.target.value })} />
+              </Field>
+              <Field label="颜色编号（0–19）">
+                <input
+                  className="input"
+                  type="number"
+                  min={0}
+                  max={19}
+                  value={labelForm.color}
+                  onChange={(e) => setLabelForm({ ...labelForm, color: Number(e.target.value) })}
+                />
+              </Field>
+              <button className="btn btn-primary btn-block" onClick={saveLabel}>保存标签</button>
+              <p className="muted">标签写入为 Baileys 引擎专有；读取标签需要 WhatsApp Business 账号。</p>
+            </div>
+            {labels.map((label) => (
+              <div className="settings-card" key={label.id}>
+                <div className="feature-row">
+                  <button
+                    className="feature-main"
+                    onClick={() => setLabelForm({ id: String(label.id), name: label.name, color: Number(label.color ?? 0) })}
+                  >
+                    <strong style={{ color: label.hexColor || undefined }}>{label.name}</strong>
+                    <p className="muted">ID {label.id}</p>
+                  </button>
+                  <div className="row-actions">
+                    <button className="btn-mini danger" onClick={() => removeLabel(label)}>删除</button>
+                  </div>
+                </div>
+              </div>
+            ))}
+            {!busy && labels.length === 0 && <p className="muted center">暂无可读取的标签</p>}
+          </>
+        )}
+
+        {tab === 'bulk' && (
+          <>
+            <div className="settings-card">
+              <div className="card-head"><div className="card-title"><strong>群发消息</strong></div></div>
+              <textarea
+                className="input textarea"
+                rows={4}
+                value={bulkText}
+                onChange={(e) => setBulkText(e.target.value)}
+                placeholder="要发送给多个联系人的内容…"
+              />
+              <div className="bulk-targets">
+                {conversations.map((conv) => (
+                  <label key={conv.id} className="bulk-target">
+                    <input
+                      type="checkbox"
+                      checked={bulkTargets.includes(conv.id)}
+                      onChange={(e) =>
+                        setBulkTargets((prev) =>
+                          e.target.checked ? [...prev, conv.id] : prev.filter((id) => id !== conv.id),
+                        )
+                      }
+                    />
+                    <span>{conv.contact?.name || conv.contact?.waId || conv.id}</span>
+                  </label>
+                ))}
+              </div>
+              <button className="btn btn-primary btn-block" disabled={bulkTargets.length === 0 || !bulkText.trim()} onClick={sendBulk}>
+                发送给 {bulkTargets.length} 个联系人
+              </button>
+              {bulkResult?.batchId && (
+                <p className="muted">批次：{bulkResult.batchId} · 状态：{bulkResult.status || '已提交'}</p>
+              )}
+            </div>
           </>
         )}
 
@@ -268,6 +526,19 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                 {catalog.url && <p className="muted">{catalog.url}</p>}
               </div>
             )}
+            {products.length > 0 && (
+              <div className="settings-card">
+                <div className="card-head"><div className="card-title"><strong>发送到会话</strong></div></div>
+                <select className="input" value={targetConversation} onChange={(e) => setTargetConversation(e.target.value)}>
+                  <option value="">选择会话…</option>
+                  {conversations.map((conv) => (
+                    <option key={conv.id} value={conv.id}>
+                      {conv.contact?.name || conv.contact?.waId || conv.id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             {products.map((product) => (
               <div className="settings-card" key={product.id}>
                 <div className="card-head">
@@ -275,6 +546,7 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                   <span className="mini-tag">{product.priceFormatted || product.currency || ''}</span>
                 </div>
                 {product.description && <p className="muted">{product.description}</p>}
+                <button className="btn btn-ghost btn-block" onClick={() => sendProduct(product)}>发送商品到会话</button>
               </div>
             ))}
             {!busy && products.length === 0 && <p className="muted center">暂无商品（需要 WhatsApp Business 账号）</p>}
@@ -285,6 +557,11 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
           <>
             <div className="settings-card">
               <div className="card-head"><div className="card-title"><strong>我的 WhatsApp 资料</strong></div></div>
+              <div className="kv">
+                <button className="btn-mini" onClick={() => avatarRef.current?.click()}>上传头像</button>
+                <button className="btn-mini danger" onClick={removeAvatar}>删除头像</button>
+                <input ref={avatarRef} type="file" accept="image/*" hidden onChange={uploadAvatar} />
+              </div>
               <Field label="昵称（最多 25 字）">
                 <input className="input" value={profile.name} onChange={(e) => setProfile({ ...profile, name: e.target.value })} />
               </Field>
@@ -292,6 +569,10 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                 <textarea className="input textarea" rows={3} value={profile.status} onChange={(e) => setProfile({ ...profile, status: e.target.value })} />
               </Field>
               <button className="btn btn-primary btn-block" onClick={saveProfile}>保存资料</button>
+              <label className="switch-row">
+                <span>对好友显示在线</span>
+                <input type="checkbox" checked={presenceOn} onChange={togglePresence} />
+              </label>
             </div>
             <div className="settings-card">
               <div className="card-head"><div className="card-title"><strong>通话链接</strong></div></div>

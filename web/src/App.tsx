@@ -547,7 +547,7 @@ export default function App() {
           ) : tab === 'contacts' ? (
             <Contacts accounts={accounts} onOpen={openContactItem} />
           ) : (
-            <Features accounts={accounts} activeAccount={activeAccount} onToast={showToast} />
+            <Features accounts={accounts} conversations={conversations} activeAccount={activeAccount} onToast={showToast} />
           )}
 
           <nav className="bottom-nav">

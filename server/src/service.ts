@@ -1457,6 +1457,70 @@ export async function getStatusMedia(accountId: string, statusId: string) {
   return provider.getStatusMedia(pa, statusId);
 }
 
+export async function deleteStatus(accountId: string, statusId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.deleteStatus) throw new Error('该账号不支持删除动态');
+  await provider.deleteStatus(pa, statusId);
+  return { ok: true };
+}
+
+export async function createChannel(accountId: string, name: string, description = '') {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.createChannel) throw new Error('该账号不支持创建频道');
+  return provider.createChannel(pa, name, description);
+}
+
+export async function deleteChannel(accountId: string, channelId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.deleteChannel) throw new Error('该账号不支持删除频道');
+  await provider.deleteChannel(pa, channelId);
+  return { ok: true };
+}
+
+export async function muteChannel(accountId: string, channelId: string, mute: boolean) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.muteChannel) throw new Error('该账号不支持频道静音');
+  await provider.muteChannel(pa, channelId, mute);
+  return { ok: true };
+}
+
+export async function sendProduct(conversationId: string, productId: string) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendProduct) throw new Error('该账号不支持发送商品');
+  const sent = await provider.sendProduct(pa, conv.wa_chat_id, productId);
+  return ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: '[商品]',
+    type: 'product',
+    fromMe: true,
+    waMessageId: sent.id,
+    isGroup: Boolean(conv.is_group),
+  });
+}
+
+export async function getGroupRequests(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  return (await provider.getGroupRequests?.(pa, conv.wa_chat_id)) ?? [];
+}
+
+export async function groupRequestAction(conversationId: string, requestId: string, approve: boolean) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.groupRequestAction) throw new Error('该账号不支持进群审批');
+  return provider.groupRequestAction(pa, conv.wa_chat_id, requestId, approve);
+}
+
 export async function blockContact(conversationId: string, blocked: boolean) {
   const { conv, provider, pa } = await providerContext(conversationId);
   if (!provider.blockContact) throw new Error('该账号不支持拉黑');
@@ -1524,6 +1588,26 @@ export async function updateProfile(accountId: string, input: { name?: string; s
   return { ok: true };
 }
 
+export async function updateProfilePicture(accountId: string, media: { base64: string; mimetype: string }) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.updateProfilePicture) throw new Error('该账号不支持修改头像');
+  await provider.updateProfilePicture(pa, media);
+  return { ok: true };
+}
+
+export async function deleteProfilePicture(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.deleteProfilePicture) throw new Error('该账号不支持删除头像');
+  await provider.deleteProfilePicture(pa);
+  return { ok: true };
+}
+
 export async function createCallLink(accountId: string, type: 'audio' | 'video', startTime: number) {
   const account = accountRow(accountId);
   if (!account) throw new Error('账号不存在');
@@ -1531,6 +1615,276 @@ export async function createCallLink(accountId: string, type: 'audio' | 'video',
   const provider = await providerFor(pa);
   if (!provider.createCallLink) throw new Error('该账号不支持通话链接');
   return provider.createCallLink(pa, type, startTime);
+}
+
+export async function rejectCall(accountId: string, callId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.rejectCall) throw new Error('该账号不支持拒接');
+  await provider.rejectCall(pa, callId);
+  return { ok: true };
+}
+
+export async function votePoll(conversationId: string, pollMessageId: string, options: string[]) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.votePoll) throw new Error('该账号不支持投票');
+  return provider.votePoll(pa, conv.wa_chat_id, pollMessageId, options);
+}
+
+export async function clickButton(conversationId: string, messageId: string, buttonId: string, text?: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.clickButton) throw new Error('该账号不支持按钮点击');
+  return provider.clickButton(pa, conv.wa_chat_id, messageId, buttonId, text);
+}
+
+export async function sendBulk(accountId: string, batchId: string | undefined, messages: Array<{ chatId: string; text: string }>) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.sendBulk) throw new Error('该账号不支持批量发送');
+  return provider.sendBulk(pa, batchId, messages);
+}
+
+export async function getBulkStatus(accountId: string, batchId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.getBulkStatus) throw new Error('该账号不支持批量发送');
+  return provider.getBulkStatus(pa, batchId);
+}
+
+export async function cancelBulk(accountId: string, batchId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.cancelBulk) throw new Error('该账号不支持批量发送');
+  return provider.cancelBulk(pa, batchId);
+}
+
+export async function getBlockedContacts(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getBlockedContacts?.(pa)) ?? [];
+}
+
+export async function updateContact(accountId: string, contactId: string, firstName: string, lastName?: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.updateContact) throw new Error('该账号不支持保存联系人');
+  await provider.updateContact(pa, contactId, firstName, lastName);
+  return { ok: true };
+}
+
+export async function deleteContact(accountId: string, contactId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.deleteContact) throw new Error('该账号不支持删除联系人');
+  await provider.deleteContact(pa, contactId);
+  return { ok: true };
+}
+
+export async function setGroupPicture(conversationId: string, media: { base64: string; mimetype: string }) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.setGroupPicture) throw new Error('该账号不支持修改群头像');
+  await provider.setGroupPicture(pa, conv.wa_chat_id, media);
+  return { ok: true };
+}
+
+export async function deleteGroupPicture(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.deleteGroupPicture) throw new Error('该账号不支持删除群头像');
+  await provider.deleteGroupPicture(pa, conv.wa_chat_id);
+  return { ok: true };
+}
+
+export async function setMemberLabel(conversationId: string, label: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.setMemberLabel) throw new Error('该账号不支持群昵称标签');
+  await provider.setMemberLabel(pa, conv.wa_chat_id, label);
+  return { ok: true };
+}
+
+export async function revokeGroupInvite(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.revokeGroupInvite) throw new Error('该账号不支持重置邀请码');
+  return provider.revokeGroupInvite(pa, conv.wa_chat_id);
+}
+
+export async function getGroupJoinInfo(accountId: string, code: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.getGroupJoinInfo) throw new Error('该账号不支持查看群邀请');
+  return provider.getGroupJoinInfo(pa, code);
+}
+
+export async function joinGroup(accountId: string, inviteCode: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.joinGroup) throw new Error('该账号不支持加入群组');
+  return provider.joinGroup(pa, inviteCode);
+}
+
+export async function getChannel(accountId: string, channelId: string) {
+  const account = accountRow(accountId);
+  if (!account) return null;
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getChannel?.(pa, channelId)) ?? null;
+}
+
+export async function demoteChannelAdmin(accountId: string, channelId: string, userId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.demoteChannelAdmin) throw new Error('该账号不支持');
+  await provider.demoteChannelAdmin(pa, channelId, userId);
+  return { ok: true };
+}
+
+export async function transferChannelOwner(accountId: string, channelId: string, userId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.transferChannelOwner) throw new Error('该账号不支持');
+  await provider.transferChannelOwner(pa, channelId, userId);
+  return { ok: true };
+}
+
+export async function deleteChannelById(accountId: string, channelId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.deleteChannelById) throw new Error('该账号不支持');
+  await provider.deleteChannelById(pa, channelId);
+  return { ok: true };
+}
+
+export async function getLabel(accountId: string, labelId: string) {
+  const account = accountRow(accountId);
+  if (!account) return null;
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getLabel?.(pa, labelId)) ?? null;
+}
+
+export async function upsertLabel(accountId: string, labelId: string, input: { name?: string; color?: number }) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.upsertLabel) throw new Error('该账号不支持标签编辑');
+  return provider.upsertLabel(pa, labelId, input);
+}
+
+export async function deleteLabel(accountId: string, labelId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.deleteLabel) throw new Error('该账号不支持标签编辑');
+  await provider.deleteLabel(pa, labelId);
+  return { ok: true };
+}
+
+export async function getLabelChats(accountId: string, labelId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getLabelChats?.(pa, labelId)) ?? [];
+}
+
+export async function listProviderTemplates(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.listProviderTemplates?.(pa)) ?? [];
+}
+
+export async function sendProviderTemplate(
+  conversationId: string,
+  input: { templateId?: string; templateName?: string; vars?: Record<string, string> },
+) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendProviderTemplate) throw new Error('该账号不支持模板消息发送');
+  const sent = await provider.sendProviderTemplate(pa, conv.wa_chat_id, input);
+  return ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: '[模板消息]',
+    type: 'template',
+    fromMe: true,
+    waMessageId: String(sent?.messageId ?? sent?.id ?? '') || undefined,
+    isGroup: Boolean(conv.is_group),
+  });
+}
+
+export async function getStatusDetail(accountId: string, statusId: string) {
+  const account = accountRow(accountId);
+  if (!account) return null;
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getStatus?.(pa, statusId)) ?? null;
+}
+
+export async function setPresence(accountId: string, available: boolean) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.setPresence) throw new Error('该账号不支持在线状态');
+  await provider.setPresence(pa, available);
+  return { ok: true };
+}
+
+export async function convertVoice(accountId: string, base64: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.convertVoice) throw new Error('该账号不支持语音转换');
+  return provider.convertVoice(pa, base64);
+}
+
+export async function convertVideo(accountId: string, base64: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.convertVideo) throw new Error('该账号不支持视频转换');
+  return provider.convertVideo(pa, base64);
+}
+
+export async function pinChat(conversationId: string, pinned: boolean) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (provider.pinChat) await provider.pinChat(pa, conv.wa_chat_id, pinned);
+  return { ok: true };
+}
+
+export async function searchGlobal(accountId: string, query: string, limit = 50) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.searchGlobal?.(pa, query, limit)) ?? [];
 }
 
 /** Full-text search over stored messages. */

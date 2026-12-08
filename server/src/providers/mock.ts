@@ -121,6 +121,21 @@ export const mockProvider: WhatsAppProvider = {
   async sendStatusMedia(): Promise<any> {
     return { ok: true };
   },
+  async deleteStatus(): Promise<void> {},
+  async createChannel(): Promise<any> {
+    return null;
+  },
+  async deleteChannel(): Promise<void> {},
+  async muteChannel(): Promise<void> {},
+  async sendProduct(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+  async getGroupRequests(): Promise<any[]> {
+    return [];
+  },
+  async groupRequestAction(): Promise<any> {
+    return null;
+  },
   async getStatusMedia(): Promise<any> {
     return { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0) };
   },
@@ -159,6 +174,80 @@ export const mockProvider: WhatsAppProvider = {
   async muteChat(): Promise<void> {},
   async markUnread(): Promise<void> {},
   async starMessage(): Promise<void> {},
+  async getCatalogProduct(): Promise<any> {
+    return null;
+  },
+  async updateProfilePicture(): Promise<void> {},
+  async deleteProfilePicture(): Promise<void> {},
+  async rejectCall(): Promise<void> {},
+  async votePoll(): Promise<any> {
+    return { ok: true };
+  },
+  async clickButton(): Promise<any> {
+    return { ok: true };
+  },
+  async sendBulk(): Promise<any> {
+    return { batchId: `batch_${randomUUID().slice(0, 8)}`, status: 'processing' };
+  },
+  async getBulkStatus(): Promise<any> {
+    return { status: 'completed', progress: { total: 0, sent: 0, failed: 0, pending: 0, cancelled: 0 } };
+  },
+  async cancelBulk(): Promise<any> {
+    return { ok: true };
+  },
+  async getBlockedContacts(): Promise<any[]> {
+    return [];
+  },
+  async updateContact(): Promise<void> {},
+  async deleteContact(): Promise<void> {},
+  async setGroupPicture(): Promise<void> {},
+  async deleteGroupPicture(): Promise<void> {},
+  async setMemberLabel(): Promise<void> {},
+  async revokeGroupInvite(): Promise<any> {
+    return { inviteLink: 'https://chat.whatsapp.com/mock' };
+  },
+  async getGroupJoinInfo(): Promise<any> {
+    return null;
+  },
+  async joinGroup(): Promise<any> {
+    return { success: true };
+  },
+  async getChannel(): Promise<any> {
+    return null;
+  },
+  async demoteChannelAdmin(): Promise<void> {},
+  async transferChannelOwner(): Promise<void> {},
+  async deleteChannelById(): Promise<void> {},
+  async getLabel(): Promise<any> {
+    return null;
+  },
+  async upsertLabel(): Promise<any> {
+    return null;
+  },
+  async deleteLabel(): Promise<void> {},
+  async getLabelChats(): Promise<any[]> {
+    return [];
+  },
+  async listProviderTemplates(): Promise<any[]> {
+    return [];
+  },
+  async sendProviderTemplate(): Promise<any> {
+    return { ok: true };
+  },
+  async getStatus(): Promise<any> {
+    return null;
+  },
+  async setPresence(): Promise<void> {},
+  async convertVoice(): Promise<any> {
+    return null;
+  },
+  async convertVideo(): Promise<any> {
+    return null;
+  },
+  async pinChat(): Promise<void> {},
+  async searchGlobal(): Promise<any[]> {
+    return [];
+  },
 
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {
     if (!payload?.text || !payload?.waChatId) return null;

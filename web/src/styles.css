@@ -612,6 +612,14 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .label-chip.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .feature-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; text-align: left; }
 .feature-row p { margin: 4px 0 0; font-size: 12px; }
+.feature-main { flex: 1; text-align: left; background: none; border: 0; padding: 0; color: inherit; }
+.row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.switch-row input { width: 20px; height: 20px; accent-color: var(--accent); }
+.bulk-targets { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow: auto; margin: 10px 0; }
+.bulk-target { display: flex; align-items: center; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.bulk-target input { width: 18px; height: 18px; accent-color: var(--accent); }
+.contact-tools { padding: 0 12px 8px; }
 .btn.danger, .menu-list button.danger { color: var(--danger); }
 .media-inline-btn { display: block; border: none; padding: 0; margin: 4px 0; max-width: 260px; }
 .media-inline-host { display: block; max-width: 260px; }

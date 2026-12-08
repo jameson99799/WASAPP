@@ -18,10 +18,46 @@ import {
   createConversationForContact,
   createGroupConversation,
   createCallLink,
+  createChannel,
+  cancelBulk,
+  clickButton,
+  convertVideo,
+  convertVoice,
+  demoteChannelAdmin,
+  deleteChannelById,
+  deleteContact,
+  deleteGroupPicture,
+  deleteLabel,
+  deleteProfilePicture,
   dedupeAccountConversations,
+  getBlockedContacts,
+  getBulkStatus,
+  getChannel,
+  getGroupJoinInfo,
+  getLabel,
+  getLabelChats,
+  getStatusDetail,
+  joinGroup,
+  listProviderTemplates,
+  pinChat,
+  rejectCall,
+  revokeGroupInvite,
+  searchGlobal,
+  sendBulk,
+  sendProviderTemplate,
+  setGroupPicture,
+  setMemberLabel,
+  setPresence,
+  transferChannelOwner,
+  updateContact,
+  updateProfilePicture,
+  upsertLabel,
+  votePoll,
   deleteAccount,
   deleteConversationChat,
   deleteMessageById,
+  deleteStatus,
+  deleteChannel,
   editMessageById,
   forwardMessageById,
   getConversationDetails,
@@ -33,9 +69,13 @@ import {
   getCatalogProducts,
   getGlobalSyncJob,
   getGroupInvite,
+  getGroupRequests,
   getGroupSettings,
   getStatuses,
   getStatusMedia,
+  groupRequestAction,
+  muteChannel,
+  sendProduct,
   sendStatusMedia,
   subscribeChannel,
   updateProfile,
@@ -1212,6 +1252,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.delete('/api/status/:id', async (req, reply) => {
+    try {
+      return await deleteStatus(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.post('/api/conversations/:id/block', async (req, reply) => {
     try {
       return await blockContact((req.params as any).id, Boolean((req.body as any)?.blocked));
@@ -1229,6 +1277,32 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/channels', async (req) => getChannels(String((req.query as any).accountId ?? '')));
+  app.post('/api/channels', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await createChannel(String(b.accountId ?? ''), String(b.name ?? ''), String(b.description ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+  app.delete('/api/channels/:channelId', async (req, reply) => {
+    try {
+      return await deleteChannel(String((req.query as any).accountId ?? ''), String((req.params as any).channelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+  app.post('/api/channels/:channelId/mute', async (req, reply) => {
+    try {
+      return await muteChannel(
+        String((req.body as any)?.accountId ?? ''),
+        String((req.params as any).channelId),
+        Boolean((req.body as any)?.mute),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
   app.get('/api/channels/:channelId/messages', async (req) =>
     getChannelMessages(String((req.query as any).accountId ?? ''), (req.params as any).channelId),
   );
@@ -1252,10 +1326,326 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.post('/api/conversations/:id/product', async (req, reply) => {
+    try {
+      return await sendProduct((req.params as any).id, String((req.body as any)?.productId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/conversations/:id/group/requests', async (req, reply) => {
+    try {
+      return await getGroupRequests((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/group/requests/:requestId', async (req, reply) => {
+    try {
+      return await groupRequestAction(
+        (req.params as any).id,
+        (req.params as any).requestId,
+        Boolean((req.body as any)?.approve),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.post('/api/calls/link', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
       return await createCallLink(String(b.accountId ?? ''), b.type === 'audio' ? 'audio' : 'video', Number(b.startTime) || Date.now());
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/calls/:callId/reject', async (req, reply) => {
+    try {
+      return await rejectCall(String((req.body as any)?.accountId ?? ''), String((req.params as any).callId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- poll / buttons / bulk ----------
+  app.post('/api/conversations/:id/poll/vote', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await votePoll((req.params as any).id, String(b.pollMessageId ?? ''), Array.isArray(b.options) ? b.options.map(String) : []);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/button', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await clickButton((req.params as any).id, String(b.messageId ?? ''), String(b.buttonId ?? ''), b.text);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/bulk', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      const items = Array.isArray(b.messages)
+        ? b.messages.map((m: any) => ({ chatId: String(m.chatId ?? ''), text: String(m.text ?? '') }))
+        : [];
+      return await sendBulk(String(b.accountId ?? ''), b.batchId ? String(b.batchId) : undefined, items);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/messages/bulk/:batchId', async (req, reply) => {
+    try {
+      return await getBulkStatus(String((req.query as any).accountId ?? ''), String((req.params as any).batchId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/bulk/:batchId/cancel', async (req, reply) => {
+    try {
+      return await cancelBulk(String((req.body as any)?.accountId ?? ''), String((req.params as any).batchId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- contacts: blocked / save / delete / search ----------
+  app.get('/api/contacts/blocked', async (req) => getBlockedContacts(String((req.query as any).accountId ?? '')));
+
+  app.put('/api/contacts/:contactId', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await updateContact(
+        String(b.accountId ?? ''),
+        String((req.params as any).contactId),
+        String(b.firstName ?? ''),
+        b.lastName ? String(b.lastName) : undefined,
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/contacts/:contactId', async (req, reply) => {
+    try {
+      return await deleteContact(String((req.query as any).accountId ?? ''), String((req.params as any).contactId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/search/remote', async (req) => {
+    const q = String((req.query as any).q ?? '').trim();
+    if (!q) return [];
+    return searchGlobal(String((req.query as any).accountId ?? ''), q, Number((req.query as any).limit) || 50);
+  });
+
+  // ---------- group extras ----------
+  app.put('/api/conversations/:id/group/picture', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await setGroupPicture((req.params as any).id, {
+        base64: String(b.base64 ?? ''),
+        mimetype: String(b.mimetype ?? 'image/jpeg'),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/conversations/:id/group/picture', async (req, reply) => {
+    try {
+      return await deleteGroupPicture((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.put('/api/conversations/:id/group/member-label', async (req, reply) => {
+    try {
+      return await setMemberLabel((req.params as any).id, String((req.body as any)?.label ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/group/invite/revoke', async (req, reply) => {
+    try {
+      return await revokeGroupInvite((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/groups/join-info', async (req, reply) => {
+    try {
+      return await getGroupJoinInfo(String((req.query as any).accountId ?? ''), String((req.query as any).code ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/groups/join', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await joinGroup(String(b.accountId ?? ''), String(b.inviteCode ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- channel extras ----------
+  app.get('/api/channels/:channelId', async (req) => getChannel(String((req.query as any).accountId ?? ''), String((req.params as any).channelId)));
+
+  app.post('/api/channels/:channelId/admins/demote', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await demoteChannelAdmin(String(b.accountId ?? ''), String((req.params as any).channelId), String(b.userId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/channels/:channelId/owner/transfer', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await transferChannelOwner(String(b.accountId ?? ''), String((req.params as any).channelId), String(b.userId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/channels/:channelId/hard', async (req, reply) => {
+    try {
+      return await deleteChannelById(String((req.query as any).accountId ?? ''), String((req.params as any).channelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- labels CRUD ----------
+  app.get('/api/labels/:labelId', async (req, reply) => {
+    try {
+      return await getLabel(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/labels/:labelId/chats', async (req) =>
+    getLabelChats(String((req.query as any).accountId ?? ''), String((req.params as any).labelId)),
+  );
+
+  app.put('/api/labels/:labelId', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await upsertLabel(String(b.accountId ?? ''), String((req.params as any).labelId), {
+        ...(typeof b.name === 'string' ? { name: b.name } : {}),
+        ...(b.color !== undefined ? { color: Number(b.color) } : {}),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/labels/:labelId', async (req, reply) => {
+    try {
+      return await deleteLabel(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- provider templates ----------
+  app.get('/api/provider-templates', async (req) => listProviderTemplates(String((req.query as any).accountId ?? '')));
+
+  app.post('/api/conversations/:id/template', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendProviderTemplate((req.params as any).id, {
+        templateId: b.templateId ? String(b.templateId) : undefined,
+        templateName: b.templateName ? String(b.templateName) : undefined,
+        vars: b.vars && typeof b.vars === 'object' ? b.vars : undefined,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- catalog product ----------
+  app.get('/api/catalog/products/:productId', async (req, reply) => {
+    try {
+      const accountId = String((req.query as any).accountId ?? '');
+      const list = await getCatalogProducts(accountId);
+      return list.find((p: any) => String(p.id) === String((req.params as any).productId)) ?? null;
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- status detail ----------
+  app.get('/api/status/:id', async (req) => getStatusDetail(String((req.query as any).accountId ?? ''), String((req.params as any).id)));
+
+  // ---------- presence / profile picture / pin chat / media convert ----------
+  app.put('/api/presence', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await setPresence(String(b.accountId ?? ''), b.available !== false);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.put('/api/profile/picture', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await updateProfilePicture(String(b.accountId ?? ''), {
+        base64: String(b.base64 ?? ''),
+        mimetype: String(b.mimetype ?? 'image/jpeg'),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/profile/picture', async (req, reply) => {
+    try {
+      return await deleteProfilePicture(String((req.query as any).accountId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/pin', async (req, reply) => {
+    try {
+      return await pinChat((req.params as any).id, (req.body as any)?.pinned !== false);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/media/convert/voice', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await convertVoice(String(b.accountId ?? ''), String(b.base64 ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/media/convert/video', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await convertVideo(String(b.accountId ?? ''), String(b.base64 ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -1282,7 +1672,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.6.3',
+    version: '0.7.0',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
