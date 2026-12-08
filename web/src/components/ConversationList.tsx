@@ -151,7 +151,7 @@ export function ConversationList(props: Props) {
                       </span>
                     )}
                   </span>
-                  <span className="conv-time">{last ? listTime(last.createdAt) : ''}</span>
+                  <span className={`conv-time ${c.unread ? 'unread' : ''}`}>{last ? listTime(last.createdAt) : ''}</span>
                 </div>
                 <div className="conv-row">
                   <span className={`conv-preview ${c.unread ? 'unread' : ''}`}>

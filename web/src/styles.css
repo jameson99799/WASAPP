@@ -779,3 +779,149 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 }
 .toast.err { background: #7f1d1d; }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+
+/* ============================================================
+   WhatsApp Web theme — palette, bubbles, composer, list polish.
+   Appended last so it overrides the base theme; layout & features unchanged.
+   ============================================================ */
+:root {
+  --bg: #d1d7db;
+  --bg-soft: #efeae2;
+  --panel: #ffffff;
+  --panel-2: #f5f6f6;
+  --text: #111b21;
+  --muted: #667781;
+  --line: #e9edef;
+  --line-strong: #d1d7db;
+  --accent: #00a884;
+  --accent-2: #25d366;
+  --accent-soft: rgba(0, 168, 132, 0.12);
+  --bubble-in: #ffffff;
+  --bubble-out: #d9fdd3;
+  --bubble-out-text: #111b21;
+  --chat-head-bg: #f0f2f5;
+  --shadow: 0 8px 24px rgba(11, 20, 26, 0.12);
+  --shadow-sm: 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c1317;
+    --bg-soft: #0b141a;
+    --panel: #202c33;
+    --panel-2: #182229;
+    --text: #e9edef;
+    --muted: #8696a0;
+    --line: #222d34;
+    --line-strong: #2a3942;
+    --accent: #00a884;
+    --accent-soft: rgba(0, 168, 132, 0.16);
+    --bubble-in: #202c33;
+    --bubble-out: #005c4b;
+    --bubble-out-text: #e9edef;
+    --chat-head-bg: #202c33;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    --shadow-sm: 0 1px 0.5px rgba(0, 0, 0, 0.2);
+  }
+}
+
+/* chat background: the WhatsApp beige canvas */
+.messages {
+  background: var(--bg-soft) !important;
+  background-image:
+    radial-gradient(rgba(11, 20, 26, 0.035) 1px, transparent 1.2px),
+    radial-gradient(rgba(11, 20, 26, 0.025) 1px, transparent 1.2px) !important;
+  background-size: 22px 22px, 22px 22px !important;
+  background-position: 0 0, 11px 11px !important;
+  padding: 14px 8% 10px;
+}
+@media (max-width: 899px) { .messages { padding: 12px 10px 8px; } }
+
+/* chat header: the flat WhatsApp Web top bar */
+.chat-head { background: var(--chat-head-bg); border-bottom: none; box-shadow: 0 1px 0 var(--line); }
+.list-head { padding-top: max(14px, env(safe-area-inset-top)); }
+
+/* bubbles: small radius, one flat corner on the tail side, tight padding */
+.bubble {
+  max-width: 65%; border-radius: 7.5px; padding: 6px 8px 8px 9px;
+  box-shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  position: relative;
+}
+@media (max-width: 899px) { .bubble { max-width: 80%; } }
+.msg-row.in .bubble { border-top-left-radius: 0; border-bottom-left-radius: 7.5px; }
+.msg-row.out .bubble { border-top-right-radius: 0; border-bottom-right-radius: 7.5px; }
+.msg-row.in .bubble::before {
+  content: ""; position: absolute; top: 0; left: -8px;
+  width: 8px; height: 13px;
+  background: radial-gradient(circle farthest-corner at 0 0, transparent calc(100% - 1px), var(--bubble-in) 0);
+}
+.msg-row.out .bubble::before {
+  content: ""; position: absolute; top: 0; right: -8px;
+  width: 8px; height: 13px;
+  background: radial-gradient(circle farthest-corner at 100% 0, transparent calc(100% - 1px), var(--bubble-out) 0);
+}
+.msg-row.out .bubble { background: var(--bubble-out); color: var(--bubble-out-text); box-shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13); }
+.bubble-text { font-size: 14.2px; line-height: 19px; }
+
+/* outgoing-bubble inner accents follow the new text color */
+.msg-row.out .bubble-trans { border-color: rgba(17, 27, 33, 0.15); color: color-mix(in srgb, var(--bubble-out-text) 72%, transparent); }
+.msg-row.out .trans-tag { background: rgba(0, 0, 0, 0.07); color: var(--bubble-out-text); }
+.msg-row.out .bubble-meta { color: color-mix(in srgb, var(--bubble-out-text) 55%, transparent); }
+.msg-row.out .msg-trans { color: var(--bubble-out-text); border-color: color-mix(in srgb, var(--bubble-out-text) 45%, transparent); }
+.msg-row.out .bubble-reaction { background: rgba(0, 0, 0, 0.07); color: var(--bubble-out-text); }
+.msg-row.out .react-row { border-color: rgba(17, 27, 33, 0.15); }
+.msg-row.out .media-btn { color: var(--bubble-out-text); background: rgba(0, 0, 0, 0.07); }
+.msg-row.out .sender-line { color: var(--accent); }
+.ticks.read { color: #53bdeb; }
+
+/* translation divider inside bubbles */
+.bubble-trans { border-top-style: solid; border-top-color: color-mix(in srgb, var(--muted) 28%, transparent); }
+
+/* day divider: the floating WhatsApp pill */
+.day-divider {
+  align-self: center; font-size: 12.5px; color: var(--text);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  padding: 6px 12px; border-radius: 8px;
+  box-shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  text-transform: uppercase; letter-spacing: 0.02em;
+}
+
+/* composer: floating pill on the canvas like WhatsApp Web */
+.composer {
+  background: var(--bg-soft); border-top: none;
+  padding: 0 8% calc(10px + env(safe-area-inset-bottom));
+}
+.composer-row {
+  background: var(--panel); border-radius: 10px;
+  padding: 6px 8px; box-shadow: 0 1px 0.5px rgba(11, 20, 26, 0.13);
+}
+.composer-input { background: transparent; border: none; }
+.composer-input:focus { border: none; background: transparent; }
+@media (max-width: 899px) { .composer { padding: 0 8px calc(8px + env(safe-area-inset-bottom)); } }
+.preview-bar { border-radius: 10px; margin-bottom: 6px; }
+
+/* list: WhatsApp Web left pane polish */
+.list-head h1 { font-size: 22px; }
+.search { border-radius: 10px; background: var(--panel-2); }
+.search:focus-within { background: var(--panel); }
+.conv { border-radius: 10px; padding: 10px 12px; }
+.conv:hover { background: var(--panel-2); }
+.conv.on { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--accent); }
+.conv-time.unread { color: var(--accent); font-weight: 700; }
+.badge { background: #25d366; border-radius: 999px; }
+.chip.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* sync / typing banners ride the canvas */
+.sync-banner, .typing-indicator {
+  background: var(--chat-head-bg); border-bottom: none;
+  box-shadow: 0 1px 0 var(--line);
+}
+.sync-bar i { background: var(--accent); }
+
+/* file chip inside bubbles */
+.file-chip { background: transparent; }
+.msg-row.out .file-chip { border-color: rgba(17, 27, 33, 0.15); }
+.file-chip.media-btn-error { border-color: var(--danger); }
+
+/* reaction pill on incoming bubbles */
+.bubble-reaction { background: var(--panel-2); border: 1px solid var(--line); }

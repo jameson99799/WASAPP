@@ -1086,8 +1086,28 @@ export async function sendMediaMessage(
   const at = Date.now();
   const text = file.caption || file.filename || placeholderForType(kind);
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-  ).run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, 'sent', at, null, file.filename ?? null, file.mimetype ?? null);
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(
+    id,
+    conv.id,
+    accountId,
+    sent.id ?? null,
+    conv.wa_chat_id,
+    'out',
+    kind,
+    text,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    'sent',
+    at,
+    null,
+    file.filename ?? null,
+    file.mimetype ?? null,
+  );
   // Keep our own copy: outgoing media must load instantly even if OpenWA cannot serve it later.
   try {
     const cacheDir = path.join(config.dataDir, 'media-cache');
@@ -1322,8 +1342,8 @@ export async function forwardMessageById(messageId: string, targetConversationId
   const id = uid('m');
   const at = Date.now();
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-  ).run(id, target.id, target.account_id, sent.id ?? null, 'out', m.type, m.text, null, null, null, null, 'sent', at, null);
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(id, target.id, target.account_id, sent.id ?? null, 'out', m.type, m.text, null, null, null, null, 'sent', at, null, m.filename ?? null, m.mimetype ?? null);
   db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, target.id);
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
   broadcast({ type: 'message.new', conversationId: target.id, message: messageDto(row) });
