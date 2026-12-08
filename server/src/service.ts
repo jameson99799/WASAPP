@@ -3179,7 +3179,7 @@ export async function translateConversationMessages(conversationId: string, limi
   const target = conv.target_lang || getSetting('default_lang', 'zh');
   const rows = db
     .prepare(
-      "SELECT * FROM messages WHERE conversation_id = ? AND (translation IS NULL OR translation = '') ORDER BY created_at ASC LIMIT ?",
+      "SELECT * FROM messages WHERE conversation_id = ? AND (translation IS NULL OR translation = '') ORDER BY created_at DESC LIMIT ?",
     )
     .all(conversationId, Math.min(Math.max(limit, 1), 500)) as unknown as MessageRow[];
 
@@ -3187,9 +3187,11 @@ export async function translateConversationMessages(conversationId: string, limi
   let failed = 0;
   let firstError: any = null;
 
-  for (let i = 0; i < rows.length; i += 5) {
+  // Newest first: the messages the operator is actually looking at finish
+  // translating before the deep history does.
+  for (let i = 0; i < rows.length; i += 8) {
     await Promise.all(
-      rows.slice(i, i + 5).map(async (m) => {
+      rows.slice(i, i + 8).map(async (m) => {
         try {
           const r = await translateText({ text: m.text, target });
           db.prepare('UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(r.text, r.target, m.id);

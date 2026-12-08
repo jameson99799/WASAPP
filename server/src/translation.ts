@@ -145,14 +145,18 @@ async function requestTranslation(
   target: string,
   plain: boolean,
 ): Promise<string> {
-  const body = {
+  // Cap generation length: relays + reasoning models otherwise happily burn
+  // thousands of tokens on a one-line message, which is the main "slow" factor.
+  const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
+  const buildBody = (withLimit: boolean) => ({
     model: cfg.model,
     temperature: cfg.temperature ?? 0.2,
+    ...(withLimit ? { max_tokens: maxTokens } : {}),
     messages: [
       { role: 'system', content: plain ? plainPromptFor(target) : promptFor(cfg, target) },
       { role: 'user', content: text },
     ],
-  };
+  });
   let res: Response;
   try {
     res = await fetch(chatUrl(cfg.url), {
@@ -161,9 +165,22 @@ async function requestTranslation(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${cfg.api_key}`,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(buildBody(true)),
       signal: AbortSignal.timeout(90_000),
     });
+    // Some providers reject `max_tokens` (o1-style APIs want max_completion_tokens);
+    // fall back to an unbounded request once instead of failing.
+    if (res.status === 400 && /max_tokens|max_completion/i.test(await res.clone().text().catch(() => ''))) {
+      res = await fetch(chatUrl(cfg.url), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.api_key}`,
+        },
+        body: JSON.stringify(buildBody(false)),
+        signal: AbortSignal.timeout(90_000),
+      });
+    }
   } catch (e: any) {
     throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
   }
@@ -268,6 +285,7 @@ export async function streamTranslateText(
         model: cfg.model,
         temperature: cfg.temperature ?? 0.2,
         stream: true,
+        max_tokens: Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64)),
         messages: [
           { role: 'system', content: promptFor(cfg, input.target) },
           { role: 'user', content: text },

@@ -873,6 +873,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .msg-row.out .media-btn { color: var(--bubble-out-text); background: rgba(0, 0, 0, 0.07); }
 .msg-row.out .sender-line { color: var(--accent); }
 .ticks.read { color: #53bdeb; }
+.ticks.pending { opacity: 0.5; }
 
 /* translation divider inside bubbles */
 .bubble-trans { border-top-style: solid; border-top-color: color-mix(in srgb, var(--muted) 28%, transparent); }

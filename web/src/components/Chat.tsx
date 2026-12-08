@@ -23,6 +23,8 @@ interface Props {
   typing: boolean;
   onBack: () => void;
   onSent: (message: Message) => void;
+  onReplaceMessage: (tempId: string, message: Message) => void;
+  onDiscardMessage: (tempId: string) => void;
   onMessageUpdated: (message: Message) => void;
   onRefreshMessages: () => Promise<void>;
   onConversationUpdated: (conversation: Conversation) => Promise<void>;
@@ -39,7 +41,7 @@ interface SyncJobInfo {
   error?: string;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -99,6 +101,31 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const taRef = useRef<HTMLTextAreaElement>(null);
   const typingSentRef = useRef(false);
   const lastHotkeyAt = useRef(0);
+  const sendingRef = useRef(false);
+
+  function buildOptimistic(id: string, sentText: string, extra?: Partial<Message>): Message {
+    return {
+      id,
+      conversationId: conversation.id,
+      waMessageId: null,
+      direction: 'out',
+      type: 'text',
+      text: sentText,
+      translation: null,
+      translatedLang: null,
+      senderName: null,
+      senderId: null,
+      senderPhone: null,
+      mentions: [],
+      reaction: null,
+      transcript: null,
+      transcriptTranslation: null,
+      starred: false,
+      status: 'pending',
+      createdAt: Date.now(),
+      ...extra,
+    };
+  }
   const activeConvIdRef = useRef(conversation.id);
 
   useEffect(() => {
@@ -625,25 +652,33 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function doSend() {
-    if (!text.trim() || busy) return;
-    setBusy('send');
-    setError('');
+    const sentText = text.trim();
+    if (!sentText || sendingRef.current) return;
+    sendingRef.current = true;
+    const reply = replyTo;
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    // Optimistic: the bubble appears instantly; the gateway round trip (~1s)
+    // swaps it for the real row instead of delaying the feedback.
+    onSent(buildOptimistic(tempId, sentText));
+    setText('');
+    setPreview(null);
+    setReplyTo(null);
+    void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
+    if (taRef.current) taRef.current.style.height = 'auto';
     try {
       const message = await post<Message>(`/conversations/${conversation.id}/messages`, {
-        text,
-        replyToWaId: replyTo?.waMessageId,
+        text: sentText,
+        replyToWaId: reply?.waMessageId,
       });
-      onSent(message);
-      setText('');
-      setPreview(null);
-      setReplyTo(null);
-      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
-      if (taRef.current) taRef.current.style.height = 'auto';
+      onReplaceMessage(tempId, message);
     } catch (e: any) {
+      onDiscardMessage(tempId);
+      setText(sentText);
+      setReplyTo(reply);
       setError(e.message ?? '发送失败');
       onToast('err', e.message ?? '发送失败');
     } finally {
-      setBusy(null);
+      sendingRef.current = false;
     }
   }
 
@@ -697,28 +732,37 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function sendTranslated() {
-    if (!preview || !text.trim() || busy) return;
-    setBusy('send');
-    setError('');
+    const sentText = preview ?? '';
+    if (!sentText || !text.trim() || sendingRef.current) return;
+    sendingRef.current = true;
+    const reply = replyTo;
+    const original = text.trim();
+    const target = draftTarget();
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    onSent(buildOptimistic(tempId, sentText, { translation: original, translatedLang: target }));
+    setText('');
+    setPreview(null);
+    setReplyTo(null);
+    void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
+    if (taRef.current) taRef.current.style.height = 'auto';
     try {
       const message = await post<Message>(`/conversations/${conversation.id}/messages`, {
-        text,
-        sendText: preview,
-        originalText: text,
-        targetLang: draftTarget(),
-        replyToWaId: replyTo?.waMessageId,
+        text: original,
+        sendText: sentText,
+        originalText: original,
+        targetLang: target,
+        replyToWaId: reply?.waMessageId,
       });
-      onSent(message);
-      setText('');
-      setPreview(null);
-      setReplyTo(null);
-      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
-      if (taRef.current) taRef.current.style.height = 'auto';
+      onReplaceMessage(tempId, message);
     } catch (e: any) {
+      onDiscardMessage(tempId);
+      setText(original);
+      setPreview(sentText);
+      setReplyTo(reply);
       setError(e.message ?? '发送失败');
       onToast('err', e.message ?? '发送失败');
     } finally {
-      setBusy(null);
+      sendingRef.current = false;
     }
   }
 

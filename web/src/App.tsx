@@ -456,6 +456,27 @@ export default function App() {
     });
   }
 
+  /** Optimistic send reconciliation: swap the pending bubble for the server row. */
+  function onReplaceMessage(tempId: string, message: Message) {
+    setMessages((prev) => {
+      const withoutTemp = prev.filter((m) => m.id !== tempId);
+      const next = withoutTemp.some((m) => m.id === message.id)
+        ? withoutTemp.map((m) => (m.id === message.id ? message : m))
+        : [...withoutTemp, message];
+      cacheMessages(message.conversationId, next);
+      return next;
+    });
+  }
+
+  function onDiscardMessage(tempId: string) {
+    setMessages((prev) => {
+      const next = prev.filter((m) => m.id !== tempId);
+      const convId = activeRef.current?.id;
+      if (convId) cacheMessages(convId, next);
+      return next;
+    });
+  }
+
   async function simulate() {
     try {
       const samples = [
@@ -663,6 +684,8 @@ export default function App() {
               typing={typing?.conversationId === activeConv.id}
               onBack={() => setActiveConv(null)}
               onSent={onSent}
+              onReplaceMessage={onReplaceMessage}
+              onDiscardMessage={onDiscardMessage}
               onMessageUpdated={onMessageUpdated}
               onRefreshMessages={refreshActiveMessages}
               onConversationUpdated={async (updated) => {

@@ -19,6 +19,15 @@ function dayLabel(ts: number): string {
 }
 
 function Ticks({ status }: { status: string }) {
+  if (status === 'pending')
+    return (
+      <span className="ticks pending">
+        <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+          <circle cx="6" cy="6" r="4.6" />
+          <path d="M6 3.6v2.6l1.8 1" />
+        </svg>
+      </span>
+    );
   if (status === 'read') return <span className="ticks read"><IconChecks size={14} /></span>;
   if (status === 'delivered') return <span className="ticks"><IconChecks size={14} /></span>;
   return <span className="ticks"><IconCheck size={14} /></span>;
