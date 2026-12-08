@@ -208,6 +208,8 @@ export interface ConversationDetails {
     picture: string | null;
   } | null;
   participants: GroupParticipant[];
+  senderAvatars: Record<string, string>;
+  senderPhones: Record<string, string>;
   starredCount: number;
   mediaCount: number;
 }

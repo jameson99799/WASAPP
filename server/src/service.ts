@@ -1417,10 +1417,18 @@ export async function getConversationDetails(conversationId: string) {
   const rawParticipants: any[] = Array.isArray(info?.participants) ? info.participants : [];
   const { getProfilePictures } = await import('./providers/openwa.js');
 
-  const ids = rawParticipants.map((p) => String(p.id ?? '')).filter(Boolean);
+  const senderRows = db
+    .prepare('SELECT DISTINCT sender_id FROM messages WHERE conversation_id = ? AND sender_id IS NOT NULL')
+    .all(resolvedId) as { sender_id: string }[];
+  const senderIds = senderRows.map((row) => String(row.sender_id)).filter(Boolean);
+  const ids = [...new Set([...rawParticipants.map((p) => String(p.id ?? '')), ...senderIds])].filter(Boolean);
   let pics: Record<string, string | null> = {};
   try {
-    if (ids.length > 0) pics = await getProfilePictures(pa, sessionId, ids.slice(0, 50));
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      const result = await getProfilePictures(pa, sessionId, chunk);
+      Object.assign(pics, result);
+    }
   } catch {
     /* best effort */
   }
@@ -1494,6 +1502,26 @@ export async function getConversationDetails(conversationId: string) {
   if (info?.name) db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(String(info.name), fresh.contact_id);
   if (info?.description) db.prepare('UPDATE contacts SET about = ? WHERE id = ?').run(String(info.description), fresh.contact_id);
 
+  const senderAvatars: Record<string, string> = {};
+  const senderPhones: Record<string, string> = {};
+  const rememberSender = (raw: string, avatar: string | null, phone: string | null) => {
+    const digits = String(raw ?? '').replace(/\D/g, '');
+    if (avatar) {
+      senderAvatars[raw] = avatar;
+      if (digits) senderAvatars[digits] = avatar;
+    }
+    if (phone) {
+      senderPhones[raw] = phone;
+      if (digits) senderPhones[digits] = phone;
+    }
+  };
+  for (const p of participants) rememberSender(p.waId, p.avatar, p.number);
+  for (const id of senderIds) {
+    const digits = String(id).replace(/\D/g, '');
+    const avatar = pics[id] ?? pics[`${digits}@lid`] ?? pics[`${digits}@c.us`] ?? null;
+    rememberSender(id, avatar, lookupLidPhone(digits));
+  }
+
   return {
     isGroup: true,
     contact: conversationDto(resolvedId)?.contact ?? null,
@@ -1508,6 +1536,8 @@ export async function getConversationDetails(conversationId: string) {
       picture: groupPicture || contact?.avatar || null,
     },
     participants,
+    senderAvatars,
+    senderPhones,
     starredCount: (
       db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND starred = 1').get(resolvedId) as {
         n: number;

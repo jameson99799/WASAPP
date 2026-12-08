@@ -92,7 +92,11 @@ export function senderTitle(message: { senderName: string | null; senderId: stri
 }
 
 /** Replaces @123456789012345 with @Name / @+phone so mentions read like WhatsApp Web. */
-export function formatMentions(text: string, participants: GroupParticipant[]): string {
+export function formatMentions(
+  text: string,
+  participants: GroupParticipant[],
+  phoneMap: Record<string, string> = {},
+): string {
   if (!text) return text;
   return text.replace(/@(\d{7,16})/g, (raw, digits: string) => {
     const hit = participants.find(
@@ -104,8 +108,11 @@ export function formatMentions(text: string, participants: GroupParticipant[]): 
         (p.number && digitsOf(p.number) === digits),
     );
     if (hit) {
-      return `@${hit.number ? formatPhone(hit.number) : hit.name}`;
+      const phone = hit.number || phoneMap[digits] || phoneMap[hit.lid ?? ''] || '';
+      return `@${phone ? formatPhone(phone) : hit.name}`;
     }
+    const mapped = phoneMap[digits];
+    if (mapped) return `@${formatPhone(mapped)}`;
     return `@${formatPhone(digits)}`;
   });
 }

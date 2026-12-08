@@ -502,6 +502,22 @@ export function Chat({ conversation, messages, templates, conversations, setting
       ) ?? null
     );
   };
+  const senderInfo = (message: Message) => {
+    const ids = Array.from(
+      new Set([message.senderPhone, message.senderId].map((value) => digitsOf(value)).filter(Boolean)),
+    );
+    const participant = participantOf(message);
+    const phone =
+      participant?.number ||
+      (ids.map((id) => details?.senderPhones?.[id]).find(Boolean) as string | undefined) ||
+      message.senderPhone;
+    const avatar =
+      participant?.avatar ||
+      (ids.map((id) => details?.senderAvatars?.[id]).find(Boolean) as string | undefined) ||
+      null;
+    const title = senderTitle({ ...message, senderPhone: phone ?? null }, participants);
+    return { participant, phone: phone ?? null, avatar, title, ids };
+  };
 
   return (
     <section className="chat">
@@ -577,23 +593,38 @@ export function Chat({ conversation, messages, templates, conversations, setting
               {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
               <div className={`msg-row ${m.direction}`}>
                 <div className="bubble">
-                  {conversation.isGroup && m.direction === 'in' && (
-                    <button
-                      className="sender-line"
-                      onClick={() => {
-                        const participant = participantOf(m);
-                        if (participant) setMemberView(participant);
-                      }}
-                    >
-                      <Avatar
-                        name={senderTitle(m, participants)}
-                        size={20}
-                        src={participantOf(m)?.avatar ?? null}
-                      />
-                      <span>{senderTitle(m, participants)}</span>
-                    </button>
-                  )}
-                  <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants)} /></div>
+                  {conversation.isGroup && m.direction === 'in' && (() => {
+                    const info = senderInfo(m);
+                    return (
+                      <button
+                        className="sender-line"
+                        onClick={() => {
+                          if (info.participant) {
+                            setMemberView(info.participant);
+                            return;
+                          }
+                          if (!info.phone && !info.avatar) return;
+                          setMemberView({
+                            id: `sender-${m.id}`,
+                            waId: info.ids[0] ?? '',
+                            lid: info.ids[0] ?? null,
+                            lids: info.ids,
+                            name: info.title,
+                            pushName: m.senderName,
+                            number: info.phone,
+                            avatar: info.avatar,
+                            isAdmin: false,
+                            isSuperAdmin: false,
+                            isMe: false,
+                          });
+                        }}
+                      >
+                        <Avatar name={info.title} size={20} src={info.avatar} />
+                        <span>{info.title}</span>
+                      </button>
+                    );
+                  })()}
+                  <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, details?.senderPhones ?? {})} /></div>
                   {m.type !== 'text' && m.waMessageId && (
                     <MediaInline
                       message={m}
