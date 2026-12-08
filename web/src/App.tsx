@@ -14,6 +14,18 @@ import { Avatar, IconBook, IconChat, IconSettings } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts';
 
+function sameConversation(a: Conversation, b: Conversation): boolean {
+  if (a.id === b.id) return true;
+  if (a.accountId !== b.accountId || a.isGroup !== b.isGroup) return false;
+  if (a.contact.id === b.contact.id) return true;
+  const ad = a.contact.waId.replace(/\D/g, '');
+  const bd = b.contact.waId.replace(/\D/g, '');
+  if (ad && bd && (ad === bd || (ad.length >= 10 && bd.length >= 10 && ad.slice(-10) === bd.slice(-10)))) return true;
+  const an = a.contact.name.trim();
+  const bn = b.contact.name.trim();
+  return Boolean(an && bn && an === bn && !/^[+\d\s()-]+$/.test(an));
+}
+
 export default function App() {
   const [token, setTokenState] = useState<string>(getToken());
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -51,6 +63,7 @@ export default function App() {
   });
   const activeRef = useRef<Conversation | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
+  const messagesRef = useRef<Message[]>([]);
   const messagesCache = useRef<Map<string, Message[]>>(new Map());
   const accountRef = useRef('');
   const toastTimer = useRef<number | null>(null);
@@ -70,13 +83,27 @@ export default function App() {
       const exact = list.find((c) => c.id === current.id);
       if (exact) {
         setActiveConv(exact);
+        // Use the list's last-message marker as a trigger: if it is newer than the chat pane,
+        // pull the newest page immediately (covers missed websocket message.new frames).
+        const listLast = exact.lastMessage?.createdAt ?? 0;
+        const chatLast = messagesRef.current[messagesRef.current.length - 1]?.createdAt ?? 0;
+        if (listLast > chatLast) {
+          void get<Message[]>(`/conversations/${exact.id}/messages?limit=800`)
+            .then((messages) => {
+              messagesCache.current.set(exact.id, messages);
+              setMessages(messages);
+            })
+            .catch(() => {});
+        }
       } else {
         // A duplicate conversation was merged: follow the surviving row with the same contact.
         const twin = list.find(
           (c) =>
             c.accountId === current.accountId &&
             c.isGroup === current.isGroup &&
-            (c.contact.id === current.contact.id || c.contact.waId === current.contact.waId),
+            (sameConversation(c, current) ||
+              c.contact.id === current.contact.id ||
+              c.contact.waId === current.contact.waId),
         );
         if (twin) {
           setActiveConv(twin);
@@ -125,6 +152,10 @@ export default function App() {
   useEffect(() => {
     conversationsRef.current = conversations;
   }, [conversations]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   useEffect(() => {
     if (!activeConv) return;
@@ -214,7 +245,11 @@ export default function App() {
         }
         if (evt.type === 'message.new' || evt.type === 'message.updated') {
           const msg: Message = evt.message;
-          if (activeRef.current?.id === evt.conversationId) {
+          const active = activeRef.current;
+          const target = conversationsRef.current.find((c) => c.id === evt.conversationId);
+          const belongsToActive =
+            Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
+          if (belongsToActive && active) {
             setMessages((prev) => {
               const next =
                 evt.type === 'message.updated'
@@ -222,7 +257,7 @@ export default function App() {
                   : prev.some((m) => m.id === msg.id)
                     ? prev
                     : [...prev, msg];
-              messagesCache.current.set(evt.conversationId, next);
+              messagesCache.current.set(active.id, next);
               return next;
             });
           } else {
