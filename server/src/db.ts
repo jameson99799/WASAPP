@@ -115,6 +115,17 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'starred', 'INTEGER NOT NULL DEFAULT 0');
   add('messages', 'wa_chat_id', 'TEXT');
   add('messages', 'filename', 'TEXT');
+  add('messages', 'mimetype', 'TEXT');
+
+  // One-time repair: OpenWA/Baileys mislabels some documents (PDF, zip…) as
+  // voice notes. The giveaway is a document placeholder on an audio-typed row.
+  // Real voice notes carry '[语音]' or a transcript instead.
+  try {
+    db.exec("UPDATE messages SET type = 'document' WHERE type IN ('audio','voice','ptt') AND text = '[文件]'");
+    db.exec("UPDATE messages SET type = 'audio' WHERE type = 'document' AND text = '[语音]'");
+  } catch {
+    /* repair is best effort */
+  }
   add('conversations', 'is_group', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'draft_lang', 'TEXT');
   add('conversations', 'muted', 'INTEGER NOT NULL DEFAULT 0');

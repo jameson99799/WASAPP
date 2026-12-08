@@ -752,8 +752,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
       // Never revoke here: blob.url belongs to the shared MediaInline cache and
       // is still referenced by the inline <img>/<video> in the chat. Revoking
       // it broke every previously-seen thumbnail (cracked images).
-      // The document's real filename (with extension) beats the caption text.
-      setMediaView({ url: blob.url, type: blob.type, name: message.filename || message.text || 'file' });
+      // The document's real filename (with extension) beats the caption text;
+      // placeholder texts like "[文件]" become a dated, still-usable name.
+      const placeholder = /^\[[^\]]{1,12}\]$/.test(String(message.text ?? ''));
+      const name =
+        message.filename ||
+        (placeholder ? `file-${new Date(message.createdAt || Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '')}` : message.text) ||
+        'file';
+      setMediaView({ url: blob.url, type: blob.type, name });
     } catch (e: any) {
       onToast('err', e.message);
     }

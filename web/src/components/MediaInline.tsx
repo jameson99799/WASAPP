@@ -115,6 +115,14 @@ export async function fetchMediaBlob(messageId: string): Promise<{ url: string; 
   }
 }
 
+/** Placeholder texts like "[文件]"/"[已删除]" are not usable file names. */
+function displayName(message: Message): string {
+  if (message.filename) return message.filename;
+  const text = String(message.text ?? '');
+  if (/^\[[^\]]{1,12}\]$/.test(text) || !text) return '文件';
+  return text;
+}
+
 export function MediaInline({ message, auto, onOpen }: Props) {
   const wantedImage = isImage(message.type);
   const wantedVideo = isVideo(message.type);
@@ -156,6 +164,9 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   }, [message.id, auto, visible]);
 
   let body: ReactNode;
+  // OpenWA/Baileys sometimes labels documents as voice notes. When the actual
+  // bytes say otherwise, trust the bytes and fall back to the file card.
+  const audioMislabel = wantedAudio && media ? !/^audio\//i.test(media.type) : false;
   if (media) {
     if (wantedImage) {
       body = (
@@ -169,6 +180,14 @@ export function MediaInline({ message, auto, onOpen }: Props) {
           <video className="media-inline" src={media.url} controls playsInline preload="metadata" />
           <button className="media-inline-open" onClick={onOpen}>全屏</button>
         </div>
+      );
+    } else if (audioMislabel) {
+      body = (
+        <button className="file-chip" onClick={onOpen} title="点击查看/下载">
+          <span className="file-chip-icon">📄</span>
+          <span className="file-chip-name">{displayName(message)}</span>
+          <span className="file-chip-hint">查看 / 下载</span>
+        </button>
       );
     } else {
       body = <audio className="media-audio" src={media.url} controls preload="metadata" />;
@@ -187,7 +206,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     body = (
       <button className={`file-chip ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || '点击查看/下载'}>
         <span className="file-chip-icon">📄</span>
-        <span className="file-chip-name">{message.filename || message.text || '文件'}</span>
+        <span className="file-chip-name">{displayName(message)}</span>
         <span className="file-chip-hint">{error || '查看 / 下载'}</span>
       </button>
     );

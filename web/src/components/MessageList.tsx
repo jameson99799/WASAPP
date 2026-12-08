@@ -144,7 +144,9 @@ const MessageRow = memo(function MessageRow({
             </button>
           )}
           <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
-          {m.type !== 'text' && m.waMessageId && <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />}
+          {m.type !== 'text' && MEDIA_TYPES.has(m.type) && m.waMessageId && (
+            <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
+          )}
           {(m.type === 'audio' || m.type === 'voice') && (
             <div className="voice-box">
               {m.transcript ? (
@@ -224,6 +226,8 @@ const MessageRow = memo(function MessageRow({
     </>
   );
 });
+
+const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'voice', 'ptt', 'sticker', 'document']);
 
 function MessageListImpl({
   messages,

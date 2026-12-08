@@ -357,6 +357,7 @@ export function messageDto(row: MessageRow) {
       : [],
     reaction: row.reaction,
     filename: row.filename ?? null,
+    mimetype: row.mimetype ?? null,
     transcript: row.transcript,
     transcriptTranslation: row.transcript_translation,
     starred: Boolean(row.starred),
@@ -535,7 +536,7 @@ export function ingest(
     eventType = 'document';
   }
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
     id,
     conv.id,
@@ -555,6 +556,7 @@ export function ingest(
     at,
     null,
     event.filename ?? null,
+    event.mimetype ?? null,
   );
 
   if (direction === 'in') {
@@ -638,8 +640,34 @@ function messageTimeMs(m: any): number | undefined {
   );
 }
 
-function placeholderForType(type: string | undefined | null): string {
-  const t = String(type ?? '').toLowerCase();
+/** Detects the real content type from magic bytes when the gateway only says
+ * "application/octet-stream" — this is what turned PDFs into ".bin" downloads. */
+function sniffContentType(bytes: ArrayBuffer | Buffer, current: string): string {
+  if (current && current !== 'application/octet-stream' && current !== 'binary/octet-stream') return current;
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  if (buf.length < 12) return current || 'application/octet-stream';
+  const head = buf.subarray(0, 12);
+  if (head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46) return 'application/pdf';
+  if (head[0] === 0x50 && head[1] === 0x4b && (head[2] === 3 || head[2] === 5 || head[2] === 7)) return 'application/zip';
+  if (head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21) return 'application/x-rar-compressed';
+  if (head[0] === 0x37 && head[1] === 0x7a && head[2] === 0xbc && head[3] === 0xaf) return 'application/x-7z-compressed';
+  if (head[0] === 0x1f && head[1] === 0x8b) return 'application/gzip';
+  if (head[0] === 0x89 && head[1] === 0x50) return 'image/png';
+  if (head[0] === 0xff && head[1] === 0xd8) return 'image/jpeg';
+  if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) return 'image/gif';
+  if (head[0] === 0x42 && head[1] === 0x4d) return 'image/bmp';
+  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'video/webm';
+  if (head.toString('ascii', 4, 8) === 'ftyp') {
+    return head.toString('ascii', 8, 12).startsWith('M4A') ? 'audio/mp4' : 'video/mp4';
+  }
+  if (head.toString('ascii', 0, 4) === 'OggS') return 'audio/ogg';
+  if (head.toString('ascii', 0, 5) === '<?xml' || head.toString('ascii', 0, 5) === '<!xml') return 'text/xml';
+  if (head[0] === 0xd0 && head[1] === 0xcf) return 'application/msword';
+  if (head.toString('utf8', 0, 5) === '{\\rtf' || head.toString('ascii', 0, 5) === '{\\rtf') return 'application/rtf';
+  return current || 'application/octet-stream';
+}
+
+function placeholderForType(type: string | undefined | null): string {  const t = String(type ?? '').toLowerCase();
   if (!t || t === 'text') return '';
   if (t === 'image') return '[图片]';
   if (t === 'video') return '[视频]';
@@ -1059,7 +1087,7 @@ export async function sendMediaMessage(
   const text = file.caption || file.filename || placeholderForType(kind);
   db.prepare(
     'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-  ).run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, 'sent', at, null, file.filename ?? null);
+  ).run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, 'sent', at, null, file.filename ?? null, file.mimetype ?? null);
   // Keep our own copy: outgoing media must load instantly even if OpenWA cannot serve it later.
   try {
     const cacheDir = path.join(config.dataDir, 'media-cache');
@@ -1153,7 +1181,7 @@ export async function getMessageMedia(messageId: string) {
       const bytes = readFileSync(cacheBin);
       return {
         status: 200,
-        contentType: meta.contentType || 'application/octet-stream',
+        contentType: sniffContentType(bytes, meta.contentType || 'application/octet-stream'),
         bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
         detail: 'cache',
       };
@@ -1189,12 +1217,13 @@ export async function getMessageMedia(messageId: string) {
     });
     if (result.status === 200) {
       try {
+        const sniffed = sniffContentType(Buffer.from(result.bytes), result.contentType);
         writeFileSync(cacheBin, Buffer.from(result.bytes));
-        writeFileSync(cacheMeta, JSON.stringify({ contentType: result.contentType, at: Date.now() }));
+        writeFileSync(cacheMeta, JSON.stringify({ contentType: sniffed, at: Date.now() }));
       } catch {
         /* cache is best effort */
       }
-      return result;
+      return { ...result, contentType: sniffContentType(Buffer.from(result.bytes), result.contentType) };
     }
     let detail = '';
     try {
@@ -1215,15 +1244,16 @@ export async function getMessageMedia(messageId: string) {
       m.created_at,
     );
     if (recovered) {
+      const sniffed = sniffContentType(Buffer.from(recovered.bytes), recovered.contentType);
       try {
         writeFileSync(cacheBin, recovered.bytes);
-        writeFileSync(cacheMeta, JSON.stringify({ contentType: recovered.contentType, at: Date.now() }));
+        writeFileSync(cacheMeta, JSON.stringify({ contentType: sniffed, at: Date.now() }));
       } catch {
         /* cache is best effort */
       }
       return {
         status: 200,
-        contentType: recovered.contentType,
+        contentType: sniffed,
         bytes: recovered.bytes.buffer.slice(
           recovered.bytes.byteOffset,
           recovered.bytes.byteOffset + recovered.bytes.byteLength,

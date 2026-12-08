@@ -68,6 +68,7 @@ export interface MessageRow {
   created_at: number;
   raw: string | null;
   filename: string | null;
+  mimetype: string | null;
 }
 
 export interface AiConfigRow {
