@@ -57,6 +57,16 @@ export const mockProvider: WhatsAppProvider = {
     return null;
   },
 
+  async subscribePresence(): Promise<void> {},
+
+  async getPresence(): Promise<any> {
+    return null;
+  },
+
+  async getReceipts(): Promise<any> {
+    return null;
+  },
+
   async deleteMessage(): Promise<void> {},
   async editMessage(): Promise<void> {},
   async forwardMessage(): Promise<{ id?: string }> {

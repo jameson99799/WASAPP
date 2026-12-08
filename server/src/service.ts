@@ -1876,6 +1876,73 @@ export async function ensureWebhooks(): Promise<number> {
   return updated;
 }
 
+/** Subscribes to presence/typing updates for one chat (survives only while connected). */
+export async function subscribeConversationPresence(conversationId: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(conv.account_id);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  await provider.subscribePresence?.(pa, conv.wa_chat_id);
+  return { ok: true };
+}
+
+/** Last known presence, including last-seen when the contact allows it. */
+export async function getConversationPresence(conversationId: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(conv.account_id);
+  if (!account) return null;
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  const raw = await provider.getPresence?.(pa, conv.wa_chat_id);
+  if (!raw) return null;
+  const participants = Array.isArray(raw.participants) ? raw.participants : [];
+  const first = participants[0] ?? raw;
+  const state = String(first.state ?? raw.state ?? 'unavailable');
+  const lastSeenRaw = first.lastSeen ?? raw.lastSeen;
+  const lastSeen = lastSeenRaw ? (Number(lastSeenRaw) < 1e12 ? Number(lastSeenRaw) * 1000 : Number(lastSeenRaw)) : null;
+  return {
+    state,
+    lastSeen,
+    groupOnlineCount: raw.groupOnlineCount ?? null,
+    observedAt: raw.observedAt ?? null,
+    participants: participants.map((p: any) => ({
+      id: String(p.id ?? ''),
+      state: String(p.state ?? 'unavailable'),
+      lastSeen: p.lastSeen ? (Number(p.lastSeen) < 1e12 ? Number(p.lastSeen) * 1000 : Number(p.lastSeen)) : null,
+    })),
+  };
+}
+
+/** Aggregate delivery/read state plus per-recipient receipts when the engine supports them. */
+export async function getMessageReceipts(messageId: string) {
+  const db = getDb();
+  const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
+  if (!m) throw new Error('消息不存在');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
+  const account = accountRow(m.account_id);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  const receipts = m.wa_message_id
+    ? await provider.getReceipts?.(pa, conv.wa_chat_id, m.wa_message_id).catch(() => null)
+    : null;
+  return {
+    messageId: m.id,
+    status: m.status,
+    createdAt: m.created_at,
+    receipts: receipts ?? null,
+  };
+}
+
 const transcribing = new Set<string>();
 /** Voice message → transcript (+ translated transcript). */
 export async function transcribeMessage(messageId: string) {

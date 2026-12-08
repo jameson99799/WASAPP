@@ -79,7 +79,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [headerMenu, setHeaderMenu] = useState(false);
   const [details, setDetails] = useState<ConversationDetails | null>(null);
+  const [presence, setPresence] = useState<{ state: string; lastSeen: number | null; groupOnlineCount: number | null } | null>(
+    null,
+  );
   const [memberView, setMemberView] = useState<GroupParticipant | null>(null);
+  const [receiptView, setReceiptView] = useState<{ status: string; receipts: any } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
@@ -114,6 +118,27 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setReplyTo(null);
     setReactFor(null);
     setDetails(null);
+    setPresence(null);
+  }, [conversation.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+    const load = async () => {
+      try {
+        const value = await get<any>(`/conversations/${conversation.id}/presence`);
+        if (!cancelled) setPresence(value ?? null);
+      } catch {
+        /* presence is best effort */
+      }
+    };
+    void post(`/conversations/${conversation.id}/presence/subscribe`).catch(() => {});
+    void load();
+    timer = window.setInterval(load, 30_000);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearInterval(timer);
+    };
   }, [conversation.id]);
 
   useEffect(() => {
@@ -195,6 +220,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
       setForwardMsg(null);
       await onRefreshMessages();
       onToast('ok', `已转发给 ${target.contact.name}`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function loadReceipts(message: Message) {
+    try {
+      const data = await get<{ status: string; receipts: any }>(`/messages/${message.id}/receipts`);
+      setReceiptView({ status: data.status, receipts: data.receipts });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -560,6 +594,25 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const missingDraft = currentDraft && currentDraft !== 'contact' && !draftChoices.includes(currentDraft);
   const regionClock = region ? localTime(region.tz) : '';
   const participants: GroupParticipant[] = details?.participants ?? [];
+  const presenceText = (() => {
+    if (!presence) return '';
+    if (conversation.isGroup) {
+      return presence.groupOnlineCount ? `${presence.groupOnlineCount} 人在线` : '';
+    }
+    if (presence.state === 'composing') return '正在输入…';
+    if (presence.state === 'recording') return '正在录音…';
+    if (presence.state === 'available') return '在线';
+    if (presence.lastSeen) {
+      return `最后上线 ${new Date(presence.lastSeen).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })}`;
+    }
+    return '';
+  })();
   const participantName = (p: GroupParticipant) =>
     !/^[+\d\s()-]+$/.test(p.name) && p.name
       ? p.name
@@ -631,6 +684,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 <>
                   {' · '}
                   <span style={{ color: settings.timeColor }}>{region.name} {regionClock}</span>
+                </>
+              ) : null}
+              {presenceText ? (
+                <>
+                  {' · '}
+                  <span className="presence-text">{presenceText}</span>
                 </>
               ) : null}
             </span>
@@ -971,6 +1030,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 {region.name}当地时间 {localTime(region.tz)}
               </span>
             )}
+            {presenceText && <span className="wa-time">{presenceText}</span>}
             <div className="wa-actions">
               <button
                 onClick={async () => {
@@ -1172,6 +1232,41 @@ export function Chat({ conversation, messages, templates, conversations, setting
         })()}
       </Sheet>
 
+      <Sheet open={!!receiptView} title="送达 / 已读详情" onClose={() => setReceiptView(null)}>
+        {receiptView && (
+          <div className="form">
+            <div className="kv"><span>当前状态</span><strong>{receiptView.status}</strong></div>
+            {receiptView.receipts?.delivery?.length ? (
+              <>
+                <h4 className="tpl-cat">已送达</h4>
+                {receiptView.receipts.delivery.map((r: any) => (
+                  <div className="kv" key={`d-${r.participant}`}>
+                    <span>{formatPhone(r.participant) || r.participant}</span>
+                    <code>{new Date(Number(r.timestamp) * 1000).toLocaleString('zh-CN')}</code>
+                  </div>
+                ))}
+              </>
+            ) : null}
+            {receiptView.receipts?.read?.length ? (
+              <>
+                <h4 className="tpl-cat">已读</h4>
+                {receiptView.receipts.read.map((r: any) => (
+                  <div className="kv" key={`r-${r.participant}`}>
+                    <span>{formatPhone(r.participant) || r.participant}</span>
+                    <code>{new Date(Number(r.timestamp) * 1000).toLocaleString('zh-CN')}</code>
+                  </div>
+                ))}
+              </>
+            ) : null}
+            {!receiptView.receipts && (
+              <p className="muted">
+                当前 OpenWA 引擎只提供单条消息状态（sent / delivered / read），不提供每个成员的明细。
+              </p>
+            )}
+          </div>
+        )}
+      </Sheet>
+
       <Sheet open={headerMenu} title="会话操作" onClose={() => setHeaderMenu(false)}>
         <div className="menu-list">
           <button onClick={() => applyFlag({ muted: !conversation.muted })}>
@@ -1222,9 +1317,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
               {menuMsg.starred ? '取消收藏' : '收藏'}
             </button>
             {menuMsg.direction === 'out' && (
-              <button onClick={() => { setEditMsg(menuMsg); setEditText(menuMsg.text); setMenuMsg(null); }}>
-                编辑
-              </button>
+              <>
+                <button onClick={() => { setEditMsg(menuMsg); setEditText(menuMsg.text); setMenuMsg(null); }}>
+                  编辑
+                </button>
+                <button onClick={() => { void loadReceipts(menuMsg); setMenuMsg(null); }}>
+                  送达 / 已读详情
+                </button>
+              </>
             )}
             <button className="danger" onClick={() => { void deleteMsg(menuMsg); setMenuMsg(null); }}>删除</button>
           </div>

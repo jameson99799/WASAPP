@@ -29,6 +29,9 @@ export interface WhatsAppProvider {
   getContactLid?(account: ProviderAccount, phone: string): Promise<string | null>;
   getGroupInfo?(account: ProviderAccount, groupId: string): Promise<any>;
   getGroupPicture?(account: ProviderAccount, groupId: string): Promise<string | null>;
+  subscribePresence?(account: ProviderAccount, chatId: string): Promise<void>;
+  getPresence?(account: ProviderAccount, chatId: string): Promise<any>;
+  getReceipts?(account: ProviderAccount, chatId: string, messageId: string): Promise<any>;
   deleteMessage?(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean): Promise<void>;
   editMessage?(account: ProviderAccount, chatId: string, messageId: string, body: string): Promise<void>;
   forwardMessage?(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string): Promise<{ id?: string }>;

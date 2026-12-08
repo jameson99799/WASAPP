@@ -595,6 +595,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   border-radius: 999px; padding: 0 6px; margin-left: 6px;
   white-space: nowrap; vertical-align: middle;
 }
+.presence-text { color: #16a34a; font-size: 11px; }
 .media-inline-btn { display: block; border: none; padding: 0; margin: 4px 0; max-width: 260px; }
 .media-inline-host { display: block; max-width: 260px; }
 .media-pending { display: block; height: 2px; }

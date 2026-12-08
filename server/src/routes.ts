@@ -18,8 +18,10 @@ import {
   editMessageById,
   forwardMessageById,
   getConversationDetails,
+  getConversationPresence,
   getGlobalSyncJob,
   getMessageMedia,
+  getMessageReceipts,
   getSetting,
   getSyncJob,
   ingest,
@@ -29,6 +31,7 @@ import {
   listMessages,
   listSyncJobs,
   markConversationRead,
+  messageDto,
   reactToMessage,
   refreshAccountDirectory,
   refreshAccountStatus,
@@ -42,6 +45,7 @@ import {
   starMessageById,
   startFullConversationSync,
   startGlobalSync,
+  subscribeConversationPresence,
   syncAccountHistory,
   syncConversationHistory,
   toProviderAccount,
@@ -318,6 +322,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const body = (req.body ?? {}) as any;
       const state = ['typing', 'recording', 'paused'].includes(body.state) ? body.state : 'typing';
       return await sendTyping((req.params as any).id, state);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/presence/subscribe', async (req, reply) => {
+    try {
+      return await subscribeConversationPresence((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/conversations/:id/presence', async (req, reply) => {
+    try {
+      return (await getConversationPresence((req.params as any).id)) ?? null;
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/messages/:id/receipts', async (req, reply) => {
+    try {
+      return await getMessageReceipts((req.params as any).id);
     } catch (e) {
       return fail(reply, e);
     }
@@ -877,6 +905,29 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       if (got !== config.webhookSecret) return reply.code(401).send({ error: 'invalid webhook secret' });
     }
     const payload = req.body as any;
+    if (payload?.event === 'message.ack' || payload?.event === 'message.failed') {
+      const data = payload.data ?? {};
+      const waId = String(data.messageId ?? data.id ?? '');
+      const status = String(data.status ?? (payload.event === 'message.failed' ? 'failed' : 'delivered'));
+      const db = getDb();
+      let row = db
+        .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+        .get(accountId, waId) as any;
+      if (!row && waId) {
+        const short = waId.split('_').pop() ?? '';
+        if (short.length >= 5) {
+          row = db
+            .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ORDER BY created_at DESC LIMIT 1')
+            .get(accountId, `%${short}`) as any;
+        }
+      }
+      if (row) {
+        db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(status, row.id);
+        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
+        broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+      }
+      return { ok: true };
+    }
     if (payload?.event === 'chat.typing' || payload?.event === 'presence.update') {
       const data = payload.data ?? {};
       const raw = String(data.chatId ?? data.id ?? '');
@@ -890,7 +941,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           )
           .get(accountId, chatId.replace(/@.*$/, '')) as any);
       if (conv) {
-        broadcast({ type: 'chat.typing', conversationId: conv.id, state: String(data.state ?? data.presence ?? 'typing') });
+        broadcast({
+          type: 'presence',
+          conversationId: conv.id,
+          state: String(data.state ?? data.presence ?? 'typing'),
+          lastSeen: data.lastSeen ?? null,
+          groupOnlineCount: data.groupOnlineCount ?? null,
+        });
+        if (payload?.event === 'chat.typing') {
+          broadcast({ type: 'chat.typing', conversationId: conv.id, state: String(data.state ?? data.presence ?? 'typing') });
+        }
       }
       return { ok: true };
     }
@@ -926,7 +986,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.5.6',
+    version: '0.5.7',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

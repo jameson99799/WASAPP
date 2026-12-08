@@ -89,7 +89,7 @@ export async function registerWebhook(
   url: string,
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const events = ['message.received', 'message.sent', 'presence.update'];
+    const events = ['message.received', 'message.sent', 'message.ack', 'presence.update'];
     // Reuse the existing webhook instead of stacking duplicates; older versions registered
     // only message.received, so the event list must be updated in place.
     let existingId = '';
@@ -502,6 +502,42 @@ export const openWaProvider: WhatsAppProvider = {
       );
       const url = String(data?.url ?? '');
       return /^https?:\/\//i.test(url) ? url : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async subscribePresence(account: ProviderAccount, chatId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return;
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/presence/subscribe`, { chatId }).catch(() => {});
+  },
+
+  async getPresence(account: ProviderAccount, chatId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      return await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/presence/${encodeURIComponent(chatId)}`,
+        15_000,
+        1,
+      );
+    } catch {
+      return null;
+    }
+  },
+
+  async getReceipts(account: ProviderAccount, chatId: string, messageId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      return await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/receipts`,
+        20_000,
+        1,
+      );
     } catch {
       return null;
     }
