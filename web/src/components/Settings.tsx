@@ -60,6 +60,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [draftLangs, setDraftLangs] = useState<string[]>(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
   const [addLang, setAddLang] = useState('');
   const [notifyPermission, setNotifyPermission] = useState<string>('');
+  const [accessKeyForm, setAccessKeyForm] = useState('');
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -99,6 +100,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   useEffect(() => {
     setDraftLangs(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
   }, [settings.draftLangs]);
+
+  useEffect(() => {
+    setAccessKeyForm(settings.accessKey ?? '');
+  }, [settings.accessKey]);
 
   useEffect(() => {
     if (!asrForm.configId) {
@@ -350,6 +355,21 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       await put('/settings', { draftLangs });
       await onRefresh();
       onToast('ok', '草稿语言已保存');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveAccessKey() {
+    const key = accessKeyForm.trim();
+    if (key.length < 6) {
+      onToast('err', '访问密钥至少 6 位');
+      return;
+    }
+    try {
+      await put('/settings', { accessKey: key });
+      await onRefresh();
+      onToast('ok', '访问密钥已保存，新登录立即使用新密钥');
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -801,6 +821,54 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                 电脑浏览器/PWA 用系统通知；APK 用本地通知（首次会请求权限）。
                 浏览器通知要求 HTTPS（或 localhost），HTTP 地址无法弹出系统通知。
                 当前权限：{notifyPermission || '未知'}。
+              </p>
+            </div>
+
+            <div className="settings-card">
+              <div className="card-head">
+                <div className="card-title"><strong>手机端连接</strong></div>
+                <span className="badge-soft">APK / 远程</span>
+              </div>
+              <div className="kv">
+                <span>服务器地址</span>
+                <input className="input input-inline" readOnly value={settings.publicBaseUrl || window.location.origin} />
+                <button
+                  className="icon-btn"
+                  title="复制服务器地址"
+                  onClick={() => copyText(settings.publicBaseUrl || window.location.origin)}
+                >
+                  <IconCopy size={15} />
+                </button>
+              </div>
+              <div className="kv">
+                <span>当前访问密钥</span>
+                <code className="wrap-code">{settings.accessKey || '未设置'}</code>
+                <button className="icon-btn" title="复制访问密钥" onClick={() => copyText(settings.accessKey)}>
+                  <IconCopy size={15} />
+                </button>
+              </div>
+              <div className="kv">
+                <span>修改访问密钥</span>
+                <input
+                  className="input input-inline"
+                  value={accessKeyForm}
+                  onChange={(e) => setAccessKeyForm(e.target.value)}
+                  placeholder="至少 6 位"
+                />
+                <button className="btn-mini" onClick={saveAccessKey}>保存</button>
+              </div>
+              <button
+                className="btn btn-ghost btn-block"
+                onClick={() =>
+                  copyText(
+                    `服务器地址：${settings.publicBaseUrl || window.location.origin}\n访问密钥：${settings.accessKey}`,
+                  )
+                }
+              >
+                复制手机登录信息
+              </button>
+              <p className="field-hint">
+                手机 APK 首次打开时填这两个值。保存新密钥后，下一次登录立即使用新密钥；当前已登录的页面不会被强制退出。
               </p>
             </div>
 

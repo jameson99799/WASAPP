@@ -54,7 +54,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
             value={key}
             onChange={(e) => setKey(e.target.value)}
           />
-          <span className="field-hint">默认开发密钥：dev-key（在 server/.env 中修改）</span>
+          <span className="field-hint">可在电脑端 设置 → 偏好 → 手机端连接 查看或修改访问密钥</span>
         </label>
         <button type="button" className="link-btn" onClick={() => setShowServer((v) => !v)}>
           {showServer ? '隐藏服务器地址' : '服务器地址（APK / 远程访问时填写）'}

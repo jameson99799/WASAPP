@@ -563,7 +563,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         <button className="icon-btn accent" title="翻译本会话" disabled={action !== null} onClick={translateAll}>
           <IconSpark />
         </button>
-        <button className={`icon-btn ${conversation.pinned ? 'on' : ''}`} onClick={onPinToggle} title="置顶">
+        <button className={`icon-btn pin-toggle ${conversation.pinned ? 'on' : ''}`} onClick={onPinToggle} title="置顶">
           <IconPin />
         </button>
         <button className="icon-btn" title="更多" onClick={() => setHeaderMenu(true)}>
@@ -1099,6 +1099,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
             {conversation.archived ? '取消归档' : '归档'}
           </button>
           <button onClick={() => applyFlag({ unread: true })}>标为未读</button>
+          <button onClick={() => { setHeaderMenu(false); onPinToggle(); }}>
+            {conversation.pinned ? '取消置顶' : '置顶会话'}
+          </button>
           <button onClick={() => { setHeaderMenu(false); void translateAll(); }}>重试失败翻译</button>
           <button
             onClick={async () => {

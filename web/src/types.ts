@@ -119,6 +119,7 @@ export interface SettingsInfo {
   draftLangs: string[];
   timeColor: string;
   chatSyncLimit: number;
+  accessKey: string;
   publicBaseUrl: string;
 }
 

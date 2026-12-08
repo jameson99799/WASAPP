@@ -1,6 +1,6 @@
 ﻿import type { FastifyInstance, FastifyReply } from 'fastify';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, issueToken } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueToken } from './auth.js';
 import {
   accountPairingCode,
   accountQr,
@@ -676,13 +676,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       draftLangs,
       timeColor: getSetting('time_color', '#667781'),
       chatSyncLimit: Number(getSetting('chat_sync_limit', '500')) || 500,
+      accessKey: currentAccessKey(),
       publicBaseUrl: config.publicBaseUrl,
     };
   }
 
   app.get('/api/settings', async () => settingsPayload());
 
-  app.put('/api/settings', async (req) => {
+  app.put('/api/settings', async (req, reply) => {
     const body = (req.body ?? {}) as any;
     const db = getDb();
     if (typeof body.defaultLang === 'string' && body.defaultLang) {
@@ -722,6 +723,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (typeof body.chatSyncLimit === 'number' && Number.isFinite(body.chatSyncLimit)) {
       const limit = Math.max(1, Math.min(1000, Math.trunc(body.chatSyncLimit)));
       db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('chat_sync_limit', String(limit));
+    }
+    if (typeof body.accessKey === 'string') {
+      const key = body.accessKey.trim();
+      if (key.length < 6) return reply.code(400).send({ error: '访问密钥至少 6 位' });
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('access_key', key);
     }
     return settingsPayload();
   });
@@ -792,7 +798,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.4.1',
+    version: '0.4.2',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

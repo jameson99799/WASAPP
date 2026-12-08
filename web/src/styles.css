@@ -693,6 +693,34 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .wa-edit { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 6px; }
 .wa-edit summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 8px 0; }
 .wa-edit[open] summary { margin-bottom: 8px; }
+.wrap-code { word-break: break-all; white-space: normal; max-width: 220px; }
+
+@media (max-width: 560px) {
+  .chat-head { gap: 4px; padding: 8px; }
+  .chat-head .icon-btn { width: 32px; height: 32px; }
+  .chat-head .pill-lang, .chat-head .pin-toggle { display: none; }
+  .chat-identity { min-width: 0; flex: 1; }
+  .chat-title { min-width: 0; }
+  .chat-title strong, .chat-title .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-title strong { font-size: 14.5px; }
+  .chat-title .muted { font-size: 10.5px; }
+  .composer-row { gap: 4px; }
+  .composer-row .icon-btn { width: 31px; height: 31px; }
+  .lang-select { max-width: 72px; font-size: 10.5px; }
+  .composer-input { padding: 8px 9px; font-size: 14px; }
+  .settings-body { padding: 10px; }
+  .settings-card { border-radius: 14px; }
+  .kv { flex-wrap: wrap; }
+  .kv > .input-inline { flex: 1; min-width: 0; }
+  .kv code { max-width: 100%; }
+  .card-actions { width: 100%; justify-content: flex-end; }
+  .wa-actions { gap: 12px; }
+  .wa-actions button span { width: 42px; height: 42px; font-size: 17px; }
+  .wa-contact-hero h3 { font-size: 17px; }
+  .wa-media-grid { grid-template-columns: repeat(3, 1fr); }
+  .wa-media-grid .media-inline, .wa-media-grid .media-audio { height: 78px; }
+  .sheet-body { padding: 8px 12px 18px; }
+}
 
 
 /* ---------- toast ---------- */
