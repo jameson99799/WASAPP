@@ -1007,11 +1007,11 @@ export async function getMessageMedia(messageId: string) {
   // in baileys_stored_messages. Re-download and decrypt from there as a last resort.
   if (account.provider === 'openwa') {
     const shortId = String(m.wa_message_id).split('_').pop() || '';
-    const recovered = await recoverOpenwaMedia(String(pa.config.sessionId ?? ''), [
-      m.wa_message_id,
-      shortId,
-      m.wa_message_id.includes('@') ? String(m.wa_message_id).replace(/@.*$/, '') : '',
-    ]);
+    const recovered = await recoverOpenwaMedia(
+      String(pa.config.sessionId ?? ''),
+      [m.wa_message_id, shortId, m.wa_message_id.includes('@') ? String(m.wa_message_id).replace(/@.*$/, '') : ''],
+      m.created_at,
+    );
     if (recovered) {
       try {
         writeFileSync(cacheBin, recovered.bytes);

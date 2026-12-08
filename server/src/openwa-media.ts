@@ -363,7 +363,7 @@ async function downloadAndDecrypt(candidate: MediaCandidate): Promise<{ bytes: B
       Referer: 'https://web.whatsapp.com/',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
     },
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(12_000),
   });
   if (!res.ok) throw new Error(`WhatsApp 媒体地址返回 ${res.status}`);
   const encrypted = Buffer.from(await res.arrayBuffer());
@@ -380,6 +380,9 @@ async function downloadAndDecrypt(candidate: MediaCandidate): Promise<{ bytes: B
   return { bytes, contentType };
 }
 
+const recoveryFailures = new Map<string, number>();
+const RECOVERY_FAILURE_TTL = 10 * 60 * 1000;
+
 /**
  * Best-effort recovery of media OpenWA never stored. Returns null when the OpenWA database is
  * unreachable, the message was evicted, or WhatsApp’s media URL has expired.
@@ -387,16 +390,24 @@ async function downloadAndDecrypt(candidate: MediaCandidate): Promise<{ bytes: B
 export async function recoverOpenwaMedia(
   sessionId: string,
   messageIds: string[],
+  createdAt?: number,
 ): Promise<{ bytes: Buffer; contentType: string } | null> {
   if (!sessionId) return null;
+  // WhatsApp media links expire; retrying a week-old message only stalls the chat for seconds.
+  if (createdAt && Date.now() - createdAt > 7 * 86400000) return null;
+  const marker = messageIds[0] ?? '';
+  const failedAt = recoveryFailures.get(marker);
+  if (failedAt && Date.now() - failedAt < RECOVERY_FAILURE_TTL) return null;
   const lookup = loadStoredMessage(sessionId, messageIds.filter(Boolean));
   if (!lookup) {
     console.info(`[media-recover] no stored message for ${messageIds[0] ?? ''}`);
+    recoveryFailures.set(marker, Date.now());
     return null;
   }
   const candidate = findMedia(lookup.message?.message ?? lookup.message);
   if (!candidate) {
     console.info(`[media-recover] stored ${lookup.id} has no media content`);
+    recoveryFailures.set(marker, Date.now());
     return null;
   }
   try {
@@ -404,6 +415,7 @@ export async function recoverOpenwaMedia(
   } catch (error: any) {
     // Journal-friendly line: explains why a fallback recovery produced no bytes.
     console.warn(`[media-recover] ${candidate.kind} ${lookup.id}: ${error?.message ?? String(error)}`);
+    recoveryFailures.set(marker, Date.now());
     return null;
   }
 }

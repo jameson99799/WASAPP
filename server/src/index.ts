@@ -47,7 +47,13 @@ app.get('/ws', { websocket: true }, (socket, req) => {
 
 // Serve the built web app if present (same-origin production mode).
 if (fs.existsSync(config.webDist)) {
-  await app.register(fastifyStatic, { root: config.webDist, wildcard: true });
+  await app.register(fastifyStatic, {
+    root: config.webDist,
+    wildcard: true,
+    setHeaders: (res: any, filePath: string) => {
+      if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-store, max-age=0');
+    },
+  });
   app.setNotFoundHandler((req, reply) => {
     if ((req.raw.url ?? '').startsWith('/api/')) {
       return reply.code(404).send({ error: 'not found' });
