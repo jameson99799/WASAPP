@@ -97,7 +97,9 @@ export function connectAccount(id: string) {
     }
     if (row.provider === 'openwa' && result.sessionId && config.publicBaseUrl) {
       const { registerWebhook } = await import('./providers/openwa.js');
-      const url = `${config.publicBaseUrl}/api/webhooks/openwa/${id}${config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : ''}`;
+      const { webhookSecret } = await import('./auth.js');
+      const secret = webhookSecret();
+      const url = `${config.publicBaseUrl}/api/webhooks/openwa/${id}${secret ? `?secret=${encodeURIComponent(secret)}` : ''}`;
       const reg = await registerWebhook(pa, result.sessionId, url);
       if (!reg.ok) {
         // Not fatal: the user can add the webhook manually in the OpenWA dashboard.
@@ -379,14 +381,19 @@ export function ingest(
 ) {
   const db = getDb();
   const chatId = event.isGroup ? event.waChatId : canonicalChatId(accountId, event.waChatId);
+  const rawAt = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
+  // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.
+  const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
   if (event.waMessageId) {
     const dup = db
       .prepare('SELECT id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
       .get(accountId, event.waMessageId) as { id: string; created_at: number } | undefined;
     if (dup) {
       // Repair timestamps imported by older builds (they used "now" instead of the message time).
-      if (event.timestamp && Math.abs(dup.created_at - event.timestamp) > 60_000) {
-        db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(event.timestamp, dup.id);
+      // Use the normalized value — a seconds-based timestamp would look infinitely
+      // distant and would otherwise corrupt created_at back to the epoch.
+      if (at && Math.abs(dup.created_at - at) > 60_000) {
+        db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(at, dup.id);
       }
       return null;
     }
@@ -398,12 +405,12 @@ export function ingest(
       .get(accountId, chatId),
   );
   const conv = ensureConversation(accountId, chatId, event.contactName, event.isGroup);
-  if (!existed && !event.isGroup && /@lid$/i.test(event.waChatId)) {
+  // Dedupe rewrites/merges chat ids. During a silent (history) sync the sync loop
+  // keeps ingesting under the snapshot chat id, so canonicalizing mid-sync would
+  // split the conversation in two — only dedupe after live events.
+  if (!existed && !opts.silent && !event.isGroup && /@lid$/i.test(event.waChatId)) {
     scheduleDedupe(accountId);
   }
-  const rawAt = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
-  // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.
-  const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
 
   // History rows may arrive without an id; dedupe by conversation + text + time.
   if (!event.waMessageId) {
@@ -1515,10 +1522,10 @@ export async function getGroupRequests(conversationId: string) {
   return (await provider.getGroupRequests?.(pa, conv.wa_chat_id)) ?? [];
 }
 
-export async function groupRequestAction(conversationId: string, requestId: string, approve: boolean) {
+export async function groupRequestAction(conversationId: string, participantId: string, approve: boolean) {
   const { conv, provider, pa } = await providerContext(conversationId);
   if (!provider.groupRequestAction) throw new Error('该账号不支持进群审批');
-  return provider.groupRequestAction(pa, conv.wa_chat_id, requestId, approve);
+  return provider.groupRequestAction(pa, conv.wa_chat_id, participantId, approve);
 }
 
 export async function blockContact(conversationId: string, blocked: boolean) {
@@ -1585,7 +1592,25 @@ export async function updateProfile(accountId: string, input: { name?: string; s
   const provider = await providerFor(pa);
   if (typeof input.name === 'string') await provider.updateProfileName?.(pa, input.name);
   if (typeof input.status === 'string') await provider.updateProfileStatus?.(pa, input.status);
+  // Remember the last-set values so the profile form can be prefilled (OpenWA has
+  // no read-back endpoint for name/about).
+  const db = getDb();
+  const set = db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  );
+  if (typeof input.name === 'string' && input.name.trim()) set.run(`profile_name:${accountId}`, input.name.trim());
+  if (typeof input.status === 'string') set.run(`profile_status:${accountId}`, input.status);
   return { ok: true };
+}
+
+export function getStoredProfile(accountId: string) {
+  const db = getDb();
+  const rows = db
+    .prepare("SELECT key, value FROM settings WHERE key IN (?, ?)")
+    .all(`profile_name:${accountId}`, `profile_status:${accountId}`) as { key: string; value: string }[];
+  const name = rows.find((r) => r.key.startsWith('profile_name'))?.value ?? '';
+  const status = rows.find((r) => r.key.startsWith('profile_status'))?.value ?? '';
+  return { name, status };
 }
 
 export async function updateProfilePicture(accountId: string, media: { base64: string; mimetype: string }) {
@@ -2585,13 +2610,14 @@ export async function ensureWebhooks(): Promise<number> {
   const base = (getSetting('server_address', config.publicBaseUrl) || config.publicBaseUrl || '').replace(/\/+$/, '');
   if (!base) return 0;
   const { registerWebhook } = await import('./providers/openwa.js');
+  const { webhookSecret } = await import('./auth.js');
   let updated = 0;
   const rows = getDb().prepare("SELECT * FROM accounts WHERE provider = 'openwa'").all() as unknown as AccountRow[];
   for (const account of rows) {
     const pa = toProviderAccount(account);
     const sessionId = String(pa.config.sessionId ?? '');
     if (!sessionId) continue;
-    const secret = config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : '';
+    const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
     const result = await registerWebhook(pa, sessionId, `${base}/api/webhooks/openwa/${account.id}${secret}`).catch(
       () => ({ ok: false }),
     );

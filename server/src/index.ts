@@ -79,7 +79,7 @@ if (fs.existsSync(config.webDist)) {
 }
 
 await app.listen({ port: config.port, host: config.host });
-app.log.info(`WA 客服台 API ready: http://localhost:${config.port}  (access key: ${config.accessKey})`);
+app.log.info(`WA 客服台 API ready: http://localhost:${config.port}  (access key: ${(config.accessKey ?? '').slice(0, 3)}***)`);
 void ensureWebhooks()
   .then((n) => {
     if (n > 0) app.log.info(`webhooks refreshed for ${n} OpenWA account(s)`);

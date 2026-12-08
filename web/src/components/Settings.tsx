@@ -255,15 +255,24 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   }
 
   async function makeDefault(cfg: AiConfig) {
-    await patch(`/ai-configs/${cfg.id}`, { isDefault: true });
-    await onRefresh();
-    onToast('ok', `「${cfg.name}」设为默认`);
+    try {
+      await patch(`/ai-configs/${cfg.id}`, { isDefault: true });
+      await onRefresh();
+      onToast('ok', `「${cfg.name}」设为默认`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '设置默认失败');
+    }
   }
 
   async function removeAi(cfg: AiConfig) {
     if (!window.confirm(`删除 AI 配置「${cfg.name}」？`)) return;
-    await del(`/ai-configs/${cfg.id}`);
-    await onRefresh();
+    try {
+      await del(`/ai-configs/${cfg.id}`);
+      await onRefresh();
+      onToast('ok', 'AI 配置已删除');
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    }
   }
 
   async function saveAccount() {
@@ -546,8 +555,13 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
 
   async function removeAccount(acc: Account) {
     if (!window.confirm(`删除账号「${acc.name}」及其会话数据？`)) return;
-    await del(`/accounts/${acc.id}`);
-    await onRefresh();
+    try {
+      await del(`/accounts/${acc.id}`);
+      await onRefresh();
+      onToast('ok', '账号已删除');
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    }
   }
 
   async function updatePrefs(patchBody: Partial<SettingsInfo>) {

@@ -1,9 +1,9 @@
 ﻿import type { FastifyInstance, FastifyReply } from 'fastify';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueToken } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueToken, webhookSecret } from './auth.js';
 import {
   accountPairingCode,
   accountQr,
@@ -75,6 +75,7 @@ import {
   getStatusMedia,
   groupRequestAction,
   muteChannel,
+  getStoredProfile,
   sendProduct,
   sendStatusMedia,
   subscribeChannel,
@@ -157,10 +158,24 @@ function aiDto(row: AiConfigRow) {
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- auth ----------
+  // Brute-force guard for the access key: 5 failures per IP → 15-minute lockout.
+  const loginFails = new Map<string, { fails: number; until: number }>();
   app.post('/api/auth/login', async (req, reply) => {
+    const ip = req.ip ?? 'unknown';
+    const entry = loginFails.get(ip);
+    if (entry && entry.until > Date.now()) {
+      const wait = Math.ceil((entry.until - Date.now()) / 1000);
+      return reply.code(429).send({ error: `失败次数过多，请 ${wait} 秒后再试` });
+    }
     const body = (req.body ?? {}) as any;
     if (!checkAccessKey(String(body.key ?? ''))) {
+      const fails = (entry?.fails ?? 0) + 1;
+      loginFails.set(ip, { fails, until: fails >= 5 ? Date.now() + 15 * 60 * 1000 : 0 });
       return reply.code(401).send({ error: '访问密钥不正确' });
+    }
+    if (entry) loginFails.delete(ip);
+    if (loginFails.size > 1000) {
+      for (const [key, value] of loginFails) if (value.until < Date.now()) loginFails.delete(key);
     }
     return { token: issueToken() };
   });
@@ -241,9 +256,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.delete('/api/accounts/:id', async (req) => {
-    deleteAccount((req.params as any).id);
-    return { ok: true };
+  app.delete('/api/accounts/:id', async (req, reply) => {
+    try {
+      deleteAccount((req.params as any).id);
+      return { ok: true };
+    } catch (e) {
+      return fail(reply, e);
+    }
   });
 
   app.patch('/api/accounts/:id', async (req, reply) => {
@@ -964,44 +983,62 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/accounts/:id/webhook-url', async (req) => {
     const { id } = req.params as any;
     const base = getSetting('server_address', config.publicBaseUrl) || 'https://<你的域名>';
-    const secret = config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : '';
+    const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
     return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
   });
 
   // ---------- webhooks (public) ----------
+  const WEBHOOK_STATUS_ORDER = ['pending', 'sent', 'delivered', 'read', 'failed', 'deleted'];
+  function likeEscape(value: string): string {
+    return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  }
   app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
     const { accountId } = req.params as any;
     const account = accountRow(accountId);
     if (!account) return reply.code(404).send({ error: 'account not found' });
-    if (config.webhookSecret) {
-      const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
-      if (got !== config.webhookSecret) return reply.code(401).send({ error: 'invalid webhook secret' });
+    // Fail closed: an unauthenticated webhook would let anyone inject messages
+    // or rewrite read receipts, so no secret configured = reject everything.
+    const expectedSecret = webhookSecret();
+    if (!expectedSecret) {
+      return reply.code(503).send({ error: 'WEBHOOK_SECRET 未配置，webhook 已禁用' });
+    }
+    const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
+    const expected = Buffer.from(expectedSecret);
+    const provided = Buffer.from(got);
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      return reply.code(401).send({ error: 'invalid webhook secret' });
     }
     const payload = req.body as any;
     if (payload?.event === 'message.ack' || payload?.event === 'message.failed') {
       const data = payload.data ?? {};
       const waId = String(data.messageId ?? data.id ?? '');
-      const status = String(data.status ?? (payload.event === 'message.failed' ? 'failed' : 'delivered'));
+      const requested = String(data.status ?? (payload.event === 'message.failed' ? 'failed' : 'delivered'));
       const db = getDb();
       let row = db
         .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
         .get(accountId, waId) as any;
       if (!row && waId) {
-        const short = waId.split('_').pop() ?? '';
+        const short = likeEscape(waId.split('_').pop() ?? '');
         if (short.length >= 5) {
           row = db
-            .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ORDER BY created_at DESC LIMIT 1')
+            .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
             .get(accountId, `%${short}`) as any;
         }
       }
       if (row) {
-        db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(status, row.id);
-        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
-        broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+        // Receipts may only move forward (or to failed/deleted); a forged ack
+        // must not rewind a read message back to "sent".
+        const current = WEBHOOK_STATUS_ORDER.indexOf(String(row.status));
+        const next = WEBHOOK_STATUS_ORDER.indexOf(requested);
+        if (next >= 0 && (next > current || requested === 'failed' || requested === 'deleted')) {
+          db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(requested, row.id);
+          const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
+          broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+        }
       }
       return { ok: true };
     }
-    if (payload?.event === 'chat.typing' || payload?.event === 'presence.update') {
+    if (payload?.event === 'presence.update') {
       const data = payload.data ?? {};
       const raw = String(data.chatId ?? data.id ?? '');
       const chatId = raw.replace(/@s\.whatsapp\.net$/i, '@c.us');
@@ -1021,9 +1058,6 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           lastSeen: data.lastSeen ?? null,
           groupOnlineCount: data.groupOnlineCount ?? null,
         });
-        if (payload?.event === 'chat.typing') {
-          broadcast({ type: 'chat.typing', conversationId: conv.id, state: String(data.state ?? data.presence ?? 'typing') });
-        }
       }
       return { ok: true };
     }
@@ -1326,6 +1360,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.get('/api/profile', async (req) => getStoredProfile(String((req.query as any).accountId ?? '')));
+
   app.post('/api/conversations/:id/product', async (req, reply) => {
     try {
       return await sendProduct((req.params as any).id, String((req.body as any)?.productId ?? ''));
@@ -1344,9 +1380,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/conversations/:id/group/requests/:requestId', async (req, reply) => {
     try {
+      const participant = String((req.body as any)?.participant ?? (req.params as any).requestId ?? '');
       return await groupRequestAction(
         (req.params as any).id,
-        (req.params as any).requestId,
+        participant,
         Boolean((req.body as any)?.approve),
       );
     } catch (e) {
@@ -1393,10 +1430,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/messages/bulk', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      const items = Array.isArray(b.messages)
-        ? b.messages.map((m: any) => ({ chatId: String(m.chatId ?? ''), text: String(m.text ?? '') }))
-        : [];
-      return await sendBulk(String(b.accountId ?? ''), b.batchId ? String(b.batchId) : undefined, items);
+      const raw = Array.isArray(b.messages) ? b.messages : [];
+      if (raw.length === 0) return reply.code(400).send({ error: '没有要发送的消息' });
+      if (raw.length > 100) return reply.code(400).send({ error: '单次群发最多 100 个接收人' });
+      // OpenWA SendBulkMessageDto: { chatId, type, content: { text } }.
+      const messages = raw
+        .map((m: any) => ({ chatId: String(m.chatId ?? '').trim(), text: String(m.text ?? '') }))
+        .filter((m: any) => m.chatId && m.text)
+        .map((m: any) => ({ chatId: m.chatId, type: 'text', content: { text: m.text } }));
+      if (messages.length === 0) return reply.code(400).send({ error: '消息内容为空' });
+      return await sendBulk(String(b.accountId ?? ''), b.batchId ? String(b.batchId) : undefined, messages);
     } catch (e) {
       return fail(reply, e);
     }
@@ -1672,7 +1715,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.7.0',
+    version: '0.7.1',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

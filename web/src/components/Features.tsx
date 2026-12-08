@@ -14,7 +14,8 @@ type Tab = 'status' | 'channels' | 'catalog' | 'labels' | 'bulk' | 'profile';
 
 export function Features({ accounts, conversations, activeAccount, onToast }: Props) {
   const openwa = accounts.filter((a) => a.provider === 'openwa');
-  const accountId = activeAccount || openwa[0]?.id || '';
+  // Feature pages talk to OpenWA endpoints: never pass a Cloud/Mock account id.
+  const accountId = openwa.find((a) => a.id === activeAccount)?.id ?? openwa[0]?.id ?? '';
   const [tab, setTab] = useState<Tab>('status');
   const [statuses, setStatuses] = useState<any[]>([]);
   const [channels, setChannels] = useState<any[]>([]);
@@ -56,6 +57,10 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
         const data = await get<any[]>(`/labels?accountId=${encodeURIComponent(accountId)}`);
         setLabels(Array.isArray(data) ? data : []);
       }
+      if (tab === 'profile') {
+        const stored = await get<{ name: string; status: string }>(`/profile?accountId=${encodeURIComponent(accountId)}`);
+        setProfile({ name: stored?.name ?? '', status: stored?.status ?? '' });
+      }
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
@@ -87,9 +92,11 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
   }
 
   async function muteChannel(channel: any) {
+    const muted = Boolean(channel?.muted);
     try {
-      await post(`/channels/${encodeURIComponent(channel.id)}/mute`, { accountId, mute: true });
-      onToast('ok', '已静音频道');
+      await post(`/channels/${encodeURIComponent(channel.id)}/mute`, { accountId, mute: !muted });
+      onToast('ok', muted ? '已取消静音' : '已静音频道');
+      await load();
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -273,7 +280,17 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
 
   async function saveProfile() {
     try {
-      await put('/profile', { accountId, ...profile });
+      // Only send fields the user actually changed: OpenWA treats an empty name
+      // as a real value, and blind-saving would wipe the nickname.
+      const stored = await get<{ name: string; status: string }>(`/profile?accountId=${encodeURIComponent(accountId)}`);
+      const payload: Record<string, string> = { accountId };
+      if (profile.name.trim() && profile.name.trim() !== (stored?.name ?? '')) payload.name = profile.name.trim();
+      if (profile.status !== (stored?.status ?? '')) payload.status = profile.status;
+      if (Object.keys(payload).length === 1) {
+        onToast('ok', '资料没有变化');
+        return;
+      }
+      await put('/profile', payload);
       onToast('ok', '资料已更新');
     } catch (e: any) {
       onToast('err', e.message);
@@ -428,7 +445,7 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
                     <p className="muted">{channel.description || channel.id}</p>
                   </button>
                   <div className="row-actions">
-                    <button className="btn-mini" onClick={() => muteChannel(channel)}>静音</button>
+                    <button className="btn-mini" onClick={() => muteChannel(channel)}>{channel?.muted ? '取消静音' : '静音'}</button>
                     <button className="btn-mini danger" onClick={() => removeChannel(channel)}>删除</button>
                   </div>
                 </div>

@@ -832,9 +832,13 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function handleRequest(request: any, approve: boolean) {
+    const participant = String(request?.participantId ?? request?.participant ?? request?.id ?? '');
     try {
-      await post(`/conversations/${conversation.id}/group/requests/${encodeURIComponent(request.id)}`, { approve });
-      setJoinRequests((prev) => prev.filter((item) => item.id !== request.id));
+      await post(`/conversations/${conversation.id}/group/requests/${encodeURIComponent(participant)}`, {
+        approve,
+        participant,
+      });
+      setJoinRequests((prev) => prev.filter((item) => String(item?.participantId ?? item?.id) !== String(request.participantId ?? request.id)));
       onToast('ok', approve ? '已同意入群' : '已拒绝入群');
     } catch (e: any) {
       onToast('err', e.message);
@@ -1694,8 +1698,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
                   <div className="form">
                     <div className="wa-section-head"><span>待审批进群申请</span></div>
                     {joinRequests.map((request) => (
-                      <div className="kv" key={request.id}>
-                        <span>{request.name || formatPhone(String(request.number || request.id))}</span>
+                      <div className="kv" key={String(request?.participantId ?? request?.id)}>
+                        <span>{request?.name || formatPhone(String(request?.participantId ?? request?.id ?? ''))}</span>
                         <button className="btn-mini" onClick={() => handleRequest(request, true)}>同意</button>
                         <button className="btn-mini danger" onClick={() => handleRequest(request, false)}>拒绝</button>
                       </div>

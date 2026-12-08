@@ -101,7 +101,7 @@ export async function registerWebhook(
   url: string,
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const events = ['message.received', 'message.sent', 'message.ack', 'presence.update'];
+    const events = ['message.received', 'message.sent', 'message.ack', 'message.failed', 'presence.update'];
     // Reuse the existing webhook instead of stacking duplicates; older versions registered
     // only message.received, so the event list must be updated in place.
     let existingId = '';
@@ -651,13 +651,14 @@ export const openWaProvider: WhatsAppProvider = {
     }
   },
 
-  async groupRequestAction(account: ProviderAccount, groupId: string, requestId: string, approve: boolean) {
+  async groupRequestAction(account: ProviderAccount, groupId: string, participantId: string, approve: boolean) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
+    // OpenWA expects { participants: [participantJid] }; omitting it approves all.
     return postJson(
       account,
       `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}/membership-requests/${approve ? 'approve' : 'reject'}`,
-      { requestId },
+      participantId ? { participants: [participantId] } : {},
     );
   },
 
@@ -814,7 +815,14 @@ export const openWaProvider: WhatsAppProvider = {
   async sendStatusMedia(account: ProviderAccount, kind: 'image' | 'video' | 'voice', media: { base64: string; mimetype: string; caption?: string }) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-${kind}`, media);
+    // OpenWA SendImageStatusDto / SendVideoStatusDto / SendVoiceStatusDto wrap the
+    // media in a nested object; send-voice does not accept a caption.
+    const wrapper = kind === 'voice' ? 'audio' : kind;
+    const body: Record<string, unknown> = {
+      [wrapper]: { base64: media.base64, mimetype: media.mimetype },
+    };
+    if (kind !== 'voice' && media.caption) body.caption = media.caption;
+    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-${kind}`, body);
   },
 
   async deleteStatus(account: ProviderAccount, statusId: string) {

@@ -1,7 +1,66 @@
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { getDb } from './db.js';
 import type { AiConfigRow } from './types.js';
 import { LANG_NAMES } from './types.js';
+
+/** Rejects non-http(s) URLs and hosts that resolve to private/loopback/link-local addresses (SSRF guard). */
+export async function assertPublicHttpUrl(rawUrl: string): Promise<string> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error('URL 格式不正确');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('只支持 http/https 地址');
+  const host = u.hostname;
+  const literalIp = host.replace(/^\[|\]$/g, '');
+  if (!/^[0-9.]+$/.test(literalIp) && !literalIp.includes(':')) {
+    // hostname: resolve and check every address
+    const addrs = await lookup(host, { all: true, verbatim: true }).catch(() => {
+      throw new Error('无法解析该地址');
+    });
+    for (const a of addrs) assertNotPrivateIp(a.address);
+  } else {
+    assertNotPrivateIp(literalIp);
+  }
+  return rawUrl;
+}
+
+function assertNotPrivateIp(ip: string): void {
+  if (ip.includes(':')) {
+    const v6 = ip.toLowerCase();
+    if (
+      v6 === '::1' ||
+      v6 === '::' ||
+      v6.startsWith('fc') ||
+      v6.startsWith('fd') ||
+      v6.startsWith('fe80') ||
+      v6.startsWith('::ffff:127.') ||
+      v6.startsWith('::ffff:10.') ||
+      v6.startsWith('::ffff:192.168.')
+    ) {
+      throw new Error('不允许访问内网地址');
+    }
+    return;
+  }
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    throw new Error('不允许访问该地址');
+  }
+  const [a, b] = parts;
+  if (
+    a === 10 ||
+    a === 127 ||
+    a === 0 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  ) {
+    throw new Error('不允许访问内网地址');
+  }
+}
 
 export const DEFAULT_PROMPT = [
   'You are a professional translator working for a customer-service team.',
@@ -278,6 +337,7 @@ export async function streamTranslateText(
 export async function testConfig(cfg: AiConfigRow): Promise<{ ok: boolean; status?: number; latencyMs: number; sample?: string; error?: string }> {
   const started = Date.now();
   try {
+    await assertPublicHttpUrl(cfg.url);
     const res = await fetch(chatUrl(cfg.url), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
@@ -303,12 +363,14 @@ export async function testConfig(cfg: AiConfigRow): Promise<{ ok: boolean; statu
 }
 
 export async function listModels(input: { url: string; api_key: string }): Promise<string[]> {
+  await assertPublicHttpUrl(input.url);
   const res = await fetch(modelsUrl(input.url), {
     headers: { Authorization: `Bearer ${input.api_key}` },
     signal: AbortSignal.timeout(20_000),
   });
   const raw = await res.text();
-  if (!res.ok) throw new Error(`模型列表返回 ${res.status}：${raw.slice(0, 200)}`);
+  // Do not echo the upstream body: it could leak intranet responses.
+  if (!res.ok) throw new Error(`模型列表返回 ${res.status}`);
   const json = JSON.parse(raw);
   const items: any[] = json?.data ?? json?.models ?? [];
   return items.map((m) => m?.id ?? m?.name).filter((x: any) => typeof x === 'string');
