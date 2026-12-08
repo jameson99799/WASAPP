@@ -53,7 +53,7 @@ import {
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { providerFor } from './providers/index.js';
-import { listConfigs, listModels, testConfig, translateText } from './translation.js';
+import { listConfigs, listModels, streamTranslateText, testConfig, translateText } from './translation.js';
 import type { AiConfigRow, TemplateRow } from './types.js';
 import { config } from './config.js';
 
@@ -530,6 +530,43 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.post('/api/translate/stream', async (req, reply) => {
+    const body = (req.body ?? {}) as any;
+    if (!body.text?.trim() || !body.target) {
+      return reply.code(400).send({ error: '缺少原文或目标语言' });
+    }
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const send = (payload: unknown) => {
+      try {
+        reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        /* client closed */
+      }
+    };
+    try {
+      const result = await streamTranslateText(
+        {
+          text: String(body.text),
+          target: String(body.target),
+          configId: body.configId,
+          noCache: Boolean(body.noCache),
+        },
+        (partial) => send({ partial }),
+      );
+      send({ done: true, text: result.text, cached: result.cached });
+    } catch (e: any) {
+      send({ error: e?.message ?? '翻译失败', code: e?.code });
+    } finally {
+      reply.raw.end();
+    }
+  });
+
   // ---------- AI configs ----------
   app.get('/api/ai-configs', async () => listConfigs().map(aiDto));
 
@@ -867,7 +904,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.4.9',
+    version: '0.5.0',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

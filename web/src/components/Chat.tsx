@@ -1,9 +1,10 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { del, get, patch, post } from '../api';
+import { del, get, getApiBase, getToken, patch, post } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
 import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
+import { saveMedia } from '../mediaSave';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob } from './MediaInline';
@@ -278,13 +279,52 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!text.trim() || busy) return;
     setBusy('translate');
     setError('');
+    const target = draftTarget();
     try {
-      const res = await post<{ text: string }>('/translate', {
-        text,
-        target: draftTarget(),
-        noCache: Boolean(preview),
+      const res = await fetch(`${getApiBase()}/api/translate/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${getToken()}`,
+        },
+        body: JSON.stringify({ text, target, noCache: Boolean(preview) }),
       });
-      setPreview(res.text);
+      if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
+        // Older server: fall back to the non-streaming endpoint.
+        const fallback = await post<{ text: string }>('/translate', {
+          text,
+          target,
+          noCache: Boolean(preview),
+        });
+        setPreview(fallback.text);
+      } else {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalText = '';
+        let streamError = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            try {
+              const payload = JSON.parse(trimmed.slice(5).trim());
+              if (typeof payload.partial === 'string') setPreview(payload.partial);
+              if (payload.done && typeof payload.text === 'string') finalText = payload.text;
+              if (payload.error) streamError = String(payload.error);
+            } catch {
+              /* ignore keepalive */
+            }
+          }
+        }
+        if (streamError) throw new Error(streamError);
+        if (finalText) setPreview(finalText);
+      }
       if (preview) onToast('ok', '已重新翻译');
     } catch (e: any) {
       setError(e.message ?? '翻译失败');
@@ -379,6 +419,17 @@ export function Chat({ conversation, messages, templates, conversations, setting
 
   function closeMedia() {
     setMediaView(null);
+  }
+
+  async function saveView() {
+    if (!mediaView) return;
+    try {
+      const result = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
+      if (result === 'downloaded') onToast('ok', '已开始下载');
+      else if (result === 'shared') onToast('ok', '已打开保存/分享面板');
+    } catch (e: any) {
+      onToast('err', e.message ?? '保存失败');
+    }
   }
 
   async function transcribe(message: Message) {
@@ -1198,18 +1249,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
             ) : mediaView.type.startsWith('audio/') ? (
               <audio className="media-preview" src={mediaView.url} controls />
             ) : null}
-            {!mediaView.type.startsWith('image/') &&
-              !mediaView.type.startsWith('video/') &&
-              !mediaView.type.startsWith('audio/') && (
-                <a className="btn btn-primary btn-block" href={mediaView.url} download={mediaView.name}>
-                  下载文件
-                </a>
-              )}
-            {mediaView.type.startsWith('image/') && (
-              <a className="btn btn-ghost btn-block" href={mediaView.url} download={mediaView.name}>
-                下载图片
-              </a>
-            )}
+            <button className="btn btn-primary btn-block" onClick={saveView}>
+              {mediaView.type.startsWith('image/')
+                ? '保存图片'
+                : mediaView.type.startsWith('video/')
+                  ? '保存视频'
+                  : mediaView.type.startsWith('audio/')
+                    ? '保存语音'
+                    : '保存文件'}
+            </button>
           </div>
         )}
       </Sheet>
