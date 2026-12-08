@@ -281,24 +281,31 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setBusy('translate');
     setError('');
     const target = draftTarget();
-    try {
-      const res = await fetch(`${getApiBase()}/api/translate/stream`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${getToken()}`,
-        },
-        body: JSON.stringify({ text, target, noCache: Boolean(preview) }),
+    const fallback = async () => {
+      const result = await post<{ text: string }>('/translate', {
+        text,
+        target,
+        noCache: Boolean(preview),
       });
-      if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
-        // Older server: fall back to the non-streaming endpoint.
-        const fallback = await post<{ text: string }>('/translate', {
-          text,
-          target,
-          noCache: Boolean(preview),
-        });
-        setPreview(fallback.text);
-      } else {
+      setPreview(result.text);
+    };
+    try {
+      let streamed = false;
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 45_000);
+        const res = await fetch(`${getApiBase()}/api/translate/stream`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getToken()}`,
+          },
+          body: JSON.stringify({ text, target, noCache: Boolean(preview) }),
+          signal: controller.signal,
+        }).finally(() => window.clearTimeout(timer));
+        if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
+          throw new Error('stream unavailable');
+        }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -315,7 +322,10 @@ export function Chat({ conversation, messages, templates, conversations, setting
             if (!trimmed.startsWith('data:')) continue;
             try {
               const payload = JSON.parse(trimmed.slice(5).trim());
-              if (typeof payload.partial === 'string') setPreview(payload.partial);
+              if (typeof payload.partial === 'string') {
+                streamed = true;
+                setPreview(payload.partial);
+              }
               if (payload.done && typeof payload.text === 'string') finalText = payload.text;
               if (payload.error) streamError = String(payload.error);
             } catch {
@@ -324,7 +334,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
           }
         }
         if (streamError) throw new Error(streamError);
+        if (!streamed && !finalText) throw new Error('stream empty');
         if (finalText) setPreview(finalText);
+      } catch (streamError: any) {
+        // Android WebView / proxies can refuse or buffer SSE. Always fall back to the plain API.
+        if (streamed) throw streamError;
+        await fallback();
       }
       if (preview) onToast('ok', '已重新翻译');
     } catch (e: any) {
