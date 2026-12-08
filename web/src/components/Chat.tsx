@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { del, get, getApiBase, getToken, patch, post, put } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
@@ -8,6 +8,7 @@ import { saveMedia } from '../mediaSave';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob } from './MediaInline';
+import { MessageList } from './MessageList';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
   LangPill, Sheet, timeOf,
@@ -30,31 +31,12 @@ interface Props {
   onToast: (kind: 'ok' | 'err', text: string) => void;
 }
 
-function dayLabel(ts: number): string {
-  if (!ts) return '日期未知';
-  const d = new Date(ts);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) return '今天';
-  const yesterday = new Date(now.getTime() - 86400000);
-  if (d.toDateString() === yesterday.toDateString()) return '昨天';
-  const sameYear = d.getFullYear() === now.getFullYear();
-  return sameYear
-    ? `${d.getMonth() + 1}月${d.getDate()}日`
-    : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
-}
-
 interface SyncJobInfo {
   status: string;
   total: number;
   fetched: number;
   inserted?: number;
   error?: string;
-}
-
-function Ticks({ status }: { status: string }) {
-  if (status === 'read') return <span className="ticks read"><IconChecks size={14} /></span>;
-  if (status === 'delivered') return <span className="ticks"><IconChecks size={14} /></span>;
-  return <span className="ticks"><IconCheck size={14} /></span>;
 }
 
 export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast }: Props) {
@@ -115,6 +97,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const typingSentRef = useRef(false);
   const activeConvIdRef = useRef(conversation.id);
 
   useEffect(() => {
@@ -242,16 +225,45 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }, [conversation.id, conversation.isGroup]);
 
   useEffect(() => {
+    const convId = conversation.id;
+    const send = (state: 'typing' | 'paused') =>
+      void post(`/conversations/${convId}/typing`, { state }).catch(() => {});
     if (!text.trim()) {
-      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
+      // Empty state changes don't notify: only end the indicator when we had
+      // been typing (avoids a pointless "paused" on every chat open).
+      if (typingSentRef.current) {
+        send('paused');
+        typingSentRef.current = false;
+      }
       return;
     }
+    // WhatsApp's typing indicator expires after ~25s; a long message needs a
+    // heartbeat so the contact keeps seeing "typing…" until we stop.
     const timer = window.setTimeout(() => {
-      void post(`/conversations/${conversation.id}/typing`, { state: 'typing' }).catch(() => {});
+      send('typing');
+      typingSentRef.current = true;
     }, 1200);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const heartbeat = window.setInterval(() => {
+      if (!text.trim()) return;
+      send('typing');
+    }, 10_000);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(heartbeat);
+    };
   }, [text, conversation.id]);
+
+  // Leaving the chat (or the app) must end the typing indicator immediately,
+  // otherwise the contact sees "typing…" until the server-side timeout.
+  useEffect(() => {
+    const convId = conversation.id;
+    return () => {
+      if (typingSentRef.current) {
+        void post(`/conversations/${convId}/typing`, { state: 'paused' }).catch(() => {});
+        typingSentRef.current = false;
+      }
+    };
+  }, [conversation.id]);
 
   async function copyMessage(message: Message) {
     await navigator.clipboard.writeText(message.text).catch(() => {});
@@ -1020,6 +1032,30 @@ export function Chat({ conversation, messages, templates, conversations, setting
     return { participant, phone: phone ?? null, avatar, title, ids };
   };
 
+  /** Sender chip in a group bubble: open the member sheet, or a pseudo member
+   * for senders the participant list doesn't know. */
+  const openSender = (message: Message) => {
+    const info = senderInfo(message);
+    if (info.participant) {
+      setMemberView(info.participant);
+      return;
+    }
+    if (!info.phone && !info.avatar) return;
+    setMemberView({
+      id: `sender-${message.id}`,
+      waId: info.ids[0] ?? '',
+      lid: info.ids[0] ?? null,
+      lids: info.ids,
+      name: info.title,
+      pushName: message.senderName,
+      number: info.phone,
+      avatar: info.avatar,
+      isAdmin: false,
+      isSuperAdmin: false,
+      isMe: false,
+    });
+  };
+
   return (
     <section className="chat">
       <header className="chat-head">
@@ -1092,148 +1128,26 @@ export function Chat({ conversation, messages, templates, conversations, setting
       )}
 
       <div className="messages" ref={scrollRef}>
-        {messages.map((m, index) => {
-          const previous = messages[index - 1];
-          const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
-          return (
-            <Fragment key={m.id}>
-              {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
-              <div className={`msg-row ${m.direction}`}>
-                <div className="bubble">
-                  {conversation.isGroup && m.direction === 'in' && (() => {
-                    const info = senderInfo(m);
-                    return (
-                      <button
-                        className="sender-line"
-                        onClick={() => {
-                          if (info.participant) {
-                            setMemberView(info.participant);
-                            return;
-                          }
-                          if (!info.phone && !info.avatar) return;
-                          setMemberView({
-                            id: `sender-${m.id}`,
-                            waId: info.ids[0] ?? '',
-                            lid: info.ids[0] ?? null,
-                            lids: info.ids,
-                            name: info.title,
-                            pushName: m.senderName,
-                            number: info.phone,
-                            avatar: info.avatar,
-                            isAdmin: false,
-                            isSuperAdmin: false,
-                            isMe: false,
-                          });
-                        }}
-                      >
-                        <Avatar name={info.title} size={20} src={info.avatar} />
-                        <span>{info.title}</span>
-                      </button>
-                    );
-                  })()}
-                  <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, details?.senderPhones ?? {})} /></div>
-                  {m.type !== 'text' && m.waMessageId && (
-                    <MediaInline
-                      message={m}
-                      auto={
-                        (m.type === 'image' || m.type === 'sticker')
-                          ? settings.autoLoadImages
-                          : m.type === 'video'
-                            ? settings.autoLoadVideos
-                            : m.type === 'audio' || m.type === 'voice' || m.type === 'ptt'
-                              ? settings.autoLoadAudio
-                              : false
-                      }
-                      onOpen={() => openMedia(m)}
-                    />
-                  )}
-                  {(m.type === 'audio' || m.type === 'voice') && (
-                    <div className="voice-box">
-                      {m.transcript ? (
-                        <>
-                          <div className="voice-transcript">{m.transcript}</div>
-                          {m.transcriptTranslation && (
-                            <>
-                              <button
-                                className="trans-divider"
-                                title="点击重新转写并翻译"
-                                disabled={transcribing.includes(m.id)}
-                                onClick={() => transcribe(m)}
-                              />
-                              <div className="bubble-trans">
-                                <span className="trans-tag">译文</span>
-                                <span>{m.transcriptTranslation}</span>
-                              </div>
-                            </>
-                          )}
-                        </>
-                      ) : (
-                        <button
-                          className="media-btn"
-                          disabled={transcribing.includes(m.id)}
-                          onClick={() => transcribe(m)}
-                        >
-                          {transcribing.includes(m.id) ? '转写中…' : '语音转文字'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {m.translation && m.direction === 'in' && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
-                    <button
-                      className="trans-divider"
-                      title="点击重新翻译（忽略缓存）"
-                      disabled={translating.includes(m.id)}
-                      onClick={() => translateOne(m.id, true)}
-                    />
-                  )}
-                  {m.translation && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
-                    <div className="bubble-trans">
-                      <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
-                      <span><WhatsAppText text={m.translation} /></span>
-                    </div>
-                  )}
-                  {m.reaction && <div className="bubble-reaction">{m.reaction}</div>}
-                  <div className="bubble-meta">
-                    {!m.translation && (
-                      <button
-                        className="msg-trans"
-                        title="翻译这条消息"
-                        disabled={translating.includes(m.id)}
-                        onClick={() => translateOne(m.id)}
-                      >
-                        {translating.includes(m.id) ? '…' : '译'}
-                      </button>
-                    )}
-                    {m.starred && <span className="msg-star">★</span>}
-                    {m.waMessageId && (
-                      <>
-                        <button
-                          className="msg-act"
-                          title="回复"
-                          onClick={() => setReplyTo({ id: m.id, waMessageId: m.waMessageId!, text: m.text })}
-                        >
-                          ↩
-                        </button>
-                        <button className="msg-act" title="更多操作" onClick={() => setMenuMsg(m)}>
-                          ⋮
-                        </button>
-                      </>
-                    )}
-                    <span>{timeOf(m.createdAt)}</span>
-                    {m.direction === 'out' && <Ticks status={m.status} />}
-                  </div>
-                  {reactFor === m.id && (
-                    <div className="react-row">
-                      {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
-                        <button key={emoji} onClick={() => react(m.id, emoji)}>{emoji}</button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </Fragment>
-          );
-        })}
+        <MessageList
+          messages={messages}
+          isGroup={conversation.isGroup}
+          participants={participants}
+          senderPhones={details?.senderPhones ?? {}}
+          senderAvatars={details?.senderAvatars ?? {}}
+          autoImages={settings.autoLoadImages}
+          autoVideos={settings.autoLoadVideos}
+          autoAudio={settings.autoLoadAudio}
+          transcribing={transcribing}
+          translating={translating}
+          reactFor={reactFor}
+          onSenderClick={openSender}
+          onOpenMedia={openMedia}
+          onTranscribe={transcribe}
+          onTranslate={translateOne}
+          onReact={react}
+          onReply={(m) => setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text })}
+          onMenu={(m) => setMenuMsg(m)}
+        />
       </div>
 
       <footer className="composer">

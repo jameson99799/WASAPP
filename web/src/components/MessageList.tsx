@@ -1,0 +1,286 @@
+import { memo } from 'react';
+import type { Message, GroupParticipant } from '../types';
+import { digitsOf, formatMentions, senderTitle } from '../contact';
+import { WhatsAppText } from './format';
+import { Avatar, IconCheck, IconChecks, timeOf } from './ui';
+import { MediaInline } from './MediaInline';
+
+function dayLabel(ts: number): string {
+  if (!ts) return '日期未知';
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return '今天';
+  const yesterday = new Date(now.getTime() - 86400000);
+  if (d.toDateString() === yesterday.toDateString()) return '昨天';
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return sameYear
+    ? `${d.getMonth() + 1}月${d.getDate()}日`
+    : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+function Ticks({ status }: { status: string }) {
+  if (status === 'read') return <span className="ticks read"><IconChecks size={14} /></span>;
+  if (status === 'delivered') return <span className="ticks"><IconChecks size={14} /></span>;
+  return <span className="ticks"><IconCheck size={14} /></span>;
+}
+
+interface Props {
+  messages: Message[];
+  isGroup: boolean;
+  participants: GroupParticipant[];
+  senderPhones: Record<string, string>;
+  senderAvatars: Record<string, string>;
+  autoImages: boolean;
+  autoVideos: boolean;
+  autoAudio: boolean;
+  transcribing: string[];
+  translating: string[];
+  reactFor: string | null;
+  onSenderClick: (message: Message) => void;
+  onOpenMedia: (message: Message) => void;
+  onTranscribe: (message: Message) => void;
+  onTranslate: (id: string, noCache: boolean) => void;
+  onReact: (id: string, emoji: string) => void;
+  onReply: (message: Message) => void;
+  onMenu: (message: Message) => void;
+}
+
+const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+interface RowProps {
+  message: Message;
+  previous: Message | undefined;
+  isGroup: boolean;
+  participants: GroupParticipant[];
+  senderPhones: Record<string, string>;
+  senderAvatars: Record<string, string>;
+  auto: boolean;
+  transcribing: boolean;
+  translating: boolean;
+  reacting: boolean;
+  onSenderClick: Props['onSenderClick'];
+  onOpenMedia: Props['onOpenMedia'];
+  onTranscribe: Props['onTranscribe'];
+  onTranslate: Props['onTranslate'];
+  onReact: Props['onReact'];
+  onReply: Props['onReply'];
+  onMenu: Props['onMenu'];
+}
+
+/**
+ * One chat bubble. Memoized on object identity: appending a message re-renders
+ * only the new row, so typing in the composer no longer re-renders 800 bubbles.
+ */
+const MessageRow = memo(function MessageRow({
+  message: m,
+  previous,
+  isGroup,
+  participants,
+  senderPhones,
+  senderAvatars,
+  auto,
+  transcribing,
+  translating,
+  reacting,
+  onSenderClick,
+  onOpenMedia,
+  onTranscribe,
+  onTranslate,
+  onReact,
+  onReply,
+  onMenu,
+}: RowProps) {
+  const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
+
+  const ids = Array.from(
+    new Set([m.senderPhone, m.senderId].map((value) => digitsOf(value)).filter(Boolean)),
+  );
+  const participant = (() => {
+    if (ids.length === 0) {
+      const name = String(m.senderName ?? '').trim();
+      return name ? participants.find((p) => p.name === name || p.pushName === name) ?? null : null;
+    }
+    return (
+      participants.find((p) =>
+        ids.some(
+          (id) =>
+            (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
+            (p.lid && digitsOf(p.lid) === id) ||
+            (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
+            (p.waId && digitsOf(p.waId) === id),
+        ),
+      ) ?? null
+    );
+  })();
+  const phone =
+    participant?.number ||
+    (ids.map((id) => senderPhones?.[id]).find(Boolean) as string | undefined) ||
+    m.senderPhone;
+  const avatar =
+    participant?.avatar ||
+    (ids.map((id) => senderAvatars?.[id]).find(Boolean) as string | undefined) ||
+    null;
+  const senderTitleText = senderTitle({ ...m, senderPhone: phone ?? null }, participants);
+
+  return (
+    <>
+      {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
+      <div className={`msg-row ${m.direction}`}>
+        <div className="bubble">
+          {isGroup && m.direction === 'in' && (
+            <button
+              className="sender-line"
+              onClick={() => {
+                if (participant) {
+                  onSenderClick(m);
+                  return;
+                }
+                if (!phone && !avatar) return;
+                onSenderClick(m);
+              }}
+            >
+              <Avatar name={senderTitleText} size={20} src={avatar} />
+              <span>{senderTitleText}</span>
+            </button>
+          )}
+          <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
+          {m.type !== 'text' && m.waMessageId && <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />}
+          {(m.type === 'audio' || m.type === 'voice') && (
+            <div className="voice-box">
+              {m.transcript ? (
+                <>
+                  <div className="voice-transcript">{m.transcript}</div>
+                  {m.transcriptTranslation && (
+                    <>
+                      <button
+                        className="trans-divider"
+                        title="点击重新转写并翻译"
+                        disabled={transcribing}
+                        onClick={() => onTranscribe(m)}
+                      />
+                      <div className="bubble-trans">
+                        <span className="trans-tag">译文</span>
+                        <span>{m.transcriptTranslation}</span>
+                      </div>
+                    </>
+                  )}
+                </>
+              ) : (
+                <button className="media-btn" disabled={transcribing} onClick={() => onTranscribe(m)}>
+                  {transcribing ? '转写中…' : '语音转文字'}
+                </button>
+              )}
+            </div>
+          )}
+          {m.translation && m.direction === 'in' && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
+            <button
+              className="trans-divider"
+              title="点击重新翻译（忽略缓存）"
+              disabled={translating}
+              onClick={() => onTranslate(m.id, true)}
+            />
+          )}
+          {m.translation && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
+            <div className="bubble-trans">
+              <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
+              <span><WhatsAppText text={m.translation} /></span>
+            </div>
+          )}
+          {m.reaction && <div className="bubble-reaction">{m.reaction}</div>}
+          <div className="bubble-meta">
+            {!m.translation && (
+              <button
+                className="msg-trans"
+                title="翻译这条消息"
+                disabled={translating}
+                onClick={() => onTranslate(m.id, false)}
+              >
+                {translating ? '…' : '译'}
+              </button>
+            )}
+            {m.starred && <span className="msg-star">★</span>}
+            {m.waMessageId && (
+              <>
+                <button className="msg-act" title="回复" onClick={() => onReply(m)}>
+                  ↩
+                </button>
+                <button className="msg-act" title="更多操作" onClick={() => onMenu(m)}>
+                  ⋮
+                </button>
+              </>
+            )}
+            <span>{timeOf(m.createdAt)}</span>
+            {m.direction === 'out' && <Ticks status={m.status} />}
+          </div>
+          {reacting && (
+            <div className="react-row">
+              {EMOJIS.map((emoji) => (
+                <button key={emoji} onClick={() => onReact(m.id, emoji)}>{emoji}</button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+});
+
+function MessageListImpl({
+  messages,
+  isGroup,
+  participants,
+  senderPhones,
+  senderAvatars,
+  autoImages,
+  autoVideos,
+  autoAudio,
+  transcribing,
+  translating,
+  reactFor,
+  onSenderClick,
+  onOpenMedia,
+  onTranscribe,
+  onTranslate,
+  onReact,
+  onReply,
+  onMenu,
+}: Props) {
+  return (
+    <>
+      {messages.map((m, index) => {
+        const auto =
+          m.type === 'image' || m.type === 'sticker'
+            ? autoImages
+            : m.type === 'video'
+              ? autoVideos
+              : m.type === 'audio' || m.type === 'voice' || m.type === 'ptt'
+                ? autoAudio
+                : false;
+        return (
+          <MessageRow
+            key={m.id}
+            message={m}
+            previous={messages[index - 1]}
+            isGroup={isGroup}
+            participants={participants}
+            senderPhones={senderPhones}
+            senderAvatars={senderAvatars}
+            auto={auto}
+            transcribing={transcribing.includes(m.id)}
+            translating={translating.includes(m.id)}
+            reacting={reactFor === m.id}
+            onSenderClick={onSenderClick}
+            onOpenMedia={onOpenMedia}
+            onTranscribe={onTranscribe}
+            onTranslate={onTranslate}
+            onReact={onReact}
+            onReply={onReply}
+            onMenu={onMenu}
+          />
+        );
+      })}
+    </>
+  );
+}
+
+export const MessageList = memo(MessageListImpl);
