@@ -62,6 +62,7 @@ export default function App() {
     return Number.isFinite(saved) && saved >= 300 ? Math.min(saved, 620) : 384;
   });
   const activeRef = useRef<Conversation | null>(null);
+  const openRequestRef = useRef(0);
   const conversationsRef = useRef<Conversation[]>([]);
   const messagesRef = useRef<Message[]>([]);
   const messagesCache = useRef<Map<string, Message[]>>(new Map());
@@ -318,16 +319,18 @@ export default function App() {
   }, [token]);
 
   async function openConversation(conv: Conversation) {
+    const requestId = ++openRequestRef.current;
     setActiveConv(conv);
     setTab('chats');
     const cached = messagesCache.current.get(conv.id);
     setMessages(cached ?? []);
     try {
       const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
+      if (requestId !== openRequestRef.current) return;
       messagesCache.current.set(conv.id, list);
       setMessages(list);
     } catch (e: any) {
-      showToast('err', e.message);
+      if (requestId === openRequestRef.current) showToast('err', e.message);
     }
     void post(`/conversations/${conv.id}/read`).catch(() => {});
     if (conv.unread > 0) void refreshConversations().catch(() => {});

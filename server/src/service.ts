@@ -349,12 +349,36 @@ function scheduleAutoSync(conversationId: string): void {
   }, 1500);
 }
 
+function canonicalChatId(accountId: string, input: string): string {
+  let id = String(input ?? '').trim();
+  if (!id) return id;
+  id = id.replace(/@s\.whatsapp\.net$/i, '@c.us');
+  if (/@g\.us$/i.test(id)) return id;
+  const digits = id.replace(/@.*$/, '').replace(/\D/g, '');
+  if (!digits) return id;
+  if (/@lid$/i.test(id) || digits.length >= 14) {
+    const phone = lookupLidPhone(digits);
+    if (phone) return `${phone}@c.us`;
+    try {
+      const known = getDb()
+        .prepare('SELECT wa_id FROM contacts WHERE account_id = ? AND lid = ? LIMIT 1')
+        .get(accountId, digits) as { wa_id?: string } | undefined;
+      const knownDigits = String(known?.wa_id ?? '').replace(/\D/g, '');
+      if (knownDigits && knownDigits.length < 14) return `${knownDigits}@c.us`;
+    } catch {
+      /* ignore */
+    }
+  }
+  return id;
+}
+
 export function ingest(
   accountId: string,
   event: IncomingEvent,
   opts: { silent?: boolean; translate?: boolean } = {},
 ) {
   const db = getDb();
+  const chatId = event.isGroup ? event.waChatId : canonicalChatId(accountId, event.waChatId);
   if (event.waMessageId) {
     const dup = db
       .prepare('SELECT id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
@@ -371,9 +395,9 @@ export function ingest(
   const existed = Boolean(
     db
       .prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
-      .get(accountId, event.waChatId),
+      .get(accountId, chatId),
   );
-  const conv = ensureConversation(accountId, event.waChatId, event.contactName, event.isGroup);
+  const conv = ensureConversation(accountId, chatId, event.contactName, event.isGroup);
   if (!existed && !event.isGroup && /@lid$/i.test(event.waChatId)) {
     scheduleDedupe(accountId);
   }
@@ -399,7 +423,7 @@ export function ingest(
     conv.id,
     accountId,
     event.waMessageId ?? null,
-    event.waChatId,
+    chatId,
     direction,
     eventType,
     event.text,
@@ -1592,7 +1616,7 @@ export function scheduleDedupe(accountId: string): void {
     setTimeout(() => {
       dedupeTimers.delete(accountId);
       void dedupeAccountConversations(accountId).catch(() => {});
-    }, 2500),
+    }, 700),
   );
 }
 
