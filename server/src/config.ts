@@ -30,6 +30,7 @@ export const config = {
   accessKey: process.env.ACCESS_KEY ?? 'dev-key',
   tokenSecret: process.env.TOKEN_SECRET ?? 'wa-crm-local-secret-change-me',
   dataDir,
+  openwaDbPath: process.env.OPENWA_DB_PATH ?? '',
   publicBaseUrl: (process.env.PUBLIC_BASE_URL ?? '').replace(/\/+$/, ''),
   webhookSecret: process.env.WEBHOOK_SECRET ?? '',
   webDist: path.resolve(process.cwd(), '..', 'web', 'dist'),

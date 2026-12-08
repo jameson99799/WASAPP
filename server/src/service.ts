@@ -3,6 +3,7 @@ import { providerFor, type ProviderAccount } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
+import { recoverOpenwaMedia } from './openwa-media.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
@@ -820,8 +821,9 @@ export async function getMessageMedia(messageId: string) {
   ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
 
   let last: { status: number; contentType: string; bytes: ArrayBuffer; detail?: string } | null = null;
+  const pa = toProviderAccount(account);
   for (const chatId of candidates) {
-    const result = await provider.getMedia(toProviderAccount(account), chatId, m.wa_message_id);
+    const result = await provider.getMedia(pa, chatId, m.wa_message_id);
     if (result.status === 200) {
       try {
         writeFileSync(cacheBin, Buffer.from(result.bytes));
@@ -839,6 +841,35 @@ export async function getMessageMedia(messageId: string) {
     }
     last = { ...result, detail };
   }
+
+  // OpenWA stores no bytes for history media, but Baileys kept the raw message (URL + mediaKey)
+  // in baileys_stored_messages. Re-download and decrypt from there as a last resort.
+  if (account.provider === 'openwa') {
+    const shortId = String(m.wa_message_id).split('_').pop() || '';
+    const recovered = await recoverOpenwaMedia(String(pa.config.sessionId ?? ''), [
+      m.wa_message_id,
+      shortId,
+      m.wa_message_id.includes('@') ? String(m.wa_message_id).replace(/@.*$/, '') : '',
+    ]);
+    if (recovered) {
+      try {
+        writeFileSync(cacheBin, recovered.bytes);
+        writeFileSync(cacheMeta, JSON.stringify({ contentType: recovered.contentType, at: Date.now() }));
+      } catch {
+        /* cache is best effort */
+      }
+      return {
+        status: 200,
+        contentType: recovered.contentType,
+        bytes: recovered.bytes.buffer.slice(
+          recovered.bytes.byteOffset,
+          recovered.bytes.byteOffset + recovered.bytes.byteLength,
+        ) as ArrayBuffer,
+        detail: 'openwa-store',
+      };
+    }
+  }
+
   return last ?? { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0), detail: '' };
 }
 

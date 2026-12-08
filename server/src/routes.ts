@@ -368,7 +368,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           detail:
             detail ||
             (result.status === 404
-              ? 'OpenWA 没有这条消息的媒体副本。历史同步的消息通常不含媒体；请在 OpenWA 的 .env 开启 CHAT_MEDIA_ARCHIVE_ENABLED=true 并重启，之后新收到的图片/视频/语音会自动保存。'
+              ? 'OpenWA 没有这条消息的媒体副本，且无法从 OpenWA 原始消息重新下载（媒体链接可能已过期或原始消息已被清理）。请在 OpenWA 的 .env 开启 CHAT_MEDIA_ARCHIVE_ENABLED=true 并重启，之后新收到的图片/视频/语音会自动保存。'
               : 'OpenWA 返回错误，请检查账号连接状态。'),
         });
       }
@@ -719,7 +719,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.4',
+    version: '0.3.5',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
