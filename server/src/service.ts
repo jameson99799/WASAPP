@@ -2607,7 +2607,9 @@ export function resetAllSyncStatuses(): number {
 
 /** Re-registers webhooks so own sends from WhatsApp Web arrive as `message.sent`. */
 export async function ensureWebhooks(): Promise<number> {
-  const base = (getSetting('server_address', config.publicBaseUrl) || config.publicBaseUrl || '').replace(/\/+$/, '');
+  const stored = getSetting('server_address', config.publicBaseUrl);
+  const loopback = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(stored);
+  const base = (loopback && config.publicBaseUrl ? config.publicBaseUrl : stored || config.publicBaseUrl || '').replace(/\/+$/, '');
   if (!base) return 0;
   const { registerWebhook } = await import('./providers/openwa.js');
   const { webhookSecret } = await import('./auth.js');

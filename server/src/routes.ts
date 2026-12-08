@@ -180,10 +180,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { token: issueToken() };
   });
 
-  app.get('/api/public-config', async () => ({
-    serverAddress: getSetting('server_address', config.publicBaseUrl || 'http://43.159.129.164:18787'),
-    appName: 'WA 客服台',
-  }));
+  app.get('/api/public-config', async () => {
+    const stored = getSetting('server_address', config.publicBaseUrl);
+    // A loopback address saved in settings is only valid on the server itself;
+    // handing it to phones/browsers makes them connect to their own localhost.
+    const loopback = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(stored);
+    const serverAddress = loopback && config.publicBaseUrl ? config.publicBaseUrl : stored;
+    return {
+      serverAddress,
+      appName: 'WA 客服台',
+    };
+  });
 
   app.get('/api/me', async () => ({ ok: true }));
 
@@ -1715,7 +1722,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.7.1',
+    version: '0.7.2',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
