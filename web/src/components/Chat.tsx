@@ -441,7 +441,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!mediaView) return;
     try {
       const result = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
-      if (result === 'downloaded') onToast('ok', '已开始下载');
+      if (result === 'saved') onToast('ok', '已保存到手机“下载”目录');
+      else if (result === 'downloaded') onToast('ok', '已开始下载');
       else if (result === 'shared') onToast('ok', '已打开保存/分享面板');
     } catch (e: any) {
       onToast('err', e.message ?? '保存失败');

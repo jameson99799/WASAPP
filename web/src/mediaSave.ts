@@ -1,3 +1,11 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+interface SaveMediaPlugin {
+  save(options: { base64: string; filename: string; mime: string }): Promise<{ path: string; uri: string }>;
+}
+
+const nativeSave = registerPlugin<SaveMediaPlugin>('SaveMedia');
+
 const MIME_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -39,21 +47,26 @@ export async function saveMedia(
   url: string,
   name: string,
   mime: string,
-): Promise<'shared' | 'downloaded' | 'cancelled'> {
+): Promise<'saved' | 'shared' | 'downloaded' | 'cancelled'> {
   const res = await fetch(url);
   if (!res.ok) throw new Error('文件读取失败');
   const blob = await res.blob();
   const type = mime || blob.type || 'application/octet-stream';
   const filename = safeName(name, type);
 
-  try {
-    const { Capacitor } = await import('@capacitor/core');
-    if (Capacitor.isNativePlatform()) {
+  if (Capacitor.isNativePlatform()) {
+    const base64 = await blobToBase64(blob);
+    try {
+      await nativeSave.save({ base64, filename, mime: type });
+      return 'saved';
+    } catch {
+      // Older APK without the native plugin: fall through to the share sheet.
+    }
+    try {
       const [{ Filesystem, Directory }, { Share }] = await Promise.all([
         import('@capacitor/filesystem'),
         import('@capacitor/share'),
       ]);
-      const base64 = await blobToBase64(blob);
       const path = `downloads/${Date.now()}-${filename}`;
       const written = await Filesystem.writeFile({
         path,
@@ -63,15 +76,13 @@ export async function saveMedia(
       });
       await Share.share({
         title: filename,
-        text: filename,
-        url: written.uri,
+        files: [written.uri],
         dialogTitle: '保存或分享文件',
       });
       return 'shared';
+    } catch (error: any) {
+      if (/cancel/i.test(String(error?.message ?? ''))) return 'cancelled';
     }
-  } catch (error: any) {
-    if (/cancel/i.test(String(error?.message ?? ''))) return 'cancelled';
-    // fall back to the browser path below
   }
 
   const file = new File([blob], filename, { type });
