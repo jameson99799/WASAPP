@@ -11,6 +11,7 @@ import { Templates } from './components/Templates';
 import { Features } from './components/Features';
 import { Contacts } from './components/Contacts';
 import type { ContactListItem } from './types';
+import { clearMediaCache } from './components/MediaInline';
 import { Avatar, IconBook, IconChat, IconSettings, IconSpark } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
@@ -67,6 +68,8 @@ export default function App() {
   const conversationsRef = useRef<Conversation[]>([]);
   const messagesRef = useRef<Message[]>([]);
   const messagesCache = useRef<Map<string, Message[]>>(new Map());
+  const listRequestRef = useRef(0);
+  const listRefreshTimer = useRef<number | null>(null);
   const accountRef = useRef('');
   const toastTimer = useRef<number | null>(null);
 
@@ -78,7 +81,11 @@ export default function App() {
 
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
+    const requestId = ++listRequestRef.current;
     const list = await get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`);
+    // Discard stale responses: with WS events, polling and manual refreshes all
+    // calling in, an older response must never overwrite a newer list.
+    if (requestId !== listRequestRef.current) return list;
     setConversations(list);
     const current = activeRef.current;
     if (current) {
@@ -90,9 +97,11 @@ export default function App() {
         const listLast = exact.lastMessage?.createdAt ?? 0;
         const chatLast = messagesRef.current[messagesRef.current.length - 1]?.createdAt ?? 0;
         if (listLast > chatLast) {
+          const fetchId = openRequestRef.current;
           void get<Message[]>(`/conversations/${exact.id}/messages?limit=800`)
             .then((messages) => {
-              messagesCache.current.set(exact.id, messages);
+              if (openRequestRef.current !== fetchId) return;
+              cacheMessages(exact.id, messages);
               setMessages(messages);
             })
             .catch(() => {});
@@ -108,10 +117,12 @@ export default function App() {
               c.contact.waId === current.contact.waId),
         );
         if (twin) {
+          const fetchId = openRequestRef.current;
           setActiveConv(twin);
           void get<Message[]>(`/conversations/${twin.id}/messages?limit=800`)
             .then((messages) => {
-              messagesCache.current.set(twin.id, messages);
+              if (openRequestRef.current !== fetchId) return;
+              cacheMessages(twin.id, messages);
               setMessages(messages);
             })
             .catch(() => {});
@@ -123,13 +134,37 @@ export default function App() {
     return list;
   }, []);
 
+  /** Bounded per-conversation cache: keep the newest 800, evict whole
+   * conversations LRU-style past 50 so a night of messages can't grow it. */
+  const cacheMessages = useCallback((id: string, list: Message[]) => {
+    const trimmed = list.length > 800 ? list.slice(-800) : list;
+    const cache = messagesCache.current;
+    cache.delete(id);
+    cache.set(id, trimmed);
+    while (cache.size > 50) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
+
+  /** WS bursts (typing storms, sync progress) must not fire a full list reload
+   * per event — trailing-debounce them into one request per 400ms window. */
+  const debouncedRefreshList = useCallback(() => {
+    if (listRefreshTimer.current) window.clearTimeout(listRefreshTimer.current);
+    listRefreshTimer.current = window.setTimeout(() => {
+      listRefreshTimer.current = null;
+      void refreshConversations().catch(() => {});
+    }, 400);
+  }, [refreshConversations]);
+
   const refreshActiveMessages = useCallback(async () => {
     const conv = activeRef.current;
     if (!conv) return;
     const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
-    messagesCache.current.set(conv.id, list);
+    cacheMessages(conv.id, list);
     setMessages(list);
-  }, []);
+  }, [cacheMessages]);
 
   const refreshAll = useCallback(async () => {
     const filter = accountRef.current;
@@ -173,7 +208,12 @@ export default function App() {
           const merged = Array.from(map.values()).sort(
             (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
           );
-          messagesCache.current.set(activeConv.id, merged);
+          // Bail out when nothing changed: re-sorting identical content still
+          // produces a new array reference and re-renders 800 bubbles.
+          if (merged.length === prev.length && merged[merged.length - 1]?.id === prev[prev.length - 1]?.id) {
+            return prev;
+          }
+          cacheMessages(activeConv.id, merged);
           return merged;
         });
       } catch {
@@ -195,6 +235,9 @@ export default function App() {
     const onUnauthorized = () => {
       setTokenState('');
       setActiveConv(null);
+      setMessages([]);
+      messagesCache.current.clear();
+      clearMediaCache();
     };
     window.addEventListener('wa:unauthorized', onUnauthorized);
     return () => window.removeEventListener('wa:unauthorized', onUnauthorized);
@@ -234,10 +277,16 @@ export default function App() {
     let closed = false;
     let socket: WebSocket | null = null;
     let retry: number | null = null;
+    let backoff = 3000;
 
     const connect = () => {
       if (closed) return;
       socket = new WebSocket(wsUrl(token));
+      socket.onopen = () => {
+        backoff = 3000;
+        // Catch up on everything missed while the socket was down.
+        void refreshConversations().catch(() => {});
+      };
       socket.onmessage = (event) => {
         let evt: any;
         try {
@@ -259,32 +308,32 @@ export default function App() {
                   : prev.some((m) => m.id === msg.id)
                     ? prev
                     : [...prev, msg];
-              messagesCache.current.set(active.id, next);
+              cacheMessages(active.id, next);
               return next;
             });
           } else {
             const cached = messagesCache.current.get(evt.conversationId);
             if (cached && !cached.some((m) => m.id === msg.id)) {
-              messagesCache.current.set(evt.conversationId, [...cached, msg]);
+              cacheMessages(evt.conversationId, [...cached, msg]);
             }
           }
           if (evt.type === 'message.new' && document.hidden) {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
             notify(conv?.contact.name ?? '新消息', msg.translation || msg.text);
           }
-          void refreshConversations().catch(() => {});
+          debouncedRefreshList();
         } else if (evt.type === 'conversation.updated') {
-          void refreshConversations().catch(() => {});
+          debouncedRefreshList();
         } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
-          void refreshConversations().catch(() => {});
+          debouncedRefreshList();
           void refreshActiveMessages().catch(() => {});
         } else if (evt.type === 'sync.progress') {
-          void refreshConversations().catch(() => {});
+          debouncedRefreshList();
           if (evt.job?.status === 'done' && activeRef.current?.id === evt.job.conversationId) {
             void refreshActiveMessages().catch(() => {});
           }
         } else if (evt.type === 'sync.all') {
-          void refreshConversations().catch(() => {});
+          debouncedRefreshList();
           if (evt.job && !evt.job.running) {
             notify('同步完成', `${evt.job.completed ?? 0} 个会话 / ${evt.job.messages ?? 0} 条消息`);
           }
@@ -306,14 +355,38 @@ export default function App() {
         }
       };
       socket.onclose = () => {
-        if (!closed) retry = window.setTimeout(connect, 3000);
+        if (closed) return;
+        // Exponential backoff: 3s → 30s cap, instead of hammering every 3s.
+        retry = window.setTimeout(connect, backoff);
+        backoff = Math.min(Math.ceil(backoff * 1.6), 30_000);
       };
     };
+
+    // Keep NAT/proxy timeouts from silently dropping the idle socket.
+    const ping = window.setInterval(() => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          /* next tick retries */
+        }
+      }
+    }, 25_000);
+    // React immediately when the network comes back instead of waiting out the backoff.
+    const onOnline = () => {
+      if (closed) return;
+      if (retry) window.clearTimeout(retry);
+      retry = null;
+      connect();
+    };
+    window.addEventListener('online', onOnline);
 
     connect();
     return () => {
       closed = true;
       if (retry) window.clearTimeout(retry);
+      window.clearInterval(ping);
+      window.removeEventListener('online', onOnline);
       socket?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -328,7 +401,7 @@ export default function App() {
     try {
       const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
       if (requestId !== openRequestRef.current) return;
-      messagesCache.current.set(conv.id, list);
+      cacheMessages(conv.id, list);
       setMessages(list);
     } catch (e: any) {
       if (requestId === openRequestRef.current) showToast('err', e.message);
@@ -367,16 +440,16 @@ export default function App() {
   function onSent(message: Message) {
     setMessages((prev) => {
       const next = prev.some((m) => m.id === message.id) ? prev : [...prev, message];
-      messagesCache.current.set(message.conversationId, next);
+      cacheMessages(message.conversationId, next);
       return next;
     });
-    void refreshConversations().catch(() => {});
+    debouncedRefreshList();
   }
 
   function onMessageUpdated(message: Message) {
     setMessages((prev) => {
       const next = prev.map((m) => (m.id === message.id ? message : m));
-      messagesCache.current.set(message.conversationId, next);
+      cacheMessages(message.conversationId, next);
       return next;
     });
   }
@@ -477,6 +550,7 @@ export default function App() {
     setActiveConv(null);
     setMessages([]);
     messagesCache.current.clear();
+    clearMediaCache();
     setSettingsOpen(false);
   }
 
@@ -591,6 +665,10 @@ export default function App() {
               onRefreshMessages={refreshActiveMessages}
               onConversationUpdated={async (updated) => {
                 setActiveConv(updated);
+                await refreshConversations();
+              }}
+              onConversationDeleted={async () => {
+                setActiveConv(null);
                 await refreshConversations();
               }}
               onPinToggle={async () => {

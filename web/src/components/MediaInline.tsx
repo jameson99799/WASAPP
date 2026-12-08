@@ -32,6 +32,22 @@ function schedule<T>(task: () => Promise<T>): Promise<T> {
   });
 }
 
+const MAX_CACHE_ENTRIES = 40;
+
+// Insertion-ordered LRU: re-inserting on hit moves the entry to the end, so
+// evicting from the front drops the least recently used blobs.
+function cachePut(messageId: string, entry: { url: string; type: string }) {
+  cache.delete(messageId);
+  cache.set(messageId, entry);
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = cache.get(oldest);
+    if (evicted) URL.revokeObjectURL(evicted.url);
+    cache.delete(oldest);
+  }
+}
+
 export function clearMediaCache() {
   for (const item of cache.values()) URL.revokeObjectURL(item.url);
   cache.clear();
@@ -64,6 +80,9 @@ export async function fetchMediaBlob(messageId: string): Promise<{ url: string; 
   const task = schedule(async () => {
     const res = await fetch(`${getApiBase()}/api/messages/${messageId}/media`, {
       headers: { Authorization: `Bearer ${getToken()}` },
+      // A hung fetch would hold one of the two concurrency slots forever and
+      // stall every queued medium behind it.
+      signal: AbortSignal.timeout(60_000),
     });
     if (!res.ok) {
       let detail = '媒体不可用';
@@ -78,7 +97,7 @@ export async function fetchMediaBlob(messageId: string): Promise<{ url: string; 
     }
     const blob = await res.blob();
     const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream' };
-    cache.set(messageId, entry);
+    cachePut(messageId, entry);
     failures.delete(messageId);
     return entry;
   });

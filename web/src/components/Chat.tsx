@@ -25,6 +25,7 @@ interface Props {
   onMessageUpdated: (message: Message) => void;
   onRefreshMessages: () => Promise<void>;
   onConversationUpdated: (conversation: Conversation) => Promise<void>;
+  onConversationDeleted: () => Promise<void>;
   onPinToggle: () => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
 }
@@ -56,7 +57,7 @@ function Ticks({ status }: { status: string }) {
   return <span className="ticks"><IconCheck size={14} /></span>;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onMessageUpdated, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -114,6 +115,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const activeConvIdRef = useRef(conversation.id);
+
+  useEffect(() => {
+    activeConvIdRef.current = conversation.id;
+  }, [conversation.id]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -124,7 +130,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
       lastScrollConvRef.current = conversation.id;
       return;
     }
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    // New messages while reading history must not yank the operator away from
+    // the old messages — the ResizeObserver below already follows the bottom
+    // when we're near it.
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    if (nearBottom) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [messages.length, conversation.id]);
 
   useEffect(() => {
@@ -138,6 +148,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }, [conversation.id]);
 
   useEffect(() => {
+    // Switching conversations must close and clear every transient state:
+    // leftover Sheets would happily submit the previous chat's form data
+    // (contact profile, vote, template…) into the newly opened conversation.
     setText('');
     setPreview(null);
     setError('');
@@ -145,6 +158,23 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setReactFor(null);
     setDetails(null);
     setPresence(null);
+    setContactOpen(false);
+    setHeaderMenu(false);
+    setAttachOpen(false);
+    setAttachMode('media');
+    setRichMode(null);
+    setMenuMsg(null);
+    setEditMsg(null);
+    setEditText('');
+    setForwardMsg(null);
+    setMemberView(null);
+    setReceiptView(null);
+    setReactionsView(null);
+    setVoteMsg(null);
+    setVoteOptions('');
+    setTemplateOpen(false);
+    setTemplateVars('');
+    setSyncJob(null);
   }, [conversation.id]);
 
   useEffect(() => {
@@ -504,6 +534,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!text.trim() || busy) return;
     setBusy('translate');
     setError('');
+    const convId = conversation.id;
+    // The stream may outlive this conversation; every setPreview below must be
+    // ignored once the operator has switched chats, otherwise chat A's
+    // translation lands in chat B's composer.
+    const stillHere = () => activeConvIdRef.current === convId;
+    const setPreviewSafe = (value: string) => {
+      if (stillHere()) setPreview(value);
+    };
     const target = draftTarget();
     const fallback = async () => {
       const result = await post<{ text: string }>('/translate', {
@@ -511,7 +549,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         target,
         noCache: Boolean(preview),
       });
-      setPreview(result.text);
+      setPreviewSafe(result.text);
     };
     try {
       let streamed = false;
@@ -548,7 +586,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
               const payload = JSON.parse(trimmed.slice(5).trim());
               if (typeof payload.partial === 'string') {
                 streamed = true;
-                setPreview(payload.partial);
+                setPreviewSafe(payload.partial);
               }
               if (payload.done && typeof payload.text === 'string') finalText = payload.text;
               if (payload.error) streamError = String(payload.error);
@@ -559,15 +597,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
         }
         if (streamError) throw new Error(streamError);
         if (!streamed && !finalText) throw new Error('stream empty');
-        if (finalText) setPreview(finalText);
+        if (finalText) setPreviewSafe(finalText);
       } catch (streamError: any) {
         // Android WebView / proxies can refuse or buffer SSE. Always fall back to the plain API.
         if (streamed) throw streamError;
         await fallback();
       }
-      if (preview) onToast('ok', '已重新翻译');
+      if (preview && stillHere()) onToast('ok', '已重新翻译');
     } catch (e: any) {
-      setError(e.message ?? '翻译失败');
+      if (stillHere()) setError(e.message ?? '翻译失败');
     } finally {
       setBusy(null);
     }
@@ -649,8 +687,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
   async function openMedia(message: Message) {
     try {
       const blob = await fetchMediaBlob(message.id);
-      if (mediaView) URL.revokeObjectURL(mediaView.url);
-      // Keep the shared cache entry alive: openMedia reuses its object URL.
+      // Never revoke here: blob.url belongs to the shared MediaInline cache and
+      // is still referenced by the inline <img>/<video> in the chat. Revoking
+      // it broke every previously-seen thumbnail (cracked images).
       setMediaView({ url: blob.url, type: blob.type, name: message.text || 'file' });
     } catch (e: any) {
       onToast('err', e.message);
@@ -1989,6 +2028,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
               if (!window.confirm('删除这个会话？')) return;
               try {
                 await del(`/conversations/${conversation.id}`);
+                await onConversationDeleted();
                 onBack();
               } catch (e: any) {
                 onToast('err', e.message);
