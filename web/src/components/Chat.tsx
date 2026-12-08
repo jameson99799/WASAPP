@@ -546,7 +546,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 ? details?.participants?.length
                   ? `${details.participants.length} 位成员`
                   : '群组会话'
-                : contactSubtitle(conversation.contact) || formatPhone(conversation.contact.waId)}
+                : contactSubtitle(conversation.contact)}
               {region ? (
                 <>
                   {' · '}
@@ -801,7 +801,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
             ref={taRef}
             className="composer-input"
             rows={1}
-            placeholder={`输入消息，可一键翻译`}
+            placeholder="输入消息…"
             value={text}
             onChange={(e) => {
               setText(e.target.value);
@@ -881,9 +881,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
             {conversation.isGroup && details?.group?.description && (
               <span className="wa-username">{details.group.description}</span>
             )}
-            {!conversation.isGroup && (
-              <span className="wa-phone">{formatPhone(conversation.contact.waId) || '号码未知'}</span>
-            )}
+            {!conversation.isGroup &&
+              formatPhone(conversation.contact.waId) &&
+              formatPhone(conversation.contact.waId) !== contactTitle(conversation.contact, false) && (
+                <span className="wa-phone">{formatPhone(conversation.contact.waId)}</span>
+              )}
             {region && (
               <span className="wa-time" style={{ color: settings.timeColor }}>
                 {region.name}当地时间 {localTime(region.tz)}

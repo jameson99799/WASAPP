@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { del, get, patch, post, put } from '../api';
+import { del, get, getApiBase, patch, post, put } from '../api';
 import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
 import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
@@ -61,6 +61,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [addLang, setAddLang] = useState('');
   const [notifyPermission, setNotifyPermission] = useState<string>('');
   const [accessKeyForm, setAccessKeyForm] = useState('');
+  const serverAddress = settings.publicBaseUrl || getApiBase() || window.location.origin;
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -831,11 +832,11 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               </div>
               <div className="kv">
                 <span>服务器地址</span>
-                <input className="input input-inline" readOnly value={settings.publicBaseUrl || window.location.origin} />
+                <input className="input input-inline" readOnly value={serverAddress} />
                 <button
                   className="icon-btn"
                   title="复制服务器地址"
-                  onClick={() => copyText(settings.publicBaseUrl || window.location.origin)}
+                  onClick={() => copyText(serverAddress)}
                 >
                   <IconCopy size={15} />
                 </button>
@@ -861,7 +862,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                 className="btn btn-ghost btn-block"
                 onClick={() =>
                   copyText(
-                    `服务器地址：${settings.publicBaseUrl || window.location.origin}\n访问密钥：${settings.accessKey}`,
+                    `服务器地址：${serverAddress}\n访问密钥：${settings.accessKey}`,
                   )
                 }
               >
