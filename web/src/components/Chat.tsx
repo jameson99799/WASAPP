@@ -1925,7 +1925,18 @@ export function Chat({ conversation, messages, templates, conversations, setting
       <Sheet open={!!receiptView} title="送达 / 已读详情" onClose={() => setReceiptView(null)}>
         {receiptView && (
           <div className="form">
-            <div className="kv"><span>当前状态</span><strong>{receiptView.status}</strong></div>
+            <div className="kv">
+              <span>当前状态</span>
+              <strong>
+                {receiptView.status === 'read'
+                  ? '已读取'
+                  : receiptView.status === 'delivered'
+                    ? '已送达'
+                    : receiptView.status === 'pending'
+                      ? '发送中'
+                      : '已发送'}
+              </strong>
+            </div>
             {receiptView.receipts?.delivery?.length ? (
               <>
                 <h4 className="tpl-cat">已送达</h4>
@@ -1948,11 +1959,6 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 ))}
               </>
             ) : null}
-            {!receiptView.receipts && (
-              <p className="muted">
-                当前 OpenWA 引擎只提供单条消息状态（sent / delivered / read），不提供每个成员的明细。
-              </p>
-            )}
           </div>
         )}
       </Sheet>

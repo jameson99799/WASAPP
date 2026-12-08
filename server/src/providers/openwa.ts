@@ -1336,7 +1336,8 @@ export const openWaProvider: WhatsAppProvider = {
   async pinChat(account: ProviderAccount, chatId: string, pinned: boolean) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/pin`, { chatId, pinned });
+    // OpenWA PinChatDto: the field is `pin` (boolean), not `pinned`.
+    await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/pin`, { chatId, pin: pinned });
   },
 
   async searchGlobal(account: ProviderAccount, query: string, limit = 50) {

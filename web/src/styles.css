@@ -928,3 +928,69 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 
 /* reaction pill on incoming bubbles */
 .bubble-reaction { background: var(--panel-2); border: 1px solid var(--line); }
+
+/* ============================================================
+   WhatsApp Web polish — pass 2 (scrollbars, splash, composer, header)
+   ============================================================ */
+
+/* thin WA-style scrollbars */
+.messages, .conv-list, .tpl-list, .settings-body { scrollbar-width: thin; scrollbar-color: rgba(134, 150, 160, 0.4) transparent; }
+.messages::-webkit-scrollbar, .conv-list::-webkit-scrollbar, .tpl-list::-webkit-scrollbar, .settings-body::-webkit-scrollbar { width: 6px; height: 6px; }
+.messages::-webkit-scrollbar-thumb, .conv-list::-webkit-scrollbar-thumb, .tpl-list::-webkit-scrollbar-thumb, .settings-body::-webkit-scrollbar-thumb {
+  background: rgba(134, 150, 160, 0.35); border-radius: 999px;
+}
+.messages::-webkit-scrollbar-track, .conv-list::-webkit-scrollbar-track { background: transparent; }
+
+/* circular icon hovers like WA Web */
+.icon-btn { border-radius: 50%; }
+
+/* chat header: exact WA Web proportions */
+.chat-head { padding: 9px 16px; min-height: 59px; }
+.chat-title strong { font-size: 16px; }
+.chat-title .muted { font-size: 12.5px; }
+
+/* composer: the WA Web white bar */
+.composer { background: var(--bg-soft); }
+.composer-row { border-radius: 8px; padding: 5px 6px; gap: 4px; align-items: flex-end; }
+.composer-row .icon-btn { width: 38px; height: 38px; border-radius: 50%; }
+.composer-input {
+  background: transparent; border: none; border-radius: 0;
+  padding: 9px 6px; font-size: 14.5px; line-height: 20px;
+  min-height: 38px; max-height: 120px;
+}
+.composer-input:focus { background: transparent; }
+@media (max-width: 899px) {
+  .composer-row { border-radius: 10px; }
+  .composer-input { font-size: 16px; }
+}
+
+/* empty chat splash (desktop), mirrors WA Web's placeholder pane */
+.empty-chat {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; text-align: center; padding: 24px;
+  border-bottom: 6px solid var(--accent);
+  background: var(--panel-2);
+}
+.empty-chat-art {
+  width: 120px; height: 120px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--panel); color: var(--accent); margin-bottom: 8px;
+}
+.empty-chat h3 { font-size: 28px; font-weight: 350; letter-spacing: 0; }
+.empty-chat p { max-width: 460px; font-size: 13.5px; line-height: 1.6; }
+
+/* message meta + font sizing to WA scale */
+.bubble { padding: 6px 9px 8px; }
+.bubble-meta { font-size: 11px; padding-right: 2px; }
+.msg-row.in .bubble { background: var(--bubble-in); }
+
+/* reply/translation tags inside bubbles: subtler */
+.trans-tag { border-radius: 4px; }
+
+/* list rows: a touch denser, WA-like */
+.conv { padding: 9px 12px; }
+.conv-name { font-size: 14.8px; }
+.conv-preview { font-size: 13.5px; }
+
+/* keep mobile safe-areas */
+.chat-head { padding-top: max(9px, env(safe-area-inset-top)); }
