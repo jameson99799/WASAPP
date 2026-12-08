@@ -118,6 +118,16 @@ export const mockProvider: WhatsAppProvider = {
   async sendStatusText(): Promise<any> {
     return { ok: true };
   },
+  async sendStatusMedia(): Promise<any> {
+    return { ok: true };
+  },
+  async getStatusMedia(): Promise<any> {
+    return { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0) };
+  },
+  async blockContact(): Promise<void> {},
+  async checkNumber(): Promise<any> {
+    return null;
+  },
   async getChannels(): Promise<any[]> {
     return [];
   },

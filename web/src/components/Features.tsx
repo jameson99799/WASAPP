@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { get, post, put } from '../api';
+import { useEffect, useRef, useState } from 'react';
+import { get, getApiBase, getToken, post, put } from '../api';
 import type { Account } from '../types';
 import { Field, Sheet } from './ui';
 
@@ -25,6 +25,8 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
   const [profile, setProfile] = useState({ name: '', status: '' });
   const [callLink, setCallLink] = useState('');
   const [busy, setBusy] = useState(false);
+  const statusFileRef = useRef<HTMLInputElement>(null);
+  const [statusKind, setStatusKind] = useState<'image' | 'video' | 'voice'>('image');
 
   async function load() {
     if (!accountId) return;
@@ -63,6 +65,29 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
     } catch (e: any) {
       onToast('err', e.message);
     }
+  }
+
+  async function sendStatusFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !accountId) return;
+    if (file.size > 25 * 1024 * 1024) return onToast('err', '文件不能超过 25MB');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await post('/status/media', {
+          accountId,
+          kind: statusKind,
+          base64: String(reader.result).split(',')[1],
+          mimetype: file.type || 'application/octet-stream',
+        });
+        onToast('ok', '动态已发布');
+        await load();
+      } catch (e: any) {
+        onToast('err', e.message);
+      }
+    };
+    reader.readAsDataURL(file);
   }
 
   async function openChannel(channel: any) {
@@ -146,7 +171,31 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                 onChange={(e) => setStatusText(e.target.value)}
                 placeholder="分享一条动态…"
               />
-              <button className="btn btn-primary btn-block" disabled={!statusText.trim()} onClick={sendStatus}>发布</button>
+              <button className="btn btn-primary btn-block" disabled={!statusText.trim()} onClick={sendStatus}>发布文字动态</button>
+              <div className="kv" style={{ marginTop: 10 }}>
+                <select
+                  className="input input-inline"
+                  value={statusKind}
+                  onChange={(e) => setStatusKind(e.target.value as any)}
+                >
+                  <option value="image">图片</option>
+                  <option value="video">视频</option>
+                  <option value="voice">语音</option>
+                </select>
+                <button
+                  className="btn-mini"
+                  onClick={() => {
+                    if (statusFileRef.current) {
+                      statusFileRef.current.accept =
+                        statusKind === 'image' ? 'image/*' : statusKind === 'video' ? 'video/*' : 'audio/*';
+                      statusFileRef.current.click();
+                    }
+                  }}
+                >
+                  发布媒体动态
+                </button>
+                <input ref={statusFileRef} type="file" hidden onChange={sendStatusFile} />
+              </div>
             </div>
             {statuses.map((status) => (
               <div className="settings-card" key={status.id}>
@@ -159,6 +208,30 @@ export function Features({ accounts, activeAccount, onToast }: Props) {
                 </div>
                 {status.caption && <p>{status.caption}</p>}
                 {status.type === 'text' && status.text && <p>{status.text}</p>}
+                {['image', 'video', 'voice'].includes(String(status.type)) && (
+                  <div style={{ marginTop: 8 }}>
+                    {status.type === 'image' && (
+                      <img
+                        className="media-inline"
+                        src={`${getApiBase()}/api/status/${encodeURIComponent(status.id)}/media?accountId=${encodeURIComponent(accountId)}&token=${encodeURIComponent(getToken())}`}
+                        alt="动态图片"
+                      />
+                    )}
+                    {status.type === 'video' && (
+                      <video
+                        className="media-inline"
+                        controls
+                        src={`${getApiBase()}/api/status/${encodeURIComponent(status.id)}/media?accountId=${encodeURIComponent(accountId)}&token=${encodeURIComponent(getToken())}`}
+                      />
+                    )}
+                    {status.type === 'voice' && (
+                      <audio
+                        controls
+                        src={`${getApiBase()}/api/status/${encodeURIComponent(status.id)}/media?accountId=${encodeURIComponent(accountId)}&token=${encodeURIComponent(getToken())}`}
+                      />
+                    )}
+                  </div>
+                )}
               </div>
             ))}
             {!busy && statuses.length === 0 && <p className="muted center">暂无动态</p>}

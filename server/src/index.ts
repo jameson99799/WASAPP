@@ -24,7 +24,11 @@ app.addHook('preHandler', async (req, reply) => {
   if (!url.startsWith('/api/')) return;
   if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/') || url.startsWith('/api/avatar') || url.startsWith('/api/public-config')) return;
   const auth = req.headers.authorization ?? '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
+  let token = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
+  if (!token) {
+    const query = (req.query as any) ?? {};
+    if (typeof query.token === 'string') token = query.token;
+  }
   if (!verifyToken(token)) {
     return reply.code(401).send({ error: 'unauthorized' });
   }

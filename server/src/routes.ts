@@ -9,6 +9,8 @@ import {
   accountQr,
   accountRow,
   addConversationLabel,
+  blockContact,
+  checkNumber,
   clearConversationMessages,
   connectAccount,
   conversationDto,
@@ -33,6 +35,8 @@ import {
   getGroupInvite,
   getGroupSettings,
   getStatuses,
+  getStatusMedia,
+  sendStatusMedia,
   subscribeChannel,
   updateProfile,
   getMessageMedia,
@@ -1185,6 +1189,45 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.post('/api/status/media', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendStatusMedia(String(b.accountId ?? ''), b.kind === 'video' ? 'video' : b.kind === 'voice' ? 'voice' : 'image', {
+        base64: String(b.base64 ?? ''),
+        mimetype: String(b.mimetype ?? 'image/jpeg'),
+        caption: b.caption,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/status/:id/media', async (req, reply) => {
+    try {
+      const result = await getStatusMedia(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      if (result.status !== 200) return reply.code(result.status === 404 ? 404 : 502).send({ error: '动态媒体不可用' });
+      return reply.type(result.contentType).header('Cache-Control', 'private, max-age=3600').send(Buffer.from(result.bytes));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/block', async (req, reply) => {
+    try {
+      return await blockContact((req.params as any).id, Boolean((req.body as any)?.blocked));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/contacts/check', async (req, reply) => {
+    try {
+      return await checkNumber(String((req.query as any).accountId ?? ''), String((req.query as any).number ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.get('/api/channels', async (req) => getChannels(String((req.query as any).accountId ?? '')));
   app.get('/api/channels/:channelId/messages', async (req) =>
     getChannelMessages(String((req.query as any).accountId ?? ''), (req.params as any).channelId),
@@ -1239,7 +1282,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.6.2',
+    version: '0.6.3',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

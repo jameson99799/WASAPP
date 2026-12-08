@@ -1657,6 +1657,34 @@ export function Chat({ conversation, messages, templates, conversations, setting
             className="danger"
             onClick={async () => {
               setHeaderMenu(false);
+              if (!window.confirm('拉黑这个联系人？拉黑后无法再收到对方消息。')) return;
+              try {
+                await post(`/conversations/${conversation.id}/block`, { blocked: true });
+                onToast('ok', '已拉黑');
+              } catch (e: any) {
+                onToast('err', e.message);
+              }
+            }}
+          >
+            拉黑联系人
+          </button>
+          <button
+            onClick={async () => {
+              setHeaderMenu(false);
+              try {
+                await post(`/conversations/${conversation.id}/block`, { blocked: false });
+                onToast('ok', '已取消拉黑');
+              } catch (e: any) {
+                onToast('err', e.message);
+              }
+            }}
+          >
+            取消拉黑
+          </button>
+          <button
+            className="danger"
+            onClick={async () => {
+              setHeaderMenu(false);
               if (!window.confirm('清空这个聊天的全部本地和 WhatsApp 消息？')) return;
               try {
                 await del(`/conversations/${conversation.id}/messages`);

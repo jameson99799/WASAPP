@@ -1435,6 +1435,44 @@ export async function sendStatusText(accountId: string, text: string) {
   return provider.sendStatusText(pa, text);
 }
 
+export async function sendStatusMedia(
+  accountId: string,
+  kind: 'image' | 'video' | 'voice',
+  media: { base64: string; mimetype: string; caption?: string },
+) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.sendStatusMedia) throw new Error('该账号不支持发送动态媒体');
+  return provider.sendStatusMedia(pa, kind, media);
+}
+
+export async function getStatusMedia(accountId: string, statusId: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.getStatusMedia) throw new Error('该账号不支持动态媒体');
+  return provider.getStatusMedia(pa, statusId);
+}
+
+export async function blockContact(conversationId: string, blocked: boolean) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.blockContact) throw new Error('该账号不支持拉黑');
+  await provider.blockContact(pa, conv.wa_chat_id, blocked);
+  return { ok: true };
+}
+
+export async function checkNumber(accountId: string, number: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.checkNumber) throw new Error('该账号不支持号码检查');
+  return provider.checkNumber(pa, number);
+}
+
 export async function getChannels(accountId: string) {
   const account = accountRow(accountId);
   if (!account) return [];

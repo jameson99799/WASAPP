@@ -773,6 +773,49 @@ export const openWaProvider: WhatsAppProvider = {
     return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-text`, { text });
   },
 
+  async sendStatusMedia(account: ProviderAccount, kind: 'image' | 'video' | 'voice', media: { base64: string; mimetype: string; caption?: string }) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-${kind}`, media);
+  },
+
+  async getStatusMedia(account: ProviderAccount, statusId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    const res = await fetch(
+      `${base(account)}/sessions/${encodeURIComponent(sessionId)}/status/${encodeURIComponent(statusId)}/media`,
+      { headers: headers(account), signal: AbortSignal.timeout(60_000) },
+    );
+    return {
+      status: res.status,
+      contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+      bytes: await res.arrayBuffer(),
+    };
+  },
+
+  async blockContact(account: ProviderAccount, contactId: string, blocked: boolean) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    const endpoint = `${base(account)}/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}/block`;
+    const res = await fetch(endpoint, {
+      method: blocked ? 'POST' : 'DELETE',
+      headers: headers(account),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`${blocked ? '拉黑' : '取消拉黑'}失败 ${res.status}`);
+  },
+
+  async checkNumber(account: ProviderAccount, number: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    return apiGet(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/contacts/check/${encodeURIComponent(number.replace(/\D/g, ''))}`,
+      20_000,
+      1,
+    );
+  },
+
   async getChannels(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];

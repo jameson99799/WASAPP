@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { get, post } from '../api';
 import type { Account, ContactListItem } from '../types';
 import { contactTitle, formatPhone } from '../contact';
-import { Avatar, IconRefresh, IconSearch } from './ui';
+import { Avatar, Field, IconPlus, IconRefresh, IconSearch, Sheet } from './ui';
 
 interface Props {
   accounts: Account[];
@@ -13,6 +13,9 @@ export function Contacts({ accounts, onOpen }: Props) {
   const [contacts, setContacts] = useState<ContactListItem[]>([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [groupForm, setGroupForm] = useState({ accountId: '', name: '', participants: '' });
+  const [createError, setCreateError] = useState('');
 
   async function load(syncDirectory = false) {
     setLoading(true);
@@ -43,6 +46,21 @@ export function Contacts({ accounts, onOpen }: Props) {
   const groups = filtered.filter((c) => c.isGroup);
   const people = filtered.filter((c) => !c.isGroup);
 
+  async function createGroup() {
+    const accountId = groupForm.accountId || accounts.find((a) => a.provider === 'openwa')?.id || '';
+    const participants = groupForm.participants.split(/[\s,;]+/).map((p) => p.trim()).filter(Boolean);
+    if (!accountId || !groupForm.name.trim() || participants.length === 0) return;
+    try {
+      await post('/groups', { accountId, name: groupForm.name.trim(), participants });
+      setCreateOpen(false);
+      setCreateError('');
+      setGroupForm({ accountId: '', name: '', participants: '' });
+      await load(true);
+    } catch (e: any) {
+      setCreateError(e.message ?? '创建群组失败');
+    }
+  }
+
   return (
     <div className="list-wrap tpl-page">
       <header className="list-head">
@@ -50,9 +68,14 @@ export function Contacts({ accounts, onOpen }: Props) {
           <h1>联系人</h1>
           <span className="brand-sub">{contacts.length} 个</span>
         </div>
-        <button className="icon-btn" title="从 OpenWA 刷新联系人" onClick={() => load(true)} disabled={loading}>
-          <IconRefresh />
-        </button>
+        <div className="card-actions">
+          <button className="icon-btn" title="新建群组" onClick={() => setCreateOpen(true)}>
+            <IconPlus />
+          </button>
+          <button className="icon-btn" title="从 OpenWA 刷新联系人" onClick={() => load(true)} disabled={loading}>
+            <IconRefresh />
+          </button>
+        </div>
       </header>
 
       <div className="search">
@@ -107,6 +130,35 @@ export function Contacts({ accounts, onOpen }: Props) {
         </div>
       )}
       <div className="bottom-spacer" />
+      <Sheet open={createOpen} title="新建群组" onClose={() => setCreateOpen(false)}>
+        <div className="form">
+          <Field label="账号">
+            <select
+              className="input"
+              value={groupForm.accountId || accounts.find((a) => a.provider === 'openwa')?.id || ''}
+              onChange={(e) => setGroupForm({ ...groupForm, accountId: e.target.value })}
+            >
+              {accounts.filter((a) => a.provider === 'openwa').map((account) => (
+                <option key={account.id} value={account.id}>{account.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="群名称">
+            <input className="input" value={groupForm.name} onChange={(e) => setGroupForm({ ...groupForm, name: e.target.value })} />
+          </Field>
+          <Field label="成员手机号（含国家码，逗号分隔）">
+            <textarea
+              className="input textarea"
+              rows={4}
+              value={groupForm.participants}
+              onChange={(e) => setGroupForm({ ...groupForm, participants: e.target.value })}
+              placeholder="86155553478959, 971501234567"
+            />
+          </Field>
+          <button className="btn btn-primary btn-block" onClick={createGroup}>创建群组</button>
+          {createError && <p className="form-error">{createError}</p>}
+        </div>
+      </Sheet>
     </div>
   );
 }

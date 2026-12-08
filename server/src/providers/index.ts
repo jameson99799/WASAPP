@@ -55,6 +55,10 @@ export interface WhatsAppProvider {
   removeChatLabel?(account: ProviderAccount, chatId: string, labelId: string): Promise<void>;
   getStatuses?(account: ProviderAccount): Promise<any[]>;
   sendStatusText?(account: ProviderAccount, text: string): Promise<any>;
+  sendStatusMedia?(account: ProviderAccount, kind: 'image' | 'video' | 'voice', media: { base64: string; mimetype: string; caption?: string }): Promise<any>;
+  getStatusMedia?(account: ProviderAccount, statusId: string): Promise<{ status: number; contentType: string; bytes: ArrayBuffer }>;
+  blockContact?(account: ProviderAccount, contactId: string, blocked: boolean): Promise<void>;
+  checkNumber?(account: ProviderAccount, number: string): Promise<any>;
   getChannels?(account: ProviderAccount): Promise<any[]>;
   getChannelMessages?(account: ProviderAccount, channelId: string): Promise<any[]>;
   subscribeChannel?(account: ProviderAccount, inviteCode: string): Promise<any>;
