@@ -67,6 +67,7 @@ export interface MessageRow {
   status: string;
   created_at: number;
   raw: string | null;
+  filename: string | null;
 }
 
 export interface AiConfigRow {
@@ -103,6 +104,11 @@ export interface IncomingEvent {
   senderId?: string;
   senderPhone?: string;
   mentions?: string[];
+  /** Original document/media filename (preserves the extension on download). */
+  filename?: string;
+  mimetype?: string;
+  /** OpenWA reports message.revoked for deletes; also flagged on stored rows. */
+  revoked?: boolean;
 }
 
 export interface ConnectResult {

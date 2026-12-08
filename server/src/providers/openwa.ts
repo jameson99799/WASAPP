@@ -101,7 +101,14 @@ export async function registerWebhook(
   url: string,
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const events = ['message.received', 'message.sent', 'message.ack', 'message.failed', 'presence.update'];
+    const events = [
+      'message.received',
+      'message.sent',
+      'message.ack',
+      'message.failed',
+      'message.revoked',
+      'presence.update',
+    ];
     // Reuse the existing webhook instead of stacking duplicates; older versions registered
     // only message.received, so the event list must be updated in place.
     let existingId = '';
@@ -1355,7 +1362,35 @@ export const openWaProvider: WhatsAppProvider = {
 
     const data = payload?.data ?? payload ?? {};
     const message = data.message ?? data.msg ?? data ?? {};
+    const waMessageId = String(message?.id?._serialized ?? message?.id ?? data?.id ?? '') || undefined;
+
+    // Deletion notices: OpenWA surfaces them as message.revoked (or a revoked
+    // flag on a re-delivered payload). There is no text to show — just mark it.
+    const revoked =
+      /revoked/i.test(event) ||
+      Boolean(message?.revoked ?? message?.isRevoked ?? data?.revoked ?? data?.isRevoked);
+    if (revoked) {
+      if (!waMessageId) return null;
+      return {
+        waMessageId,
+        waChatId: normalizeChatId(String(message?.chatId ?? data?.chatId ?? message?.from ?? data?.from ?? '')),
+        text: '[已撤回]',
+        type: 'revoked',
+        revoked: true,
+      };
+    }
+
     const type = String(message?.type ?? data?.type ?? 'text');
+    const mimetype = String(message?.mimetype ?? data?.mimetype ?? message?.media?.mimetype ?? '') || undefined;
+    const filename =
+      String(
+        message?.filename ??
+          data?.filename ??
+          message?.media?.filename ??
+          message?.document?.filename ??
+          message?.file?.filename ??
+          '',
+      ) || undefined;
     const textCandidates: unknown[] = [
       message?.text?.body,
       typeof message?.text === 'string' ? message.text : undefined,
@@ -1374,7 +1409,7 @@ export const openWaProvider: WhatsAppProvider = {
     const isGroup = Boolean(message?.isGroup ?? data?.isGroup ?? /@g\.us$/i.test(String(rawChat)));
 
     return {
-      waMessageId: String(message?.id?._serialized ?? message?.id ?? data?.id ?? '') || undefined,
+      waMessageId,
       waChatId: normalizeChatId(String(rawChat)),
       contactName:
         data?.contactName ??
@@ -1384,6 +1419,8 @@ export const openWaProvider: WhatsAppProvider = {
         data?.pushName,
       text: String(text),
       type,
+      filename,
+      mimetype,
       fromMe: Boolean(message?.fromMe ?? data?.fromMe ?? false),
       timestamp: toMillis(message?.timestamp ?? data?.timestamp),
       isGroup,

@@ -48,6 +48,8 @@ export default function App() {
     draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'],
     timeColor: '#667781',
     chatSyncLimit: 500,
+    translateHotkey: 'F4',
+    hotkeyRepeatSeconds: 5,
     accessKey: '',
     serverAddress: 'http://43.159.129.164:18787',
     publicBaseUrl: '',

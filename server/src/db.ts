@@ -114,6 +114,7 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'transcript_translation', 'TEXT');
   add('messages', 'starred', 'INTEGER NOT NULL DEFAULT 0');
   add('messages', 'wa_chat_id', 'TEXT');
+  add('messages', 'filename', 'TEXT');
   add('conversations', 'is_group', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'draft_lang', 'TEXT');
   add('conversations', 'muted', 'INTEGER NOT NULL DEFAULT 0');

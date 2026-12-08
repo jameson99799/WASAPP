@@ -940,6 +940,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       draftLangs,
       timeColor: getSetting('time_color', '#667781'),
       chatSyncLimit: Number(getSetting('chat_sync_limit', '500')) || 500,
+      translateHotkey: getSetting('translate_hotkey', 'F4'),
+      hotkeyRepeatSeconds: Number(getSetting('hotkey_repeat_seconds', '5')) || 5,
       accessKey: currentAccessKey(),
       serverAddress: getSetting('server_address', config.publicBaseUrl || 'http://43.159.129.164:18787'),
       publicBaseUrl: config.publicBaseUrl,
@@ -988,6 +990,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (typeof body.chatSyncLimit === 'number' && Number.isFinite(body.chatSyncLimit)) {
       const limit = Math.max(1, Math.min(1000, Math.trunc(body.chatSyncLimit)));
       db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('chat_sync_limit', String(limit));
+    }
+    if (typeof body.translateHotkey === 'string') {
+      const key = body.translateHotkey.trim().toUpperCase();
+      if (/^F([1-9]|1[0-2])$/.test(key) || key === '') {
+        db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('translate_hotkey', key || 'F4');
+      }
+    }
+    if (typeof body.hotkeyRepeatSeconds === 'number' && Number.isFinite(body.hotkeyRepeatSeconds)) {
+      const seconds = Math.max(1, Math.min(60, Math.trunc(body.hotkeyRepeatSeconds)));
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('hotkey_repeat_seconds', String(seconds));
     }
     if (typeof body.accessKey === 'string') {
       const key = body.accessKey.trim();
@@ -1760,7 +1772,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.7.5',
+    version: '0.7.6',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

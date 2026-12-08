@@ -13,21 +13,55 @@ const MIME_EXT: Record<string, string> = {
   'image/gif': 'gif',
   'video/mp4': 'mp4',
   'video/webm': 'webm',
+  'video/quicktime': 'mov',
   'audio/ogg': 'ogg',
+  'audio/opus': 'ogg',
   'audio/mpeg': 'mp3',
   'audio/mp4': 'm4a',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/aac': 'aac',
+  'audio/amr': 'amr',
   'application/pdf': 'pdf',
+  'application/zip': 'zip',
+  'application/x-zip-compressed': 'zip',
+  'application/x-7z-compressed': '7z',
+  'application/x-rar-compressed': 'rar',
+  'application/vnd.rar': 'rar',
+  'application/gzip': 'gz',
+  'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.ms-powerpoint': 'ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'application/vnd.android.package-archive': 'apk',
+  'text/plain': 'txt',
+  'text/csv': 'csv',
 };
+
+/** Any extension already present on the name ("报表.xlsx" -> "xlsx"). */
+function extOfName(name: string): string {
+  const match = /\.([A-Za-z0-9]{1,8})$/.exec(name);
+  return match ? match[1].toLowerCase() : '';
+}
 
 function safeName(name: string, mime: string): string {
   const cleaned = (name || 'file')
     .replace(/[\\/:*?"<>|]/g, '_')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 80);
+    .slice(0, 120);
+  // 1) A real filename with its own extension wins — never rewrite it.
+  if (cleaned && extOfName(cleaned)) return cleaned;
+  // 2) Otherwise derive the extension from the MIME type.
   const ext = MIME_EXT[mime] || '';
-  if (ext && !cleaned.toLowerCase().endsWith(`.${ext}`)) return `${cleaned || 'file'}.${ext}`;
-  return cleaned || `file${ext ? `.${ext}` : ''}`;
+  if (ext) return `${cleaned || 'file'}.${ext}`;
+  // 3) Last resort: a generic extension by category so the saved file at least opens.
+  if (mime.startsWith('image/')) return `${cleaned || 'file'}.jpg`;
+  if (mime.startsWith('video/')) return `${cleaned || 'file'}.mp4`;
+  if (mime.startsWith('audio/')) return `${cleaned || 'file'}.ogg`;
+  return `${cleaned || 'file'}.bin`;
 }
 
 function blobToBase64(blob: Blob): Promise<string> {

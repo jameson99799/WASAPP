@@ -854,6 +854,30 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   <span />
                 </button>
               </div>
+              <div className="kv"><span>翻译快捷键</span>
+                <select
+                  className="input input-inline"
+                  value={settings.translateHotkey || 'F4'}
+                  onChange={(e) => updatePrefs({ translateHotkey: e.target.value })}
+                >
+                  {['F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'].map((k) => (
+                    <option key={k} value={k}>{k}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="kv"><span>重译时间窗口（秒）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  className="input input-inline"
+                  value={settings.hotkeyRepeatSeconds || 5}
+                  onChange={(e) => updatePrefs({ hotkeyRepeatSeconds: Number(e.target.value) || 5 })}
+                />
+              </div>
+              <p className="field-hint">
+                在输入框按快捷键立即翻译；{settings.hotkeyRepeatSeconds || 5} 秒内再按一次则忽略缓存、按原文重新翻译。Enter 发送译文（没有译文时发送原文），Shift+Enter 换行。
+              </p>
               <div className="kv"><span>国家时间颜色</span>
                 <input
                   type="color"

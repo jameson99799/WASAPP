@@ -72,6 +72,12 @@ function isAudio(type: string) {
   return type === 'audio' || type === 'voice' || type === 'ptt';
 }
 
+/** Extension from the stored filename, e.g. "报表.xlsx" -> "xlsx". */
+function extOf(name: string | null | undefined): string {
+  const match = /\.([A-Za-z0-9]{1,8})$/.exec(String(name ?? ''));
+  return match ? match[1].toLowerCase() : '';
+}
+
 export async function fetchMediaBlob(messageId: string): Promise<{ url: string; type: string }> {
   const cached = cache.get(messageId);
   if (cached) return cached;
@@ -176,6 +182,15 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     );
   } else if (auto && !visible) {
     body = <span className="media-pending" />;
+  } else if (!wantedImage && !wantedVideo && !wantedAudio) {
+    // Document: show the real file card (name + extension) instead of a generic button.
+    body = (
+      <button className={`file-chip ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || '点击查看/下载'}>
+        <span className="file-chip-icon">📄</span>
+        <span className="file-chip-name">{message.filename || message.text || '文件'}</span>
+        <span className="file-chip-hint">{error || '查看 / 下载'}</span>
+      </button>
+    );
   } else {
     body = (
       <button
@@ -187,9 +202,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
           ? error ? '语音不可用，点击重试' : '播放语音'
           : wantedImage
             ? error ? '图片不可用，点击重试' : '查看 / 下载图片'
-            : wantedVideo
-              ? error ? '视频不可用，点击重试' : '查看 / 下载视频'
-              : '查看 / 下载文件'}
+            : error ? '视频不可用，点击重试' : '查看 / 下载视频'}
       </button>
     );
   }

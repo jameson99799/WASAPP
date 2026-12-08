@@ -62,6 +62,7 @@ export interface Message {
   senderPhone: string | null;
   mentions: string[];
   reaction: string | null;
+  filename?: string | null;
   transcript: string | null;
   transcriptTranslation: string | null;
   starred: boolean;
@@ -119,6 +120,8 @@ export interface SettingsInfo {
   draftLangs: string[];
   timeColor: string;
   chatSyncLimit: number;
+  translateHotkey: string;
+  hotkeyRepeatSeconds: number;
   accessKey: string;
   serverAddress: string;
   publicBaseUrl: string;

@@ -356,6 +356,7 @@ export function messageDto(row: MessageRow) {
         })()
       : [],
     reaction: row.reaction,
+    filename: row.filename ?? null,
     transcript: row.transcript,
     transcriptTranslation: row.transcript_translation,
     starred: Boolean(row.starred),
@@ -478,9 +479,17 @@ export function ingest(
   const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
   if (event.waMessageId) {
     const dup = db
-      .prepare('SELECT id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
-      .get(accountId, event.waMessageId) as { id: string; created_at: number } | undefined;
+      .prepare('SELECT id, conversation_id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
+      .get(accountId, event.waMessageId) as { id: string; conversation_id: string; created_at: number } | undefined;
     if (dup) {
+      // A revoke for a message we already have: mark it deleted instead of
+      // returning silently, so removed media/text disappears from the chat.
+      if (event.revoked) {
+        db.prepare("UPDATE messages SET text = '[已撤回]', type = 'revoked', translation = NULL, transcript = NULL, transcript_translation = NULL WHERE id = ?").run(dup.id);
+        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(dup.id) as unknown as MessageRow;
+        broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
+        return null;
+      }
       // Repair timestamps imported by older builds (they used "now" instead of the message time).
       // Use the normalized value — a seconds-based timestamp would look infinitely
       // distant and would otherwise corrupt created_at back to the epoch.
@@ -490,6 +499,8 @@ export function ingest(
       return null;
     }
   }
+  // A revoke for a message we never ingested — nothing to do.
+  if (event.revoked) return null;
 
   const existed = Boolean(
     db
@@ -514,9 +525,17 @@ export function ingest(
 
   const id = uid('m');
   const direction = event.fromMe ? 'out' : 'in';
-  const eventType = event.type ?? 'text';
+  let eventType = event.type ?? 'text';
+  // OpenWA sometimes tags generic files as voice notes; trust the mimetype.
+  if (
+    (eventType === 'audio' || eventType === 'voice' || eventType === 'ptt') &&
+    event.mimetype &&
+    !/^audio\//i.test(event.mimetype)
+  ) {
+    eventType = 'document';
+  }
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
     id,
     conv.id,
@@ -535,6 +554,7 @@ export function ingest(
     'delivered',
     at,
     null,
+    event.filename ?? null,
   );
 
   if (direction === 'in') {
@@ -968,6 +988,9 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
           isGroup: Boolean(conv.is_group),
           senderName: m?.chatName ?? undefined,
           senderId: m?.author ?? undefined,
+          filename: m?.filename ? String(m.filename) : undefined,
+          mimetype: m?.mimetype ? String(m.mimetype) : undefined,
+          revoked: Boolean(m?.revoked ?? m?.isRevoked),
         },
         { silent: true, translate: false },
       );
@@ -1035,8 +1058,8 @@ export async function sendMediaMessage(
   const at = Date.now();
   const text = file.caption || file.filename || placeholderForType(kind);
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-  ).run(id, conv.id, accountId, sent.id ?? null, 'out', kind, text, null, null, null, null, 'sent', at, null);
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, 'sent', at, null, file.filename ?? null);
   // Keep our own copy: outgoing media must load instantly even if OpenWA cannot serve it later.
   try {
     const cacheDir = path.join(config.dataDir, 'media-cache');
@@ -2977,6 +3000,9 @@ export async function syncAccountHistory(
             isGroup: Boolean(chat?.isGroup ?? /@g\.us$/i.test(waChatId)),
             senderName: m?.chatName ?? undefined,
             senderId: m?.author ?? undefined,
+            filename: m?.filename ? String(m.filename) : undefined,
+            mimetype: m?.mimetype ? String(m.mimetype) : undefined,
+            revoked: Boolean(m?.revoked ?? m?.isRevoked),
           },
           { silent: true, translate: false },
         );
@@ -3081,6 +3107,9 @@ export async function syncConversationHistory(conversationId: string, limit = 10
         isGroup: Boolean(conv.is_group),
         senderName: m?.chatName ?? undefined,
         senderId: m?.author ?? undefined,
+        filename: m?.filename ? String(m.filename) : undefined,
+        mimetype: m?.mimetype ? String(m.mimetype) : undefined,
+        revoked: Boolean(m?.revoked ?? m?.isRevoked),
       },
       { silent: true, translate: false },
     );

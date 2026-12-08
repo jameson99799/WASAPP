@@ -616,6 +616,17 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .switch-row input { width: 20px; height: 20px; accent-color: var(--accent); }
+.file-chip {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 10px 12px; border-radius: 12px; background: var(--panel-2);
+  border: 1px solid var(--line); font-size: 13px; text-align: left;
+}
+.file-chip-icon { font-size: 20px; }
+.file-chip-name { flex: 1; word-break: break-all; font-weight: 600; }
+.file-chip-hint { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+.file-chip.media-btn-error { border-color: var(--danger); color: var(--danger); }
+.file-preview { display: flex; align-items: center; gap: 10px; padding: 20px 12px; font-size: 14px; word-break: break-all; }
+.file-icon { font-size: 32px; }
 .bulk-targets { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow: auto; margin: 10px 0; }
 .bulk-target { display: flex; align-items: center; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .bulk-target input { width: 18px; height: 18px; accent-color: var(--accent); }

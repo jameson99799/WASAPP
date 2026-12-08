@@ -98,6 +98,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const lastScrollConvRef = useRef<string>('');
   const taRef = useRef<HTMLTextAreaElement>(null);
   const typingSentRef = useRef(false);
+  const lastHotkeyAt = useRef(0);
   const activeConvIdRef = useRef(conversation.id);
 
   useEffect(() => {
@@ -646,6 +647,55 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
+  /** Enter dispatch: a ready translation goes out first; otherwise the raw text. */
+  async function sendOrTranslate() {
+    if (preview) await sendTranslated();
+    else await doSend();
+  }
+
+  /**
+   * The translate hotkey (settings → 翻译偏好). Pressing it again within
+   * hotkeyRepeatSeconds re-translates the original text ignoring cache —
+   * handy when the first pass picked the wrong meaning.
+   */
+  async function hotkeyTranslate() {
+    if (!text.trim() || busy) return;
+    const windowMs = Math.max(1, settings.hotkeyRepeatSeconds || 5) * 1000;
+    const now = Date.now();
+    const repeat = now - lastHotkeyAt.current < windowMs;
+    lastHotkeyAt.current = now;
+    if (repeat && preview) {
+      // Force a fresh translation of the ORIGINAL text.
+      setBusy('translate');
+      setError('');
+      const target = draftTarget();
+      try {
+        const result = await post<{ text: string }>('/translate', { text, target, noCache: true });
+        setPreview(result.text);
+        onToast('ok', '已重新翻译');
+      } catch (e: any) {
+        setError(e.message ?? '翻译失败');
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
+    await doTranslate();
+  }
+
+  function onComposerKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    const hotkey = (settings.translateHotkey || '').toUpperCase();
+    if (hotkey && e.key.toUpperCase() === hotkey && /^F\d/.test(e.key.toUpperCase())) {
+      e.preventDefault();
+      void hotkeyTranslate();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendOrTranslate();
+    }
+  }
+
   async function sendTranslated() {
     if (!preview || !text.trim() || busy) return;
     setBusy('send');
@@ -702,7 +752,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
       // Never revoke here: blob.url belongs to the shared MediaInline cache and
       // is still referenced by the inline <img>/<video> in the chat. Revoking
       // it broke every previously-seen thumbnail (cracked images).
-      setMediaView({ url: blob.url, type: blob.type, name: message.text || 'file' });
+      // The document's real filename (with extension) beats the caption text.
+      setMediaView({ url: blob.url, type: blob.type, name: message.filename || message.text || 'file' });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1239,12 +1290,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
               if (preview) setPreview(null);
               grow();
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void doSend();
-              }
-            }}
+            onKeyDown={onComposerKeyDown}
           />
           <button
             className={`icon-btn ${emojiOpen ? 'on' : ''}`}
@@ -1255,7 +1301,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           </button>
           <button
             className="icon-btn accent"
-            title={preview ? '重新翻译草稿' : '翻译草稿'}
+            title={preview ? `重新翻译（${settings.translateHotkey || 'F4'} ${settings.hotkeyRepeatSeconds || 5} 秒内）` : `翻译草稿（${settings.translateHotkey || 'F4'}）`}
             disabled={!text.trim() || busy !== null}
             onClick={doTranslate}
           >
@@ -2037,7 +2083,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </div>
       </Sheet>
 
-      <Sheet open={!!mediaView} title="媒体" onClose={closeMedia} tall>
+      <Sheet open={!!mediaView} title={mediaView?.name || '媒体'} onClose={closeMedia} tall>
         {mediaView && (
           <div className="media-view">
             {mediaView.type.startsWith('image/') ? (
@@ -2046,7 +2092,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
               <video className="media-preview" src={mediaView.url} controls />
             ) : mediaView.type.startsWith('audio/') ? (
               <audio className="media-preview" src={mediaView.url} controls />
-            ) : null}
+            ) : (
+              <div className="file-preview">
+                <span className="file-icon">📄</span>
+                <span>{mediaView.name}</span>
+              </div>
+            )}
             <button className="btn btn-primary btn-block" onClick={saveView}>
               {mediaView.type.startsWith('image/')
                 ? '保存图片'
