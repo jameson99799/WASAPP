@@ -280,6 +280,14 @@ export default function App() {
     void refreshConversations().catch(() => {});
   }
 
+  function onMessageUpdated(message: Message) {
+    setMessages((prev) => {
+      const next = prev.map((m) => (m.id === message.id ? message : m));
+      messagesCache.current.set(message.conversationId, next);
+      return next;
+    });
+  }
+
   async function simulate() {
     try {
       const samples = [
@@ -480,6 +488,7 @@ export default function App() {
               typing={typing?.conversationId === activeConv.id}
               onBack={() => setActiveConv(null)}
               onSent={onSent}
+              onMessageUpdated={onMessageUpdated}
               onRefreshMessages={refreshActiveMessages}
               onConversationUpdated={async (updated) => {
                 setActiveConv(updated);

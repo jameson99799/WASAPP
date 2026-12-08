@@ -22,6 +22,7 @@ interface Props {
   typing: boolean;
   onBack: () => void;
   onSent: (message: Message) => void;
+  onMessageUpdated: (message: Message) => void;
   onRefreshMessages: () => Promise<void>;
   onConversationUpdated: (conversation: Conversation) => Promise<void>;
   onPinToggle: () => void;
@@ -55,7 +56,7 @@ function Ticks({ status }: { status: string }) {
   return <span className="ticks"><IconCheck size={14} /></span>;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onMessageUpdated, onRefreshMessages, onConversationUpdated, onPinToggle, onToast }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -399,8 +400,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
   async function react(messageId: string, emoji: string) {
     setReactFor(null);
     try {
-      await post(`/messages/${messageId}/react`, { emoji });
-      await onRefreshMessages();
+      const updated = await post<Message>(`/messages/${messageId}/react`, { emoji });
+      onMessageUpdated(updated);
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -437,8 +438,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setTranscribing((prev) => [...prev, message.id]);
     onToast('ok', '正在把语音转成文字…');
     try {
-      await post(`/messages/${message.id}/transcribe`);
-      await onRefreshMessages();
+      const updated = await post<Message>(`/messages/${message.id}/transcribe`);
+      onMessageUpdated(updated);
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
@@ -493,8 +494,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (translating.includes(messageId)) return;
     setTranslating((prev) => [...prev, messageId]);
     try {
-      await post(`/messages/${messageId}/translate`, { noCache: force });
-      await onRefreshMessages();
+      const updated = await post<Message>(`/messages/${messageId}/translate`, { noCache: force });
+      onMessageUpdated(updated);
       if (force) onToast('ok', '已重新翻译');
     } catch (e: any) {
       onToast('err', e.message);
@@ -740,7 +741,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                       )}
                     </div>
                   )}
-                  {m.translation && m.direction === 'in' && (
+                  {m.translation && m.direction === 'in' && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
                     <button
                       className="trans-divider"
                       title="点击重新翻译（忽略缓存）"
@@ -748,7 +749,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                       onClick={() => translateOne(m.id, true)}
                     />
                   )}
-                  {m.translation && (
+                  {m.translation && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
                     <div className="bubble-trans">
                       <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
                       <span><WhatsAppText text={m.translation} /></span>
