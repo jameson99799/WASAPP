@@ -65,7 +65,32 @@ export default function App() {
     const filter = acc === undefined ? accountRef.current : acc;
     const list = await get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`);
     setConversations(list);
-    setActiveConv((prev) => (prev ? list.find((c) => c.id === prev.id) ?? prev : prev));
+    const current = activeRef.current;
+    if (current) {
+      const exact = list.find((c) => c.id === current.id);
+      if (exact) {
+        setActiveConv(exact);
+      } else {
+        // A duplicate conversation was merged: follow the surviving row with the same contact.
+        const twin = list.find(
+          (c) =>
+            c.accountId === current.accountId &&
+            c.isGroup === current.isGroup &&
+            (c.contact.id === current.contact.id || c.contact.waId === current.contact.waId),
+        );
+        if (twin) {
+          setActiveConv(twin);
+          void get<Message[]>(`/conversations/${twin.id}/messages?limit=800`)
+            .then((messages) => {
+              messagesCache.current.set(twin.id, messages);
+              setMessages(messages);
+            })
+            .catch(() => {});
+        } else {
+          setActiveConv((prev) => (prev ? list.find((c) => c.id === prev.id) ?? prev : prev));
+        }
+      }
+    }
     return list;
   }, []);
 
@@ -100,6 +125,34 @@ export default function App() {
   useEffect(() => {
     conversationsRef.current = conversations;
   }, [conversations]);
+
+  useEffect(() => {
+    if (!activeConv) return;
+    let cancelled = false;
+    const tick = async () => {
+      if (document.hidden) return;
+      try {
+        const latest = await get<Message[]>(`/conversations/${activeConv.id}/messages?limit=120`);
+        if (cancelled) return;
+        setMessages((prev) => {
+          const map = new Map(prev.map((m) => [m.id, m]));
+          for (const message of latest) map.set(message.id, message);
+          const merged = Array.from(map.values()).sort(
+            (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+          );
+          messagesCache.current.set(activeConv.id, merged);
+          return merged;
+        });
+      } catch {
+        /* transient poll failure */
+      }
+    };
+    const timer = window.setInterval(tick, 6000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeConv?.id]);
 
   useEffect(() => {
     accountRef.current = activeAccount;
