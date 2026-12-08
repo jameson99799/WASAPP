@@ -117,13 +117,25 @@ export function Chat({ conversation, messages, templates, conversations, setting
   useEffect(() => {
     if (!conversation.isGroup) return;
     let cancelled = false;
-    void get<ConversationDetails>(`/conversations/${conversation.id}/details`)
-      .then((d) => {
-        if (!cancelled) setDetails(d);
-      })
-      .catch(() => {});
+    let timer: number | null = null;
+    const load = async (attempt: number) => {
+      try {
+        const d = await get<ConversationDetails>(`/conversations/${conversation.id}/details`);
+        if (cancelled) return;
+        setDetails(d);
+        if (d.isGroup && d.participants.length === 0 && attempt < 4) {
+          timer = window.setTimeout(() => void load(attempt + 1), 1600);
+        }
+      } catch {
+        if (!cancelled && attempt < 4) {
+          timer = window.setTimeout(() => void load(attempt + 1), 1800);
+        }
+      }
+    };
+    void load(0);
     return () => {
       cancelled = true;
+      if (timer) window.clearTimeout(timer);
     };
   }, [conversation.id, conversation.isGroup]);
 

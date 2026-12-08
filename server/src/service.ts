@@ -860,6 +860,19 @@ export async function sendMediaMessage(
   db.prepare(
     'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(id, conv.id, accountId, sent.id ?? null, 'out', kind, text, null, null, null, null, 'sent', at, null);
+  // Keep our own copy: outgoing media must load instantly even if OpenWA cannot serve it later.
+  try {
+    const cacheDir = path.join(config.dataDir, 'media-cache');
+    if (!existsSync(cacheDir)) mkdirSync(cacheDir, { recursive: true });
+    const cacheKey = id.replace(/[^A-Za-z0-9_-]/g, '_');
+    writeFileSync(path.join(cacheDir, `${cacheKey}.bin`), file.buffer);
+    writeFileSync(
+      path.join(cacheDir, `${cacheKey}.json`),
+      JSON.stringify({ contentType: file.mimetype || 'application/octet-stream', at: Date.now() }),
+    );
+  } catch {
+    /* cache is best effort */
+  }
   db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, conv.id);
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
   broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
@@ -909,8 +922,8 @@ function delay(ms: number): Promise<void> {
 function withMediaSlot<T>(task: () => Promise<T>): Promise<T> {
   const run = mediaGate.then(task, task);
   mediaGate = run.then(
-    () => delay(280),
-    () => delay(280),
+    () => delay(120),
+    () => delay(120),
   );
   return run;
 }
@@ -958,7 +971,7 @@ export async function getMessageMedia(messageId: string) {
 
   let last: { status: number; contentType: string; bytes: ArrayBuffer; detail?: string } | null = null;
   const pa = toProviderAccount(account);
-  const waMessageId = m.wa_message_id;
+  const waMessageId = lookupStoredMessageId(String(pa.config.sessionId ?? ''), m.wa_message_id) ?? m.wa_message_id;
   const getMedia = provider.getMedia!;
   for (const chatId of candidates) {
     const result = await withMediaSlot(async () => {
@@ -1552,7 +1565,11 @@ export async function getConversationDetails(conversationId: string) {
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
   const sessionId = String(pa.config.sessionId ?? '');
-  const info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
+  let info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
+  for (let attempt = 0; !info && attempt < 3; attempt += 1) {
+    await delay(900);
+    info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
+  }
   const rawParticipants: any[] = Array.isArray(info?.participants) ? info.participants : [];
   const { getProfilePictures } = await import('./providers/openwa.js');
 

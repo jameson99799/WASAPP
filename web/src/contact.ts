@@ -90,7 +90,7 @@ export function senderTitle(message: { senderName: string | null; senderId: stri
   }
   if (message.senderPhone) return formatPhone(message.senderPhone);
   if (message.senderName && !isNumericName(message.senderName)) return message.senderName;
-  return formatPhone(message.senderId || '') || message.senderName || '';
+  return formatPhone(message.senderId || '') || (message.senderName && message.senderName !== '?' ? message.senderName : '群成员');
 }
 
 /** Replaces @123456789012345 with @Name / @+phone so mentions read like WhatsApp Web. */

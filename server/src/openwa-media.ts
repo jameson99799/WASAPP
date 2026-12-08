@@ -117,6 +117,10 @@ export function lookupStoredMessageId(sessionId: string, messageId: string): str
       .prepare('SELECT waMessageId FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId = ? LIMIT 1')
       .get(sessionId, id) as { waMessageId?: string } | undefined;
     if (exact?.waMessageId) return exact.waMessageId;
+    const rowByUuid = opened.db
+      .prepare('SELECT waMessageId FROM messages WHERE sessionId = ? AND (waMessageId = ? OR id = ?) LIMIT 1')
+      .get(sessionId, id, id) as { waMessageId?: string } | undefined;
+    if (rowByUuid?.waMessageId) return rowByUuid.waMessageId;
     const short = id.split('_').pop() ?? id;
     if (short.length >= 5) {
       const row = opened.db

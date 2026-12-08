@@ -452,7 +452,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
               : 'OpenWA 返回错误，请检查账号连接状态。'),
         });
       }
-      return reply.type(result.contentType).send(Buffer.from(result.bytes));
+      return reply.type(result.contentType).header('Cache-Control', 'private, max-age=86400').send(Buffer.from(result.bytes));
     } catch (e) {
       return fail(reply, e);
     }
@@ -694,7 +694,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (existsSync(bin) && existsSync(meta)) {
       try {
         const info = JSON.parse(readFileSync(meta, 'utf8')) as { contentType?: string };
-        return reply.type(info.contentType || 'image/jpeg').send(readFileSync(bin));
+        return reply.type(info.contentType || 'image/jpeg').header('Cache-Control', 'public, max-age=604800').send(readFileSync(bin));
       } catch {
         /* refetch */
       }
@@ -714,7 +714,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       } catch {
         /* cache is best effort */
       }
-      return reply.type(contentType).send(bytes);
+      return reply.type(contentType).header('Cache-Control', 'public, max-age=604800').send(bytes);
     } catch {
       return reply.code(404).send({ error: 'avatar unavailable' });
     }
@@ -867,7 +867,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.4.6',
+    version: '0.4.7',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
