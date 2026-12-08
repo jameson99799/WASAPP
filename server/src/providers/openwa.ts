@@ -89,12 +89,35 @@ export async function registerWebhook(
   url: string,
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
-      method: 'POST',
-      headers: headers(account),
-      body: JSON.stringify({ url, events: ['message.received', 'presence.update'] }),
-      signal: AbortSignal.timeout(15_000),
-    });
+    const events = ['message.received', 'message.sent', 'presence.update'];
+    // Reuse the existing webhook instead of stacking duplicates; older versions registered
+    // only message.received, so the event list must be updated in place.
+    let existingId = '';
+    try {
+      const listRes = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
+        headers: headers(account),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (listRes.ok) {
+        const data = await readJson(listRes);
+        const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.webhooks) ? data.webhooks : [];
+        const found = list.find((item) => String(item?.url ?? '') === url);
+        existingId = String(found?.id ?? '');
+      }
+    } catch {
+      /* creation below still works */
+    }
+    const res = await fetch(
+      existingId
+        ? `${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks/${encodeURIComponent(existingId)}`
+        : `${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks`,
+      {
+        method: existingId ? 'PUT' : 'POST',
+        headers: headers(account),
+        body: JSON.stringify({ url, events }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
     if (!res.ok) {
       const data = await readJson(res);
       return { ok: false, error: `${res.status}: ${JSON.stringify(data).slice(0, 160)}` };

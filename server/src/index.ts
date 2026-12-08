@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { config } from './config.js';
 import { verifyToken } from './auth.js';
 import { registerRoutes } from './routes.js';
+import { ensureWebhooks } from './service.js';
 import { addClient } from './ws.js';
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024 });
@@ -75,3 +76,8 @@ if (fs.existsSync(config.webDist)) {
 
 await app.listen({ port: config.port, host: config.host });
 app.log.info(`WA 客服台 API ready: http://localhost:${config.port}  (access key: ${config.accessKey})`);
+void ensureWebhooks()
+  .then((n) => {
+    if (n > 0) app.log.info(`webhooks refreshed for ${n} OpenWA account(s)`);
+  })
+  .catch(() => {});

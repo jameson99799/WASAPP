@@ -1856,6 +1856,26 @@ export function resetAllSyncStatuses(): number {
   return Number(result.changes ?? 0);
 }
 
+/** Re-registers webhooks so own sends from WhatsApp Web arrive as `message.sent`. */
+export async function ensureWebhooks(): Promise<number> {
+  const base = (getSetting('server_address', config.publicBaseUrl) || config.publicBaseUrl || '').replace(/\/+$/, '');
+  if (!base) return 0;
+  const { registerWebhook } = await import('./providers/openwa.js');
+  let updated = 0;
+  const rows = getDb().prepare("SELECT * FROM accounts WHERE provider = 'openwa'").all() as unknown as AccountRow[];
+  for (const account of rows) {
+    const pa = toProviderAccount(account);
+    const sessionId = String(pa.config.sessionId ?? '');
+    if (!sessionId) continue;
+    const secret = config.webhookSecret ? `?secret=${encodeURIComponent(config.webhookSecret)}` : '';
+    const result = await registerWebhook(pa, sessionId, `${base}/api/webhooks/openwa/${account.id}${secret}`).catch(
+      () => ({ ok: false }),
+    );
+    if (result.ok) updated += 1;
+  }
+  return updated;
+}
+
 const transcribing = new Set<string>();
 /** Voice message → transcript (+ translated transcript). */
 export async function transcribeMessage(messageId: string) {
