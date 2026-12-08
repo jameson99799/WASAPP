@@ -33,6 +33,7 @@ export default function App() {
     autoLoadAudio: true,
     draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'],
     timeColor: '#667781',
+    chatSyncLimit: 500,
     publicBaseUrl: '',
   });
   const [tab, setTab] = useState<Tab>('chats');

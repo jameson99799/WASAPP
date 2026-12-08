@@ -79,10 +79,12 @@ export function senderTitle(message: { senderName: string | null; senderId: stri
     ),
   );
   if (hit) {
-    if (hit.number) return hit.name && !isNumericName(hit.name) ? hit.name : formatPhone(hit.number);
-    return hit.name || hit.waId;
+    if (hit.name && !isNumericName(hit.name)) return hit.name;
+    if (hit.pushName && !isNumericName(hit.pushName)) return `~${hit.pushName}`;
+    if (hit.number) return formatPhone(hit.number);
+    return hit.waId;
   }
-  if (message.senderName) {
+  if (message.senderName && message.senderName !== '?') {
     const byName = participants.find((p) => p.name === message.senderName || p.pushName === message.senderName);
     if (byName) return byName.name || formatPhone(byName.number || '') || byName.waId;
   }

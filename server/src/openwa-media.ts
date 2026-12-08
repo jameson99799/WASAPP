@@ -169,6 +169,101 @@ export function lookupLidsForPhone(phone: string): string[] {
 const lidPhoneCache = new Map<string, { value: string | null; at: number }>();
 const LID_CACHE_MS = 5 * 60 * 1000;
 
+/** Sender identity from OpenWA's stored Baileys proto (older group rows often lack `author`). */
+export function lookupStoredSender(
+  sessionId: string,
+  messageId: string,
+): { participant: string | null; pushName: string | null } | null {
+  const lookup = loadStoredMessage(sessionId, [messageId]);
+  if (!lookup) return null;
+  const message = lookup.message ?? {};
+  const key = message.key ?? {};
+  const participant = String(key.participant ?? message.participant ?? '');
+  const pushName = String(message.pushName ?? message.verifiedBizName ?? '').trim();
+  if (!participant && !pushName) return null;
+  return { participant: participant || null, pushName: pushName || null };
+}
+
+/** Batch variant of {@link lookupStoredSender} (one DB open for a whole chat page). */
+export function lookupStoredSenders(
+  sessionId: string,
+  messageIds: string[],
+): Map<string, { participant: string | null; pushName: string | null }> {
+  const result = new Map<string, { participant: string | null; pushName: string | null }>();
+  const ids = Array.from(new Set(messageIds.filter(Boolean)));
+  if (!sessionId || ids.length === 0) return result;
+  const opened = openDb();
+  if (!opened) return result;
+  try {
+    const exact = opened.db.prepare(
+      'SELECT waMessageId, serializedMessage FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId = ? LIMIT 1',
+    );
+    const suffix = opened.db.prepare(
+      'SELECT waMessageId, serializedMessage FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId LIKE ? ORDER BY createdAt DESC LIMIT 1',
+    );
+    const rowExact = opened.db.prepare(
+      'SELECT waMessageId, author, chatName, metadata FROM messages WHERE sessionId = ? AND waMessageId = ? LIMIT 1',
+    );
+    const rowSuffix = opened.db.prepare(
+      'SELECT waMessageId, author, chatName, metadata FROM messages WHERE sessionId = ? AND waMessageId LIKE ? ORDER BY createdAt DESC LIMIT 1',
+    );
+    for (const id of ids) {
+      let row = exact.get(sessionId, id) as { waMessageId?: string; serializedMessage?: string } | undefined;
+      let short = String(id).split('_').pop() ?? '';
+      if (!row?.serializedMessage) {
+        if (short.length >= 5) {
+          row = suffix.get(sessionId, `%${short}`) as { waMessageId?: string; serializedMessage?: string } | undefined;
+        }
+      }
+      if (row?.serializedMessage) {
+        const parsed = parseStoredMessage(row.serializedMessage);
+        if (parsed) {
+          const message = parsed.message ?? parsed;
+          const key = parsed.key ?? message.key ?? {};
+          const participant = String(key.participant ?? message.participant ?? '');
+          const pushName = String(parsed.pushName ?? message.pushName ?? '').trim();
+          if (participant || pushName) {
+            result.set(id, { participant: participant || null, pushName: pushName || null });
+            continue;
+          }
+        }
+      }
+      // Fall back to OpenWA's own message row (some legacy rows only have `author` there).
+      let metaRow = rowExact.get(sessionId, id) as
+        | { author?: string | null; chatName?: string | null; metadata?: string | null }
+        | undefined;
+      if (!metaRow && short.length >= 5) {
+        metaRow = rowSuffix.get(sessionId, `%${short}`) as
+          | { author?: string | null; chatName?: string | null; metadata?: string | null }
+          | undefined;
+      }
+      if (!metaRow) continue;
+      let participant = String(metaRow.author ?? '');
+      if (!participant && metaRow.metadata) {
+        try {
+          const meta = JSON.parse(metaRow.metadata);
+          participant = String(meta?.author ?? meta?.participant ?? meta?.sender ?? '');
+        } catch {
+          /* ignore */
+        }
+      }
+      const pushName = String(metaRow.chatName ?? '').trim();
+      if (participant || (pushName && pushName !== '?')) {
+        result.set(id, { participant: participant || null, pushName: pushName && pushName !== '?' ? pushName : null });
+      }
+    }
+    return result;
+  } catch {
+    return result;
+  } finally {
+    try {
+      opened.db.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /** lid -> E.164 phone from OpenWA's persisted mapping table (best effort). */
 export function lookupLidPhone(lid: string): string | null {
   const digits = String(lid ?? '').replace(/\D/g, '');

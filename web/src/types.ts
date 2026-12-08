@@ -118,6 +118,7 @@ export interface SettingsInfo {
   autoLoadAudio: boolean;
   draftLangs: string[];
   timeColor: string;
+  chatSyncLimit: number;
   publicBaseUrl: string;
 }
 

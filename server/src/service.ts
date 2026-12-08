@@ -3,7 +3,7 @@ import { providerFor, type ProviderAccount } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
-import { recoverOpenwaMedia, lookupLidPhone, lookupLidsForPhone, lookupStoredMessageId } from './openwa-media.js';
+import { recoverOpenwaMedia, lookupLidPhone, lookupLidsForPhone, lookupStoredMessageId, lookupStoredSender, lookupStoredSenders } from './openwa-media.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
@@ -271,22 +271,67 @@ export function messageDto(row: MessageRow) {
 }
 
 export function listMessages(conversationId: string, limit = 2000) {
-  const rows = getDb()
+  const db = getDb();
+  const rows = db
     .prepare(
       'SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
     )
     .all(conversationId, Math.min(limit, 5000)) as unknown as MessageRow[];
+
+  const conv = db.prepare('SELECT account_id, is_group FROM conversations WHERE id = ?').get(conversationId) as
+    | { account_id: string; is_group: number }
+    | undefined;
+  let sessionId = '';
+  if (conv?.is_group) {
+    const account = accountRow(conv.account_id);
+    try {
+      sessionId = String(JSON.parse(account?.config_json || '{}').sessionId ?? '');
+    } catch {
+      sessionId = '';
+    }
+  }
+  const missing = rows
+    .filter((row) => !row.sender_id || !row.sender_name)
+    .map((row) => row.wa_message_id ?? '')
+    .filter(Boolean);
+  const storedSenders = sessionId && missing.length > 0 ? lookupStoredSenders(sessionId, missing) : new Map();
+
   // History rows often carry only a LID as sender_id/sender_phone. Resolve those to real
   // phone numbers here so the chat can match senders against the group participant list.
   const mapped = new Map<string, string | null>();
+  const updateSender = db.prepare(
+    "UPDATE messages SET sender_id = COALESCE(sender_id, ?), sender_name = CASE WHEN sender_name IS NULL OR sender_name = '?' THEN ? ELSE sender_name END WHERE id = ?",
+  );
   return rows.map((row) => {
-    const raw = String(row.sender_phone ?? row.sender_id ?? '').replace(/\D/g, '');
-    let phone = row.sender_phone ?? null;
+    let senderId = row.sender_id;
+    let senderName = row.sender_name && row.sender_name !== '?' ? row.sender_name : null;
+    let senderPhone = row.sender_phone;
+    const stored = row.wa_message_id ? storedSenders.get(row.wa_message_id) : undefined;
+    if (stored) {
+      const participant = String(stored.participant ?? '');
+      const participantDigits = participant.replace(/@.*$/, '').replace(/\D/g, '');
+      if (!senderId && participantDigits) senderId = participantDigits;
+      if (!senderName && stored.pushName) senderName = stored.pushName;
+      if (!senderPhone && participantDigits && !/@lid$/i.test(participant)) {
+        senderPhone = participantDigits;
+      }
+      if ((senderId ?? row.sender_id) !== row.sender_id || senderName !== row.sender_name) {
+        try {
+          updateSender.run(senderId ?? null, senderName ?? null, row.id);
+        } catch {
+          /* best effort */
+        }
+      }
+    }
+    const raw = String(senderPhone ?? senderId ?? '').replace(/\D/g, '');
     if (raw) {
       if (!mapped.has(raw)) mapped.set(raw, lookupLidPhone(raw));
-      phone = mapped.get(raw) ?? phone;
+      senderPhone = mapped.get(raw) ?? senderPhone ?? null;
     }
-    return phone === row.sender_phone ? messageDto(row) : messageDto({ ...row, sender_phone: phone });
+    if (senderId === row.sender_id && senderPhone === row.sender_phone && senderName === row.sender_name) {
+      return messageDto(row);
+    }
+    return messageDto({ ...row, sender_id: senderId ?? null, sender_phone: senderPhone ?? null, sender_name: senderName ?? null });
   });
 }
 
@@ -496,22 +541,65 @@ export function getGlobalSyncJob(): GlobalSyncJob | null {
   return globalSyncJob;
 }
 
+/** Pulls the account's chat list so conversations that were never stored appear in the list. */
+export async function discoverAccountChats(
+  accountId: string,
+  limit = 500,
+): Promise<{ found: number; created: number; updated: number }> {
+  const account = accountRow(accountId);
+  if (!account || account.provider !== 'openwa') return { found: 0, created: 0, updated: 0 };
+  const pa = toProviderAccount(account);
+  const sessionId = String(pa.config.sessionId ?? '');
+  if (!sessionId) return { found: 0, created: 0, updated: 0 };
+  const { listChats, normalizeChatId } = await import('./providers/openwa.js');
+  const chats = await listChats(pa, sessionId, Math.min(Math.max(limit, 1), 1000));
+  const db = getDb();
+  let created = 0;
+  let updated = 0;
+
+  for (const chat of chats) {
+    const rawId = String(chat?.id ?? chat?.chatId ?? chat?.waChatId ?? '');
+    if (!rawId || /@broadcast$/i.test(rawId) || /@newsletter$/i.test(rawId)) continue;
+    const isGroup = Boolean(chat?.isGroup ?? /@g\.us$/i.test(rawId));
+    let waChatId = normalizeChatId(rawId);
+    if (!isGroup) {
+      const phone = lookupLidPhone(waChatId.replace(/@.*$/, ''));
+      if (phone) waChatId = `${phone}@c.us`;
+    }
+    const rawName = String(chat?.name ?? chat?.formattedTitle ?? chat?.contact?.name ?? chat?.pushName ?? '').trim();
+    const name = rawName || waChatId.replace(/@.*$/, '');
+    const existed = db
+      .prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
+      .get(accountId, waChatId);
+    const conv = ensureConversation(accountId, waChatId, name, isGroup);
+    if (!existed) created += 1;
+    else updated += 1;
+    const at = toMillis(chat?.timestamp) ?? toMillis(chat?.lastMessage?.timestamp) ?? 0;
+    if (!existed) {
+      db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, conv.id);
+    } else if (at > 0) {
+      db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
+    }
+    if (rawName && !/^[+\d\s()-]+$/.test(rawName)) {
+      db.prepare('UPDATE contacts SET name = CASE WHEN is_my_contact = 1 THEN name ELSE ? END WHERE id = ?').run(
+        rawName,
+        conv.contact_id,
+      );
+    }
+  }
+  return { found: chats.length, created, updated };
+}
+
 /** Syncs every openwa conversation that is not complete yet, one after another. */
 export function startGlobalSync(): GlobalSyncJob {
   if (globalSyncJob?.running) return globalSyncJob;
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT c.id, c.account_id, c.sync_status, ct.name AS contact_name
-       FROM conversations c JOIN contacts ct ON ct.id = c.contact_id`,
-    )
-    .all() as unknown as { id: string; account_id: string; sync_status: string | null; contact_name: string }[];
-  const openwaIds = new Set(listAccounts().filter((a) => a.provider === 'openwa').map((a) => a.id));
-  const targets = rows.filter((r) => openwaIds.has(r.account_id));
+  const openwaAccounts = listAccounts().filter((a) => a.provider === 'openwa');
+  const openwaIds = new Set(openwaAccounts.map((a) => a.id));
 
   const job: GlobalSyncJob = {
     running: true,
-    total: targets.length,
+    total: 0,
     completed: 0,
     messages: 0,
     currentConversationId: null,
@@ -523,6 +611,30 @@ export function startGlobalSync(): GlobalSyncJob {
   broadcast({ type: 'sync.all', job });
 
   void (async () => {
+    // Discover chats first: the account may have hundreds of chats while only a few dozen
+    // conversations were created previously. This is what makes them appear in the list.
+    const limit = Number(getSetting('chat_sync_limit', '500')) || 500;
+    for (const account of openwaAccounts) {
+      job.currentName = `正在获取对话列表：${account.name}`;
+      broadcast({ type: 'sync.all', job });
+      try {
+        await discoverAccountChats(account.id, limit);
+      } catch {
+        /* one account failing must not stop the rest */
+      }
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT c.id, c.account_id, c.sync_status, ct.name AS contact_name
+         FROM conversations c JOIN contacts ct ON ct.id = c.contact_id`,
+      )
+      .all() as unknown as { id: string; account_id: string; sync_status: string | null; contact_name: string }[];
+    const targets = rows.filter((r) => openwaIds.has(r.account_id));
+    job.total = targets.length;
+    job.currentName = null;
+    broadcast({ type: 'sync.all', job });
+
     for (const row of targets) {
       job.currentConversationId = row.id;
       job.currentName = row.contact_name;
@@ -1418,9 +1530,37 @@ export async function getConversationDetails(conversationId: string) {
   const { getProfilePictures } = await import('./providers/openwa.js');
 
   const senderRows = db
-    .prepare('SELECT DISTINCT sender_id FROM messages WHERE conversation_id = ? AND sender_id IS NOT NULL')
-    .all(resolvedId) as { sender_id: string }[];
-  const senderIds = senderRows.map((row) => String(row.sender_id)).filter(Boolean);
+    .prepare('SELECT id, wa_message_id, sender_id, sender_name, text, mentions_json FROM messages WHERE conversation_id = ?')
+    .all(resolvedId) as {
+    id: string;
+    wa_message_id: string | null;
+    sender_id: string | null;
+    sender_name: string | null;
+    text: string;
+    mentions_json: string | null;
+  }[];
+  const senderIds = new Set(senderRows.map((row) => String(row.sender_id ?? '')).filter(Boolean));
+  const missingSenderIds = senderRows
+    .filter((row) => !row.sender_id && row.wa_message_id)
+    .map((row) => String(row.wa_message_id));
+  if (missingSenderIds.length > 0) {
+    const recovered = lookupStoredSenders(sessionId, missingSenderIds);
+    const patch = db.prepare(
+      "UPDATE messages SET sender_id = COALESCE(sender_id, ?), sender_name = CASE WHEN sender_name IS NULL OR sender_name = '?' THEN ? ELSE sender_name END WHERE id = ?",
+    );
+    for (const row of senderRows) {
+      if ((row.sender_id && row.sender_name && row.sender_name !== '?') || !row.wa_message_id) continue;
+      const stored = recovered.get(row.wa_message_id);
+      if (!stored) continue;
+      const participantDigits = String(stored.participant ?? '').replace(/@.*$/, '').replace(/\D/g, '');
+      if (participantDigits) senderIds.add(participantDigits);
+      try {
+        patch.run(participantDigits || null, stored.pushName || null, row.id);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
   const ids = [...new Set([...rawParticipants.map((p) => String(p.id ?? '')), ...senderIds])].filter(Boolean);
   let pics: Record<string, string | null> = {};
   try {
@@ -1458,7 +1598,13 @@ export async function getConversationDetails(conversationId: string) {
     let existing = db
       .prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id = ? OR lid = ?) LIMIT 1')
       .get(fresh.account_id, waId, rawId.replace(/@.*$/, '')) as unknown as ContactRow | undefined;
-    const name = String(p.name ?? pushName ?? existing?.name ?? '').trim() || waId;
+    const rawName = String(p.name ?? '').trim();
+    const rawPush = String(pushName ?? '').trim();
+    const name =
+      (rawName && !/^[+\d\s()-]+$/.test(rawName) ? rawName : '') ||
+      (rawPush && !/^[+\d\s()-]+$/.test(rawPush) ? rawPush : '') ||
+      String(existing?.name ?? '').trim() ||
+      waId;
     const avatar = pics[rawId] ?? existing?.avatar ?? null;
     if (existing) {
       db.prepare(
@@ -1520,6 +1666,28 @@ export async function getConversationDetails(conversationId: string) {
     const digits = String(id).replace(/\D/g, '');
     const avatar = pics[id] ?? pics[`${digits}@lid`] ?? pics[`${digits}@c.us`] ?? null;
     rememberSender(id, avatar, lookupLidPhone(digits));
+  }
+  // Mentioned people may never have spoken in this group; resolve their LID from message text.
+  const mentionDigits = new Set<string>();
+  for (const row of senderRows) {
+    for (const match of String(row.text ?? '').matchAll(/@(\d{7,16})/g)) mentionDigits.add(match[1]);
+    if (row.mentions_json) {
+      try {
+        const list = JSON.parse(row.mentions_json);
+        if (Array.isArray(list)) {
+          for (const value of list) {
+            const digits = String(value).replace(/@.*$/, '').replace(/\D/g, '');
+            if (digits) mentionDigits.add(digits);
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  for (const digits of mentionDigits) {
+    const phone = lookupLidPhone(digits) || (digits.length < 14 ? digits : null);
+    if (phone) rememberSender(digits, senderAvatars[digits] ?? null, phone);
   }
 
   return {
@@ -1703,7 +1871,7 @@ export async function syncAccountHistory(
   const { listChats, listMessagesForChat, listContacts, getProfilePictures, normalizeChatId } = await import(
     './providers/openwa.js'
   );
-  const chatLimit = Math.min(Math.max(opts.chatLimit ?? 60, 1), 500);
+  const chatLimit = Math.min(Math.max(opts.chatLimit ?? 500, 1), 1000);
   const perChat = Math.min(Math.max(opts.messagesPerChat ?? 30, 1), 100);
 
   const chats = await listChats(pa, sessionId, chatLimit);

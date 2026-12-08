@@ -675,6 +675,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       autoLoadAudio: getSetting('auto_load_audio', '1') === '1',
       draftLangs,
       timeColor: getSetting('time_color', '#667781'),
+      chatSyncLimit: Number(getSetting('chat_sync_limit', '500')) || 500,
       publicBaseUrl: config.publicBaseUrl,
     };
   }
@@ -717,6 +718,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (typeof body.timeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.timeColor)) {
       db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('time_color', body.timeColor);
+    }
+    if (typeof body.chatSyncLimit === 'number' && Number.isFinite(body.chatSyncLimit)) {
+      const limit = Math.max(1, Math.min(1000, Math.trunc(body.chatSyncLimit)));
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('chat_sync_limit', String(limit));
     }
     return settingsPayload();
   });
@@ -787,7 +792,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.4.0',
+    version: '0.4.1',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

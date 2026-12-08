@@ -480,6 +480,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const missingDraft = currentDraft && currentDraft !== 'contact' && !draftChoices.includes(currentDraft);
   const regionClock = region ? localTime(region.tz) : '';
   const participants: GroupParticipant[] = details?.participants ?? [];
+  const participantName = (p: GroupParticipant) =>
+    !/^[+\d\s()-]+$/.test(p.name) && p.name
+      ? p.name
+      : p.pushName
+        ? `~${p.pushName}`
+        : formatPhone(p.number || '') || p.waId;
   const participantOf = (message: Message) => {
     const ids = Array.from(
       new Set([message.senderPhone, message.senderId].map((value) => digitsOf(value)).filter(Boolean)),
@@ -976,9 +982,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
               <div className="wa-participants">
                 {participants.map((p) => (
                   <button key={p.id} className="wa-participant" onClick={() => setMemberView(p)}>
-                    <Avatar name={p.name} src={p.avatar} size={38} />
+                    <Avatar name={participantName(p)} src={p.avatar} size={38} />
                     <div>
-                      <strong>{p.name}</strong>
+                      <strong>{participantName(p)}</strong>
                       <span className="muted">
                         {p.number ? formatPhone(p.number) : p.pushName ? `~${p.pushName}` : '号码未知'}
                         {p.isSuperAdmin ? ' · 群主' : p.isAdmin ? ' · 管理员' : ''}
@@ -1042,8 +1048,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
           return (
             <div className="wa-contact">
               <div className="wa-contact-hero">
-                <Avatar name={memberView.name} src={memberView.avatar} size={96} />
-                <h3>{memberView.name}</h3>
+                <Avatar name={participantName(memberView)} src={memberView.avatar} size={96} />
+                <h3>{participantName(memberView)}</h3>
                 {memberView.pushName && <span className="wa-username">~{memberView.pushName}</span>}
                 {memberView.number && <span className="wa-phone">{formatPhone(memberView.number)}</span>}
                 {memberRegion && (

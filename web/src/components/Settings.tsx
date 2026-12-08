@@ -458,7 +458,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     onToast('ok', '正在同步历史…');
     try {
       const r = await post<{ conversations: number; messages: number; failed?: number }>(`/accounts/${acc.id}/sync-history`, {
-        chatLimit: 60,
+        chatLimit: settings.chatSyncLimit || 500,
         messagesPerChat: 30,
       });
       await onRefresh();
@@ -694,6 +694,18 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               {globalSync?.running && (
                 <div className="kv"><span>当前</span><code>{globalSync.currentName ?? '准备中…'}</code></div>
               )}
+              <div className="kv">
+                <span>获取对话数量</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  className="input input-inline"
+                  value={settings.chatSyncLimit || 500}
+                  onChange={(e) => updatePrefs({ chatSyncLimit: Number(e.target.value) || 500 })}
+                />
+              </div>
+              <p className="field-hint">WhatsApp 有几百个对话时调到 1000，然后点「重置并全部重同步」。</p>
               <div className="sync-bar">
                 <i
                   style={{
