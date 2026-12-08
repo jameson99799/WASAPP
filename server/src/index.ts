@@ -58,7 +58,16 @@ if (fs.existsSync(config.webDist)) {
     if ((req.raw.url ?? '').startsWith('/api/')) {
       return reply.code(404).send({ error: 'not found' });
     }
+    // A missing hashed asset must be a real 404, not index.html with a JS MIME type.
+    if ((req.raw.url ?? '').startsWith('/assets/')) {
+      return reply.code(404).send({ error: 'asset not found' });
+    }
     return reply.sendFile('index.html');
+  });
+  app.addHook('onSend', async (req, reply, payload) => {
+    const url = req.raw.url ?? '';
+    if (url === '/' || url.startsWith('/index.html')) reply.header('Cache-Control', 'no-store');
+    return payload;
   });
   app.log.info(`serving web build from ${config.webDist}`);
 }
