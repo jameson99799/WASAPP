@@ -9,7 +9,7 @@ import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob } from './MediaInline';
 import {
-  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
+  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
   LangPill, Sheet, timeOf,
 } from './ui';
 
@@ -78,12 +78,29 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [editText, setEditText] = useState('');
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [headerMenu, setHeaderMenu] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [attachMode, setAttachMode] = useState<'media' | 'sticker' | 'album'>('media');
+  const [richMode, setRichMode] = useState<'location' | 'contact' | 'poll' | null>(null);
+  const [richForm, setRichForm] = useState({
+    lat: '',
+    lng: '',
+    description: '',
+    name: '',
+    number: '',
+    question: '',
+    options: '',
+  });
+  const [groupForm, setGroupForm] = useState({ subject: '', description: '', member: '' });
+  const [invite, setInvite] = useState('');
+  const [labels, setLabels] = useState<any[]>([]);
+  const [chatLabels, setChatLabels] = useState<any[]>([]);
   const [details, setDetails] = useState<ConversationDetails | null>(null);
   const [presence, setPresence] = useState<{ state: string; lastSeen: number | null; groupOnlineCount: number | null } | null>(
     null,
   );
   const [memberView, setMemberView] = useState<GroupParticipant | null>(null);
   const [receiptView, setReceiptView] = useState<{ status: string; receipts: any } | null>(null);
+  const [reactionsView, setReactionsView] = useState<any[] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
@@ -140,6 +157,25 @@ export function Chat({ conversation, messages, templates, conversations, setting
       if (timer) window.clearInterval(timer);
     };
   }, [conversation.id]);
+
+  useEffect(() => {
+    if (!details?.isGroup) return;
+    setGroupForm((prev) => ({
+      ...prev,
+      subject: details.group?.name ?? prev.subject,
+      description: details.group?.description ?? prev.description,
+    }));
+  }, [details]);
+
+  useEffect(() => {
+    if (!contactOpen) return;
+    get<any[]>(`/labels?accountId=${encodeURIComponent(conversation.accountId)}`)
+      .then(setLabels)
+      .catch(() => setLabels([]));
+    get<any[]>(`/conversations/${conversation.id}/labels`)
+      .then(setChatLabels)
+      .catch(() => setChatLabels([]));
+  }, [contactOpen, conversation.id, conversation.accountId]);
 
   useEffect(() => {
     if (!conversation.isGroup) return;
@@ -229,6 +265,23 @@ export function Chat({ conversation, messages, templates, conversations, setting
     try {
       const data = await get<{ status: string; receipts: any }>(`/messages/${message.id}/receipts`);
       setReceiptView({ status: data.status, receipts: data.receipts });
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function loadReactions(message: Message) {
+    try {
+      setReactionsView(await get<any[]>(`/messages/${message.id}/reactions`));
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function togglePin(message: Message, pinned: boolean) {
+    try {
+      await post(`/messages/${message.id}/pin`, { pinned });
+      onToast('ok', pinned ? '已置顶消息' : '已取消置顶');
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -498,28 +551,119 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function pickFile(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files ?? []);
     event.target.value = '';
-    if (!file) return;
-    if (file.size > 25 * 1024 * 1024) {
-      onToast('err', '文件超过 25MB');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        await post(`/conversations/${conversation.id}/media`, {
-          base64: String(reader.result),
-          mimetype: file.type || 'application/octet-stream',
-          filename: file.name,
-        });
-        await onRefreshMessages();
-        onToast('ok', '已发送');
-      } catch (e: any) {
-        onToast('err', e.message);
+    if (files.length === 0) return;
+    const readFile = (file: File) =>
+      new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error ?? new Error('读取失败'));
+        reader.readAsDataURL(file);
+      });
+    try {
+      if (attachMode === 'album') {
+        const items = [];
+        for (const file of files.slice(0, 30)) {
+          if (!file.type.startsWith('image/')) continue;
+          if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB');
+          const data = await readFile(file);
+          items.push({ base64: data.split(',')[1], mimetype: file.type, caption: '' });
+        }
+        if (items.length < 2) throw new Error('相册至少选择 2 张图片');
+        await post(`/conversations/${conversation.id}/album`, { items });
+      } else {
+        const file = files[0];
+        if (file.size > 25 * 1024 * 1024) throw new Error('文件超过 25MB');
+        const data = await readFile(file);
+        const base64 = data.split(',')[1];
+        if (attachMode === 'sticker') {
+          await post(`/conversations/${conversation.id}/sticker`, {
+            base64,
+            mimetype: file.type || 'image/webp',
+            filename: file.name,
+          });
+        } else {
+          await post(`/conversations/${conversation.id}/media`, {
+            base64,
+            mimetype: file.type || 'application/octet-stream',
+            filename: file.name,
+          });
+        }
       }
-    };
-    reader.readAsDataURL(file);
+      setAttachOpen(false);
+      await onRefreshMessages();
+      onToast('ok', '已发送');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function sendRich() {
+    if (!richMode) return;
+    try {
+      if (richMode === 'location') {
+        await post(`/conversations/${conversation.id}/location`, {
+          latitude: Number(richForm.lat),
+          longitude: Number(richForm.lng),
+          description: richForm.description,
+        });
+      } else if (richMode === 'contact') {
+        await post(`/conversations/${conversation.id}/contact`, {
+          name: richForm.name,
+          number: richForm.number,
+        });
+      } else {
+        await post(`/conversations/${conversation.id}/poll`, {
+          name: richForm.question,
+          options: richForm.options
+            .split('\n')
+            .map((item) => item.trim())
+            .filter(Boolean),
+        });
+      }
+      setRichMode(null);
+      await onRefreshMessages();
+      onToast('ok', '已发送');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function groupAction(action: 'add' | 'remove' | 'promote' | 'demote', id?: string) {
+    const participants = id ? [id] : groupForm.member.split(/[\s,;]+/).filter(Boolean);
+    if (participants.length === 0) return;
+    try {
+      await post(`/conversations/${conversation.id}/group/participants`, { action, participants });
+      setGroupForm((prev) => ({ ...prev, member: '' }));
+      const d = await get<ConversationDetails>(`/conversations/${conversation.id}/details`);
+      setDetails(d);
+      onToast('ok', '群成员已更新');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveGroup() {
+    try {
+      const updated = await patch<Conversation>(`/conversations/${conversation.id}/group`, {
+        subject: groupForm.subject,
+        description: groupForm.description,
+      });
+      await onConversationUpdated(updated);
+      onToast('ok', '群资料已更新');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function loadInvite() {
+    try {
+      const data = await get<any>(`/conversations/${conversation.id}/group/invite`);
+      setInvite(String(data?.inviteLink ?? data?.link ?? ''));
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
   }
 
   async function translateAll() {
@@ -929,10 +1073,17 @@ export function Chat({ conversation, messages, templates, conversations, setting
             ))}
             {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
           </select>
-          <button className="icon-btn" title="发送图片/文件" onClick={() => fileRef.current?.click()}>
+          <button className="icon-btn" title="发送图片/文件/位置/投票" onClick={() => setAttachOpen(true)}>
             <IconPaperclip />
           </button>
-          <input ref={fileRef} type="file" hidden onChange={pickFile} />
+          <input
+            ref={fileRef}
+            type="file"
+            hidden
+            multiple={attachMode === 'album'}
+            accept={attachMode === 'sticker' ? 'image/*' : attachMode === 'album' ? 'image/*' : undefined}
+            onChange={pickFile}
+          />
           <button className="icon-btn" title="话术" onClick={() => setTplOpen(true)}>
             <IconBook />
           </button>
@@ -1002,6 +1153,102 @@ export function Chat({ conversation, messages, templates, conversations, setting
               <p>{t.body}</p>
             </button>
           ))}
+        </div>
+      </Sheet>
+
+      <Sheet open={attachOpen} title="发送内容" onClose={() => setAttachOpen(false)}>
+        <div className="attach-grid">
+          {[
+            { icon: '🖼️', label: '图片 / 文件', mode: 'media' as const },
+            { icon: '🧩', label: '相册', mode: 'album' as const },
+            { icon: '🎨', label: '贴纸', mode: 'sticker' as const },
+          ].map((item) => (
+            <button
+              key={item.mode}
+              onClick={() => {
+                setAttachMode(item.mode);
+                setAttachOpen(false);
+                setTimeout(() => fileRef.current?.click(), 50);
+              }}
+            >
+              <span>{item.icon}</span>
+              {item.label}
+            </button>
+          ))}
+          <button onClick={() => { setAttachOpen(false); setRichMode('location'); }}>
+            <span>📍</span>位置
+          </button>
+          <button onClick={() => { setAttachOpen(false); setRichMode('contact'); }}>
+            <span>👤</span>联系人
+          </button>
+          <button onClick={() => { setAttachOpen(false); setRichMode('poll'); }}>
+            <span>📊</span>投票
+          </button>
+        </div>
+      </Sheet>
+
+      <Sheet
+        open={!!richMode}
+        title={richMode === 'location' ? '发送位置' : richMode === 'contact' ? '发送联系人' : '发起投票'}
+        onClose={() => setRichMode(null)}
+      >
+        <div className="form">
+          {richMode === 'location' && (
+            <>
+              <Field label="纬度">
+                <input className="input" value={richForm.lat} onChange={(e) => setRichForm({ ...richForm, lat: e.target.value })} placeholder="例如 22.543096" />
+              </Field>
+              <Field label="经度">
+                <input className="input" value={richForm.lng} onChange={(e) => setRichForm({ ...richForm, lng: e.target.value })} placeholder="例如 114.057865" />
+              </Field>
+              <Field label="描述">
+                <input className="input" value={richForm.description} onChange={(e) => setRichForm({ ...richForm, description: e.target.value })} placeholder="可选" />
+              </Field>
+              <button
+                className="btn btn-ghost btn-block"
+                onClick={() =>
+                  navigator.geolocation?.getCurrentPosition(
+                    (pos) =>
+                      setRichForm((prev) => ({
+                        ...prev,
+                        lat: String(pos.coords.latitude),
+                        lng: String(pos.coords.longitude),
+                      })),
+                    () => onToast('err', '无法获取当前位置，请手动填写'),
+                  )
+                }
+              >
+                使用当前位置
+              </button>
+            </>
+          )}
+          {richMode === 'contact' && (
+            <>
+              <Field label="姓名">
+                <input className="input" value={richForm.name} onChange={(e) => setRichForm({ ...richForm, name: e.target.value })} />
+              </Field>
+              <Field label="手机号">
+                <input className="input" value={richForm.number} onChange={(e) => setRichForm({ ...richForm, number: e.target.value })} placeholder="含国家码" />
+              </Field>
+            </>
+          )}
+          {richMode === 'poll' && (
+            <>
+              <Field label="投票问题">
+                <input className="input" value={richForm.question} onChange={(e) => setRichForm({ ...richForm, question: e.target.value })} />
+              </Field>
+              <Field label="选项（每行一个，2–12 个）">
+                <textarea
+                  className="input textarea"
+                  rows={5}
+                  value={richForm.options}
+                  onChange={(e) => setRichForm({ ...richForm, options: e.target.value })}
+                  placeholder={'选项 1\n选项 2\n选项 3'}
+                />
+              </Field>
+            </>
+          )}
+          <button className="btn btn-primary btn-block" onClick={sendRich}>发送</button>
         </div>
       </Sheet>
 
@@ -1139,6 +1386,91 @@ export function Chat({ conversation, messages, templates, conversations, setting
             </>
           )}
 
+          {conversation.isGroup && (
+            <details className="wa-edit">
+              <summary>群组管理</summary>
+              <div className="form">
+                <Field label="群名称">
+                  <input
+                    className="input"
+                    value={groupForm.subject}
+                    onChange={(e) => setGroupForm({ ...groupForm, subject: e.target.value })}
+                  />
+                </Field>
+                <Field label="群描述">
+                  <textarea
+                    className="input textarea"
+                    rows={3}
+                    value={groupForm.description}
+                    onChange={(e) => setGroupForm({ ...groupForm, description: e.target.value })}
+                  />
+                </Field>
+                <button className="btn btn-primary btn-block" onClick={saveGroup}>保存群资料</button>
+                <div className="kv">
+                  <input
+                    className="input input-inline"
+                    value={groupForm.member}
+                    onChange={(e) => setGroupForm({ ...groupForm, member: e.target.value })}
+                    placeholder="手机号，多个用逗号分隔"
+                  />
+                  <button className="btn-mini" onClick={() => groupAction('add')}>添加成员</button>
+                </div>
+                <button className="btn btn-ghost btn-block" onClick={loadInvite}>获取群邀请链接</button>
+                {invite && (
+                  <div className="kv">
+                    <input className="input input-inline" readOnly value={invite} />
+                    <button className="icon-btn" onClick={() => navigator.clipboard.writeText(invite)}>
+                      <IconCopy size={15} />
+                    </button>
+                  </div>
+                )}
+                <button
+                  className="btn btn-ghost btn-block danger"
+                  onClick={async () => {
+                    if (!window.confirm('确认退出这个群组？')) return;
+                    try {
+                      await post(`/conversations/${conversation.id}/group/leave`);
+                      onToast('ok', '已退出群组');
+                    } catch (e: any) {
+                      onToast('err', e.message);
+                    }
+                  }}
+                >
+                  退出群组
+                </button>
+              </div>
+            </details>
+          )}
+
+          {labels.length > 0 && (
+            <div className="wa-labels">
+              <div className="wa-section-head"><span>标签</span></div>
+              <div className="label-wrap">
+                {labels.map((label) => {
+                  const active = chatLabels.some((item) => String(item.id) === String(label.id));
+                  return (
+                    <button
+                      key={label.id}
+                      className={`label-chip ${active ? 'on' : ''}`}
+                      style={{ borderColor: label.hexColor || undefined }}
+                      onClick={async () => {
+                        try {
+                          if (active) await del(`/conversations/${conversation.id}/labels/${label.id}`);
+                          else await post(`/conversations/${conversation.id}/labels`, { labelId: label.id });
+                          setChatLabels(await get(`/conversations/${conversation.id}/labels`));
+                        } catch (e: any) {
+                          onToast('err', e.message);
+                        }
+                      }}
+                    >
+                      {label.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <details className="wa-edit">
             <summary>编辑联系人资料</summary>
             <div className="form">
@@ -1221,6 +1553,18 @@ export function Chat({ conversation, messages, templates, conversations, setting
                     <span>@</span>
                     <small>提及</small>
                   </button>
+                  {conversation.isGroup && (
+                    <>
+                      <button onClick={() => { void groupAction(memberView.isAdmin ? 'demote' : 'promote', memberView.waId); setMemberView(null); }}>
+                        <span>🛡️</span>
+                        <small>{memberView.isAdmin ? '取消管理员' : '设为管理员'}</small>
+                      </button>
+                      <button onClick={() => { if (window.confirm(`移出群成员 ${memberView.name}？`)) { void groupAction('remove', memberView.waId); setMemberView(null); } }}>
+                        <span>➖</span>
+                        <small>移出群</small>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
               <div className="wa-facts">
@@ -1267,6 +1611,21 @@ export function Chat({ conversation, messages, templates, conversations, setting
         )}
       </Sheet>
 
+      <Sheet open={reactionsView !== null} title="表情回应" onClose={() => setReactionsView(null)}>
+        <div className="form">
+          {reactionsView?.length ? (
+            reactionsView.map((r: any) => (
+              <div className="kv" key={`${r.emoji}-${r.senderId || ''}`}>
+                <span>{r.emoji}</span>
+                <code>{formatPhone(r.senderId || '') || r.senderId || ''}</code>
+              </div>
+            ))
+          ) : (
+            <p className="muted">还没有表情回应</p>
+          )}
+        </div>
+      </Sheet>
+
       <Sheet open={headerMenu} title="会话操作" onClose={() => setHeaderMenu(false)}>
         <div className="menu-list">
           <button onClick={() => applyFlag({ muted: !conversation.muted })}>
@@ -1293,6 +1652,37 @@ export function Chat({ conversation, messages, templates, conversations, setting
             }}
           >
             刷新联系人/群资料
+          </button>
+          <button
+            className="danger"
+            onClick={async () => {
+              setHeaderMenu(false);
+              if (!window.confirm('清空这个聊天的全部本地和 WhatsApp 消息？')) return;
+              try {
+                await del(`/conversations/${conversation.id}/messages`);
+                await onRefreshMessages();
+                onToast('ok', '聊天记录已清空');
+              } catch (e: any) {
+                onToast('err', e.message);
+              }
+            }}
+          >
+            清空聊天记录
+          </button>
+          <button
+            className="danger"
+            onClick={async () => {
+              setHeaderMenu(false);
+              if (!window.confirm('删除这个会话？')) return;
+              try {
+                await del(`/conversations/${conversation.id}`);
+                onBack();
+              } catch (e: any) {
+                onToast('err', e.message);
+              }
+            }}
+          >
+            删除会话
           </button>
         </div>
       </Sheet>
@@ -1323,6 +1713,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 </button>
                 <button onClick={() => { void loadReceipts(menuMsg); setMenuMsg(null); }}>
                   送达 / 已读详情
+                </button>
+                <button onClick={() => { void loadReactions(menuMsg); setMenuMsg(null); }}>
+                  查看表情回应
+                </button>
+                <button onClick={() => { void togglePin(menuMsg, true); setMenuMsg(null); }}>
+                  置顶消息
+                </button>
+                <button onClick={() => { void togglePin(menuMsg, false); setMenuMsg(null); }}>
+                  取消置顶
                 </button>
               </>
             )}

@@ -1163,6 +1163,237 @@ export async function setConversationFlags(
   return dto;
 }
 
+async function providerContext(conversationId: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(conv.account_id);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  return { db, conv, account, pa, provider: await providerFor(pa) };
+}
+
+export async function sendLocation(conversationId: string, input: { latitude: number; longitude: number; description?: string; address?: string }) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendLocation) throw new Error('该账号不支持发送位置');
+  const sent = await provider.sendLocation(pa, conv.wa_chat_id, input);
+  return ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: `📍 ${input.description || input.address || `${input.latitude}, ${input.longitude}`}`,
+    type: 'location',
+    fromMe: true,
+    waMessageId: sent.id,
+    isGroup: Boolean(conv.is_group),
+  });
+}
+
+export async function sendContactCard(conversationId: string, input: { name: string; number: string }) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendContact) throw new Error('该账号不支持发送联系人');
+  const sent = await provider.sendContact(pa, conv.wa_chat_id, input);
+  return ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: `📇 ${input.name} +${input.number}`,
+    type: 'contact',
+    fromMe: true,
+    waMessageId: sent.id,
+    isGroup: Boolean(conv.is_group),
+  });
+}
+
+export async function sendPoll(conversationId: string, input: { name: string; options: string[]; allowMultipleAnswers?: boolean }) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendPoll) throw new Error('该账号不支持发送投票');
+  const sent = await provider.sendPoll(pa, conv.wa_chat_id, input);
+  return ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: `📊 ${input.name}\n${input.options.join(' / ')}`,
+    type: 'poll',
+    fromMe: true,
+    waMessageId: sent.id,
+    isGroup: Boolean(conv.is_group),
+  });
+}
+
+export async function sendSticker(conversationId: string, media: { base64: string; mimetype: string; filename?: string }) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendSticker) throw new Error('该账号不支持发送贴纸');
+  const sent = await provider.sendSticker(pa, conv.wa_chat_id, media);
+  return ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: '[贴纸]',
+    type: 'sticker',
+    fromMe: true,
+    waMessageId: sent.id,
+    isGroup: Boolean(conv.is_group),
+  });
+}
+
+export async function sendAlbum(conversationId: string, items: { base64: string; mimetype: string; caption?: string }[]) {
+  const { conv, provider, pa, account } = await providerContext(conversationId);
+  if (!provider.sendAlbum) throw new Error('该账号不支持相册');
+  const result = await provider.sendAlbum(pa, conv.wa_chat_id, items);
+  const ids: string[] = Array.isArray(result?.messages) ? result.messages.map((m: any) => String(m.messageId ?? '')) : [];
+  const message = ingest(account.id, {
+    waChatId: conv.wa_chat_id,
+    text: `[相册] ${items.length} 张图片`,
+    type: 'image',
+    fromMe: true,
+    waMessageId: ids[0] || undefined,
+    isGroup: Boolean(conv.is_group),
+  });
+  return { message, ids };
+}
+
+export async function createGroupConversation(accountId: string, name: string, participants: string[]) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.createGroup) throw new Error('该账号不支持创建群组');
+  const result = await provider.createGroup(
+    pa,
+    name,
+    participants.map((p) => (p.includes('@') ? p : `${p.replace(/\D/g, '')}@c.us`)),
+  );
+  const groupId = String(result?.id ?? result?.groupId ?? '');
+  if (!groupId) throw new Error('创建群组失败：未返回群 ID');
+  const conv = ensureConversation(accountId, groupId, String(result?.name ?? name), true);
+  await refreshConversationContact(conv.id).catch(() => {});
+  return conversationDto(conv.id);
+}
+
+export async function manageGroupParticipants(
+  conversationId: string,
+  action: 'add' | 'remove' | 'promote' | 'demote',
+  participants: string[],
+) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!conv.is_group) throw new Error('不是群组会话');
+  if (!provider.groupParticipants) throw new Error('该账号不支持群成员管理');
+  const result = await provider.groupParticipants(
+    pa,
+    conv.wa_chat_id,
+    action,
+    participants.map((p) => (p.includes('@') ? p : `${p.replace(/\D/g, '')}@c.us`)),
+  );
+  await refreshConversationContact(conversationId).catch(() => {});
+  broadcast({ type: 'conversation.updated', conversation: conversationDto(conversationId) });
+  return result;
+}
+
+export async function updateGroupInfo(conversationId: string, input: { subject?: string; description?: string }) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!conv.is_group) throw new Error('不是群组会话');
+  if (!provider.updateGroupInfo) throw new Error('该账号不支持修改群资料');
+  await provider.updateGroupInfo(pa, conv.wa_chat_id, input);
+  await refreshConversationContact(conversationId).catch(() => {});
+  return conversationDto(conversationId);
+}
+
+export async function leaveGroup(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!conv.is_group) throw new Error('不是群组会话');
+  if (!provider.leaveGroup) throw new Error('该账号不支持退群');
+  await provider.leaveGroup(pa, conv.wa_chat_id);
+  return { ok: true };
+}
+
+export async function getGroupInvite(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!conv.is_group) throw new Error('不是群组会话');
+  if (!provider.getGroupInvite) throw new Error('该账号不支持群邀请');
+  return provider.getGroupInvite(pa, conv.wa_chat_id);
+}
+
+export async function getGroupSettings(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!conv.is_group) throw new Error('不是群组会话');
+  return provider.getGroupSettings?.(pa, conv.wa_chat_id) ?? null;
+}
+
+export async function updateGroupSettings(conversationId: string, settings: any) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!conv.is_group) throw new Error('不是群组会话');
+  if (!provider.updateGroupSettings) throw new Error('该账号不支持修改群设置');
+  await provider.updateGroupSettings(pa, conv.wa_chat_id, settings);
+  return { ok: true };
+}
+
+export async function pinMessageById(messageId: string, pinned: boolean) {
+  const db = getDb();
+  const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
+  if (!m) throw new Error('消息不存在');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
+  const account = accountRow(m.account_id);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID');
+  if (pinned) await provider.pinMessage?.(pa, conv.wa_chat_id, m.wa_message_id);
+  else await provider.unpinMessage?.(pa, conv.wa_chat_id, m.wa_message_id);
+  return { ok: true };
+}
+
+export async function getMessageReactions(messageId: string) {
+  const db = getDb();
+  const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
+  if (!m) throw new Error('消息不存在');
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
+  const account = accountRow(m.account_id);
+  if (!account || !m.wa_message_id) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getReactions?.(pa, conv.wa_chat_id, m.wa_message_id)) ?? [];
+}
+
+export async function clearConversationMessages(conversationId: string) {
+  const { db, conv, provider, pa } = await providerContext(conversationId);
+  await provider.clearChat?.(pa, conv.wa_chat_id).catch(() => {});
+  db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
+  db.prepare('UPDATE conversations SET unread = 0, last_message_at = 0 WHERE id = ?').run(conversationId);
+  broadcast({ type: 'conversation.updated', conversation: conversationDto(conversationId) });
+  return { ok: true };
+}
+
+export async function deleteConversationChat(conversationId: string) {
+  const { db, conv, provider, pa } = await providerContext(conversationId);
+  await provider.deleteChat?.(pa, conv.wa_chat_id).catch(() => {});
+  db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
+  db.prepare('DELETE FROM conversations WHERE id = ?').run(conversationId);
+  broadcast({ type: 'conversation.deleted', conversationId });
+  return { ok: true };
+}
+
+export async function listLabels(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.listLabels?.(pa)) ?? [];
+}
+
+export async function getConversationLabels(conversationId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  return (await provider.getChatLabels?.(pa, conv.wa_chat_id)) ?? [];
+}
+
+export async function addConversationLabel(conversationId: string, labelId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.addChatLabel) throw new Error('该账号不支持标签');
+  await provider.addChatLabel(pa, conv.wa_chat_id, labelId);
+  return { ok: true };
+}
+
+export async function removeConversationLabel(conversationId: string, labelId: string) {
+  const { conv, provider, pa } = await providerContext(conversationId);
+  if (!provider.removeChatLabel) throw new Error('该账号不支持标签');
+  await provider.removeChatLabel(pa, conv.wa_chat_id, labelId);
+  return { ok: true };
+}
+
 /** Full-text search over stored messages. */
 export function searchMessages(query: string, accountId?: string) {
   const q = `%${query.trim()}%`;

@@ -596,6 +596,21 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   white-space: nowrap; vertical-align: middle;
 }
 .presence-text { color: #16a34a; font-size: 11px; }
+.attach-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; padding: 6px 0; }
+.attach-grid button {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 14px 8px; border-radius: 14px; background: var(--panel-2);
+  border: 1px solid var(--line); font-size: 12px; font-weight: 600;
+}
+.attach-grid button span { font-size: 24px; }
+.attach-grid button:hover { border-color: var(--accent); color: var(--accent); }
+.label-wrap { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+.label-chip {
+  padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line-strong);
+  font-size: 12px; color: var(--muted); background: var(--panel-2);
+}
+.label-chip.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.btn.danger, .menu-list button.danger { color: var(--danger); }
 .media-inline-btn { display: block; border: none; padding: 0; margin: 4px 0; max-width: 260px; }
 .media-inline-host { display: block; max-width: 260px; }
 .media-pending { display: block; height: 2px; }

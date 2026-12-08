@@ -8,38 +8,56 @@ import {
   accountPairingCode,
   accountQr,
   accountRow,
+  addConversationLabel,
+  clearConversationMessages,
   connectAccount,
   conversationDto,
   createAccount,
   createConversationForContact,
+  createGroupConversation,
   dedupeAccountConversations,
   deleteAccount,
+  deleteConversationChat,
   deleteMessageById,
   editMessageById,
   forwardMessageById,
   getConversationDetails,
+  getConversationLabels,
   getConversationPresence,
   getGlobalSyncJob,
+  getGroupInvite,
+  getGroupSettings,
   getMessageMedia,
+  getMessageReactions,
   getMessageReceipts,
   getSetting,
   getSyncJob,
   ingest,
+  leaveGroup,
   listAccounts,
   listContacts,
   listConversations,
+  listLabels,
   listMessages,
   listSyncJobs,
+  manageGroupParticipants,
   markConversationRead,
   messageDto,
+  pinMessageById,
   reactToMessage,
   refreshAccountDirectory,
   refreshAccountStatus,
   refreshConversationContact,
+  removeConversationLabel,
   resetAllSyncStatuses,
   searchMessages,
+  sendAlbum,
+  sendContactCard,
+  sendLocation,
   sendMediaMessage,
   sendMessage,
+  sendPoll,
+  sendSticker,
   sendTyping,
   setConversationFlags,
   starMessageById,
@@ -53,6 +71,8 @@ import {
   translateConversationMessages,
   translateMessage,
   updateAccountConfig,
+  updateGroupInfo,
+  updateGroupSettings,
 } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
@@ -965,6 +985,187 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  // ---------- rich messages / group management / labels ----------
+  app.post('/api/conversations/:id/location', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendLocation((req.params as any).id, {
+        latitude: Number(b.latitude),
+        longitude: Number(b.longitude),
+        description: b.description,
+        address: b.address,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/contact', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendContactCard((req.params as any).id, { name: String(b.name), number: String(b.number) });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/poll', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendPoll((req.params as any).id, {
+        name: String(b.name),
+        options: Array.isArray(b.options) ? b.options.map(String) : [],
+        allowMultipleAnswers: Boolean(b.allowMultipleAnswers),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/sticker', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendSticker((req.params as any).id, {
+        base64: String(b.base64),
+        mimetype: String(b.mimetype || 'image/webp'),
+        filename: b.filename,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/album', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await sendAlbum((req.params as any).id, Array.isArray(b.items) ? b.items : []);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/groups', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await createGroupConversation(String(b.accountId), String(b.name), Array.isArray(b.participants) ? b.participants.map(String) : []);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/group/participants', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      const action = ['add', 'remove', 'promote', 'demote'].includes(b.action) ? b.action : 'add';
+      return await manageGroupParticipants((req.params as any).id, action, Array.isArray(b.participants) ? b.participants.map(String) : []);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.put('/api/conversations/:id/group', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await updateGroupInfo((req.params as any).id, { subject: b.subject, description: b.description });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/conversations/:id/group/invite', async (req, reply) => {
+    try {
+      return await getGroupInvite((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/group/leave', async (req, reply) => {
+    try {
+      return await leaveGroup((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/conversations/:id/group/settings', async (req, reply) => {
+    try {
+      return await getGroupSettings((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.put('/api/conversations/:id/group/settings', async (req, reply) => {
+    try {
+      return await updateGroupSettings((req.params as any).id, req.body ?? {});
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/messages/:id/pin', async (req, reply) => {
+    try {
+      const pinned = (req.body as any)?.pinned !== false;
+      return await pinMessageById((req.params as any).id, pinned);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/messages/:id/reactions', async (req, reply) => {
+    try {
+      return await getMessageReactions((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/conversations/:id/messages', async (req, reply) => {
+    try {
+      return await clearConversationMessages((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/conversations/:id', async (req, reply) => {
+    try {
+      return await deleteConversationChat((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/labels', async (req) => {
+    const accountId = String((req.query as any).accountId ?? '');
+    return accountId ? listLabels(accountId) : [];
+  });
+
+  app.get('/api/conversations/:id/labels', async (req, reply) => {
+    try {
+      return await getConversationLabels((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/labels', async (req, reply) => {
+    try {
+      return await addConversationLabel((req.params as any).id, String((req.body as any)?.labelId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/conversations/:id/labels/:labelId', async (req, reply) => {
+    try {
+      return await removeConversationLabel((req.params as any).id, (req.params as any).labelId);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   // ---------- dev / demo ----------
   app.post('/api/dev/simulate', async (req, reply) => {
     const body = (req.body ?? {}) as any;
@@ -986,7 +1187,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.5.8',
+    version: '0.6.0',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

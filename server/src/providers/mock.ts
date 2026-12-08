@@ -67,6 +67,52 @@ export const mockProvider: WhatsAppProvider = {
     return null;
   },
 
+  async createGroup(): Promise<any> {
+    return null;
+  },
+  async groupParticipants(): Promise<any> {
+    return { results: [] };
+  },
+  async updateGroupInfo(): Promise<void> {},
+  async leaveGroup(): Promise<void> {},
+  async getGroupInvite(): Promise<any> {
+    return null;
+  },
+  async getGroupSettings(): Promise<any> {
+    return null;
+  },
+  async updateGroupSettings(): Promise<void> {},
+  async sendLocation(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+  async sendContact(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+  async sendPoll(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+  async sendSticker(): Promise<{ id?: string }> {
+    return { id: `mock-${randomUUID()}` };
+  },
+  async sendAlbum(): Promise<any> {
+    return { messages: [] };
+  },
+  async pinMessage(): Promise<void> {},
+  async unpinMessage(): Promise<void> {},
+  async getReactions(): Promise<any[]> {
+    return [];
+  },
+  async clearChat(): Promise<void> {},
+  async deleteChat(): Promise<void> {},
+  async listLabels(): Promise<any[]> {
+    return [];
+  },
+  async getChatLabels(): Promise<any[]> {
+    return [];
+  },
+  async addChatLabel(): Promise<void> {},
+  async removeChatLabel(): Promise<void> {},
+
   async deleteMessage(): Promise<void> {},
   async editMessage(): Promise<void> {},
   async forwardMessage(): Promise<{ id?: string }> {
