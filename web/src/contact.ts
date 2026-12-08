@@ -68,11 +68,18 @@ export function contactSubtitle(contact: Contact | null | undefined, isGroup = f
 export function senderTitle(message: { senderName: string | null; senderId: string | null; senderPhone: string | null }, participants: GroupParticipant[]): string {
   const phone = digitsOf(message.senderPhone || message.senderId || '');
   const hit = participants.find(
-    (p) => (p.number && phone && digitsOf(p.number).endsWith(phone.slice(-10))) || (p.waId && phone && digitsOf(p.waId) === phone),
+    (p) =>
+      (p.number && phone && digitsOf(p.number).endsWith(phone.slice(-10))) ||
+      (p.lid && phone && digitsOf(p.lid) === phone) ||
+      (p.waId && phone && digitsOf(p.waId) === phone),
   );
   if (hit) {
     if (hit.number) return hit.name && !isNumericName(hit.name) ? hit.name : formatPhone(hit.number);
     return hit.name || hit.waId;
+  }
+  if (message.senderName) {
+    const byName = participants.find((p) => p.name === message.senderName || p.pushName === message.senderName);
+    if (byName) return byName.name || formatPhone(byName.number || '') || byName.waId;
   }
   if (message.senderPhone) return formatPhone(message.senderPhone);
   if (message.senderName && !isNumericName(message.senderName)) return message.senderName;

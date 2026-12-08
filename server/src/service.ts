@@ -3,7 +3,7 @@ import { providerFor, type ProviderAccount } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
-import { recoverOpenwaMedia } from './openwa-media.js';
+import { recoverOpenwaMedia, lookupLidPhone } from './openwa-media.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
@@ -1220,10 +1220,13 @@ export async function dedupeAccountConversations(accountId: string): Promise<num
   const before = rows.length;
   for (const row of rows) {
     try {
-      let phone = phoneDigits(row.wa_chat_id);
-      if (!phone && (row.contact_lid || /@lid$/i.test(row.wa_chat_id))) {
+      const chatDigits = phoneDigits(row.wa_chat_id);
+      const lid = row.contact_lid || (/@lid$/i.test(row.wa_chat_id) ? chatDigits : '');
+      let phone = lookupLidPhone(lid) || lookupLidPhone(chatDigits) || '';
+      if (!phone && /@lid$/i.test(row.wa_chat_id)) {
         phone = (await provider.getContactPhone?.(pa, row.wa_chat_id)) ?? '';
       }
+      if (!phone && !/@lid$/i.test(row.wa_chat_id) && chatDigits.length < 14) phone = chatDigits;
       if (!phone) phone = phoneDigits(row.contact_wa);
       if (phone) canonicalizeConversation(row.id, phone);
     } catch {
@@ -1294,14 +1297,24 @@ export async function refreshConversationContact(conversationId: string) {
       }
     }
 
-    let phone = phoneDigits(info?.number);
+    const chatDigits = phoneDigits(conv.wa_chat_id);
+    const lidHint = /@lid$/i.test(conv.wa_chat_id) ? chatDigits : contact?.lid ?? '';
+    const mappedPhone = lookupLidPhone(lidHint) || lookupLidPhone(chatDigits);
+    let phone = /@lid$/i.test(conv.wa_chat_id) ? '' : phoneDigits(info?.number);
+    phone = mappedPhone || phone;
     if (!phone && /@lid$/i.test(conv.wa_chat_id)) {
       phone = (await provider.getContactPhone?.(pa, conv.wa_chat_id)) ?? '';
     }
-    if (!phone) {
-      const digitsFromChat = phoneDigits(conv.wa_chat_id);
-      // Only trust a phone-shaped chat id when it is a real phone dialect.
-      if (!/@lid$/i.test(conv.wa_chat_id)) phone = digitsFromChat;
+    if (!phone && !/@lid$/i.test(conv.wa_chat_id)) {
+      // A 14+ digit "phone" is almost always a privacy LID; without a mapping, show the
+      // push name instead of inventing a country code for it.
+      phone = chatDigits.length >= 14 ? '' : chatDigits;
+    }
+    if (!phone && chatDigits.length >= 14) {
+      db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(chatDigits, conv.contact_id);
+    }
+    if (mappedPhone && lidHint) {
+      db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(lidHint, conv.contact_id);
     }
 
     if (info) {
@@ -1323,14 +1336,14 @@ export async function refreshConversationContact(conversationId: string) {
       db.prepare('UPDATE contacts SET is_my_contact = ? WHERE id = ?').run(isMyContact ? 1 : 0, conv.contact_id);
     }
 
+    // Remember the private id even when the phone cannot be resolved (display falls back to pushName).
+    if (/@lid$/i.test(conv.wa_chat_id)) {
+      db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(
+        conv.wa_chat_id.replace(/@.*$/, ''),
+        conv.contact_id,
+      );
+    }
     if (phone) {
-      // Remember the private id before rewriting the conversation to the phone dialect.
-      if (/@lid$/i.test(conv.wa_chat_id)) {
-        db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(
-          conv.wa_chat_id.replace(/@.*$/, ''),
-          conv.contact_id,
-        );
-      }
       resolvedId = canonicalizeConversation(conversationId, phone);
       conv = (db.prepare('SELECT * FROM conversations WHERE id = ?').get(resolvedId) as unknown as ConversationRow) ?? conv;
       contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
@@ -1410,7 +1423,7 @@ export async function getConversationDetails(conversationId: string) {
       const known = db
         .prepare('SELECT wa_id FROM contacts WHERE account_id = ? AND lid = ? LIMIT 1')
         .get(fresh.account_id, lidDigits) as { wa_id?: string } | undefined;
-      phone = phoneDigits(known?.wa_id);
+      phone = phoneDigits(known?.wa_id) || lookupLidPhone(lidDigits) || '';
     }
     if (!phone && lidDigits) {
       phone = (await provider.getContactPhone?.(pa, rawId)) ?? '';
@@ -1448,6 +1461,7 @@ export async function getConversationDetails(conversationId: string) {
     participants.push({
       id: existing.id,
       waId,
+      lid: lidDigits || existing.lid || null,
       name,
       pushName: pushName || existing.push_name || null,
       number: phone || null,
@@ -1860,13 +1874,13 @@ export async function translateConversationMessages(conversationId: string, limi
 }
 
 /** Translates one message on demand. */
-export async function translateMessage(messageId: string) {
+export async function translateMessage(messageId: string, opts: { noCache?: boolean } = {}) {
   const db = getDb();
   const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;
   if (!m) throw new Error('消息不存在');
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id) as unknown as ConversationRow;
   const target = conv.target_lang || getSetting('default_lang', 'zh');
-  const r = await translateText({ text: m.text, target });
+  const r = await translateText({ text: m.text, target, noCache: Boolean(opts.noCache) });
   db.prepare('UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(r.text, r.target, m.id);
   const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(m.id) as unknown as MessageRow;
   broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });

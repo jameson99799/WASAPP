@@ -183,6 +183,7 @@ export function langZh(code: string): string {
 export interface GroupParticipant {
   id: string;
   waId: string;
+  lid: string | null;
   name: string;
   pushName: string | null;
   number: string | null;

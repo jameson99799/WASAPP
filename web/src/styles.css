@@ -309,6 +309,16 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .msg-row.out .bubble-meta { color: rgba(255, 255, 255, 0.75); }
 .ticks { display: inline-flex; }
 .ticks.read { color: #7dd3fc; }
+.trans-divider {
+  display: block; width: 100%; height: 10px; margin: 5px 0 2px;
+  border: none; background: transparent; position: relative; cursor: pointer;
+}
+.trans-divider::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 50%;
+  border-top: 1px solid color-mix(in srgb, var(--muted) 45%, transparent);
+}
+.trans-divider:hover::before { border-top-color: var(--accent); }
+.trans-divider:disabled { cursor: wait; opacity: 0.5; }
 
 .composer {
   position: relative;

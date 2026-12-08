@@ -89,39 +89,90 @@ function candidateDbPaths(): string[] {
   ];
 }
 
-function loadStoredMessage(sessionId: string, messageIds: string[]): any {
+function openDb(): { db: DatabaseSync; path: string } | null {
   for (const dbPath of candidateDbPaths()) {
     if (!existsSync(dbPath)) continue;
-    let db: DatabaseSync | null = null;
     try {
       try {
-        db = new DatabaseSync(dbPath, { readOnly: true });
+        return { db: new DatabaseSync(dbPath, { readOnly: true }), path: dbPath };
       } catch {
         // Some SQLite/WAL combinations refuse read-only opens; reading still does not write.
-        db = new DatabaseSync(dbPath);
-      }
-      const statement = db.prepare(
-        'SELECT serializedMessage FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId = ? ORDER BY createdAt DESC LIMIT 1',
-      );
-      for (const id of messageIds) {
-        if (!id) continue;
-        const row = statement.get(sessionId, id) as { serializedMessage?: string } | undefined;
-        if (row?.serializedMessage) {
-          const parsed = parseStoredMessage(row.serializedMessage);
-          if (parsed) return parsed;
-        }
+        return { db: new DatabaseSync(dbPath), path: dbPath };
       }
     } catch {
-      /* wrong path / PostgreSQL / schema mismatch: try the next candidate */
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        /* ignore */
-      }
+      /* try the next candidate */
     }
   }
   return null;
+}
+
+/** lid -> E.164 phone from OpenWA's persisted mapping table (best effort). */
+export function lookupLidPhone(lid: string): string | null {
+  const digits = String(lid ?? '').replace(/\D/g, '');
+  if (!digits) return null;
+  const opened = openDb();
+  if (!opened) return null;
+  try {
+    const row = opened.db
+      .prepare('SELECT phone FROM lid_mappings WHERE lid = ? LIMIT 1')
+      .get(digits) as { phone?: string | null } | undefined;
+    const phone = String(row?.phone ?? '').replace(/\D/g, '');
+    return phone || null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      opened.db.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+interface StoredLookup {
+  message: any;
+  id: string;
+  path: string;
+}
+
+function loadStoredMessage(sessionId: string, messageIds: string[], shortIds: string[] = []): StoredLookup | null {
+  const opened = openDb();
+  if (!opened) return null;
+  try {
+    const exact = opened.db.prepare(
+      'SELECT waMessageId, serializedMessage FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId = ? ORDER BY createdAt DESC LIMIT 1',
+    );
+    for (const id of messageIds) {
+      if (!id) continue;
+      const row = exact.get(sessionId, id) as { waMessageId?: string; serializedMessage?: string } | undefined;
+      if (row?.serializedMessage) {
+        const parsed = parseStoredMessage(row.serializedMessage);
+        if (parsed) return { message: parsed, id: String(row.waMessageId ?? id), path: opened.path };
+      }
+    }
+    // WhatsApp ids differ by the `true_<chat>_` prefix; the trailing key id is stable.
+    const suffix = opened.db.prepare(
+      "SELECT waMessageId, serializedMessage FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId LIKE ? ORDER BY createdAt DESC LIMIT 5",
+    );
+    for (const short of [...shortIds, ...messageIds.map((id) => String(id).split('_').pop() ?? '')]) {
+      if (!short || short.length < 5) continue;
+      const rows = suffix.all(sessionId, `%${short}`) as { waMessageId?: string; serializedMessage?: string }[];
+      for (const row of rows) {
+        if (!row.serializedMessage) continue;
+        const parsed = parseStoredMessage(row.serializedMessage);
+        if (parsed) return { message: parsed, id: String(row.waMessageId ?? short), path: opened.path };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      opened.db.close();
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 function deriveKey(mediaKey: Buffer, kind: MediaCandidate['kind']) {
@@ -172,20 +223,45 @@ export async function recoverOpenwaMedia(
   messageIds: string[],
 ): Promise<{ bytes: Buffer; contentType: string } | null> {
   if (!sessionId) return null;
-  let stored: any = null;
-  try {
-    stored = loadStoredMessage(sessionId, messageIds.filter(Boolean));
-  } catch {
+  const lookup = loadStoredMessage(sessionId, messageIds.filter(Boolean));
+  if (!lookup) {
+    console.info(`[media-recover] no stored message for ${messageIds[0] ?? ''}`);
     return null;
   }
-  if (!stored) return null;
-  const candidate = findMedia(stored?.message ?? stored);
-  if (!candidate) return null;
+  const candidate = findMedia(lookup.message?.message ?? lookup.message);
+  if (!candidate) {
+    console.info(`[media-recover] stored ${lookup.id} has no media content`);
+    return null;
+  }
   try {
     return await downloadAndDecrypt(candidate);
   } catch (error: any) {
     // Journal-friendly line: explains why a fallback recovery produced no bytes.
-    console.warn(`[media-recover] ${candidate.kind}: ${error?.message ?? String(error)}`);
+    console.warn(`[media-recover] ${candidate.kind} ${lookup.id}: ${error?.message ?? String(error)}`);
     return null;
   }
+}
+
+/** Diagnostic payload for the media-debug route. */
+export function diagnoseOpenwaMedia(sessionId: string, messageIds: string[]) {
+  const paths = candidateDbPaths().map((candidate) => ({ path: candidate, exists: existsSync(candidate) }));
+  const lookup = loadStoredMessage(sessionId, messageIds.filter(Boolean));
+  const candidate = lookup ? findMedia(lookup.message?.message ?? lookup.message) : null;
+  let urlHost = '';
+  try {
+    urlHost = candidate?.content?.url ? new URL(String(candidate.content.url)).host : '';
+  } catch {
+    urlHost = '';
+  }
+  return {
+    dbPaths: paths,
+    storedFound: Boolean(lookup),
+    storedId: lookup?.id ?? null,
+    dbUsed: lookup?.path ?? null,
+    messageKeys: lookup ? Object.keys(lookup.message?.message ?? lookup.message ?? {}).slice(0, 30) : [],
+    mediaKind: candidate?.kind ?? null,
+    hasUrl: Boolean(candidate?.content?.url),
+    hasMediaKey: Boolean(candidate?.content?.mediaKey),
+    urlHost,
+  };
 }

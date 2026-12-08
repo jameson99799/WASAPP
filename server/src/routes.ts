@@ -48,6 +48,7 @@ import {
   updateAccountConfig,
 } from './service.js';
 import { broadcast } from './ws.js';
+import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { providerFor } from './providers/index.js';
 import { listConfigs, listModels, testConfig, translateText } from './translation.js';
 import type { AiConfigRow, TemplateRow } from './types.js';
@@ -400,6 +401,26 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- messages ----------
+  app.get('/api/messages/:id/media-debug', async (req, reply) => {
+    try {
+      const id = String((req.params as any).id);
+      const m = getDb().prepare('SELECT * FROM messages WHERE id = ?').get(id) as any;
+      if (!m) return reply.code(404).send({ error: '消息不存在' });
+      const account = accountRow(m.account_id);
+      if (!account) return reply.code(404).send({ error: '账号不存在' });
+      let config: any = {};
+      try {
+        config = JSON.parse(account.config_json || '{}');
+      } catch {
+        config = {};
+      }
+      const shortId = String(m.wa_message_id ?? '').split('_').pop() ?? '';
+      return diagnoseOpenwaMedia(String(config.sessionId ?? ''), [m.wa_message_id, shortId].filter(Boolean));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.get('/api/messages/:id/media', async (req, reply) => {
     try {
       const result = await getMessageMedia((req.params as any).id);
@@ -432,7 +453,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/messages/:id/translate', async (req, reply) => {
     try {
-      return await translateMessage((req.params as any).id);
+      return await translateMessage((req.params as any).id, { noCache: Boolean((req.body as any)?.noCache) });
     } catch (e) {
       return fail(reply, e);
     }
@@ -766,7 +787,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.6',
+    version: '0.3.7',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

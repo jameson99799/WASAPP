@@ -3,7 +3,7 @@ import { del, get, patch, post } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
-import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle } from '../contact';
+import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob } from './MediaInline';
@@ -406,12 +406,13 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
-  async function translateOne(messageId: string) {
+  async function translateOne(messageId: string, force = false) {
     if (translating.includes(messageId)) return;
     setTranslating((prev) => [...prev, messageId]);
     try {
-      await post(`/messages/${messageId}/translate`);
+      await post(`/messages/${messageId}/translate`, { noCache: force });
       await onRefreshMessages();
+      if (force) onToast('ok', '已重新翻译');
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
@@ -459,6 +460,23 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const missingDraft = currentDraft && currentDraft !== 'contact' && !draftChoices.includes(currentDraft);
   const regionClock = region ? localTime(region.tz) : '';
   const participants: GroupParticipant[] = details?.participants ?? [];
+  const participantOf = (message: Message) => {
+    const id = digitsOf(message.senderPhone || message.senderId || '');
+    if (!id) {
+      const name = String(message.senderName ?? '').trim();
+      return name
+        ? participants.find((p) => p.name === name || p.pushName === name) ?? null
+        : null;
+    }
+    return (
+      participants.find(
+        (p) =>
+          (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
+          (p.lid && digitsOf(p.lid) === id) ||
+          (p.waId && digitsOf(p.waId) === id),
+      ) ?? null
+    );
+  };
 
   return (
     <section className="chat">
@@ -539,12 +557,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                       <Avatar
                         name={senderTitle(m, participants)}
                         size={20}
-                        src={
-                          participants.find((p) => {
-                            const id = (m.senderPhone || m.senderId || '').replace(/\D/g, '');
-                            return (p.number && id && p.number.endsWith(id.slice(-10))) || (p.waId && id && p.waId.replace(/\D/g, '') === id);
-                          })?.avatar ?? null
-                        }
+                        src={participantOf(m)?.avatar ?? null}
                       />
                       <span>{senderTitle(m, participants)}</span>
                     </div>
@@ -571,10 +584,18 @@ export function Chat({ conversation, messages, templates, conversations, setting
                         <>
                           <div className="voice-transcript">{m.transcript}</div>
                           {m.transcriptTranslation && (
-                            <div className="bubble-trans">
-                              <span className="trans-tag">译文</span>
-                              <span>{m.transcriptTranslation}</span>
-                            </div>
+                            <>
+                              <button
+                                className="trans-divider"
+                                title="点击重新转写并翻译"
+                                disabled={transcribing.includes(m.id)}
+                                onClick={() => transcribe(m)}
+                              />
+                              <div className="bubble-trans">
+                                <span className="trans-tag">译文</span>
+                                <span>{m.transcriptTranslation}</span>
+                              </div>
+                            </>
                           )}
                         </>
                       ) : (
@@ -587,6 +608,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
                         </button>
                       )}
                     </div>
+                  )}
+                  {m.translation && m.direction === 'in' && (
+                    <button
+                      className="trans-divider"
+                      title="点击重新翻译（忽略缓存）"
+                      disabled={translating.includes(m.id)}
+                      onClick={() => translateOne(m.id, true)}
+                    />
                   )}
                   {m.translation && (
                     <div className="bubble-trans">
