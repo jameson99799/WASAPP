@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_wa ON messages(account_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_contact ON conversations(contact_id);
+CREATE INDEX IF NOT EXISTS idx_contacts_lid ON contacts(account_id, lid);
+CREATE INDEX IF NOT EXISTS idx_messages_account_chat ON messages(account_id, wa_chat_id, created_at);
 CREATE TABLE IF NOT EXISTS ai_configs (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS settings (
 export function getDb(): DatabaseSync {
   if (instance) return instance;
   const db = new DatabaseSync(path.join(config.dataDir, 'wa-crm.db'));
+  db.exec('PRAGMA busy_timeout = 3000');
   db.exec(SCHEMA);
   migrate(db);
   instance = db;

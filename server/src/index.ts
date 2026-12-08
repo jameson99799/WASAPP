@@ -2,11 +2,12 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
+import multipart from '@fastify/multipart';
 import fs from 'node:fs';
 import { config } from './config.js';
 import { verifyToken } from './auth.js';
 import { registerRoutes } from './routes.js';
-import { ensureWebhooks } from './service.js';
+import { ensureWebhooks, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024 });
@@ -17,6 +18,9 @@ await app.register(cors, {
   allowedHeaders: ['Content-Type', 'Authorization'],
 });
 await app.register(websocket);
+await app.register(multipart, {
+  limits: { fileSize: 26 * 1024 * 1024, files: 40 },
+});
 
 // Auth guard: everything under /api except login + webhooks needs a Bearer token.
 app.addHook('preHandler', async (req, reply) => {
@@ -84,4 +88,5 @@ void ensureWebhooks()
   .then((n) => {
     if (n > 0) app.log.info(`webhooks refreshed for ${n} OpenWA account(s)`);
   })
-  .catch(() => {});
+  .catch((e) => app.log.warn(`webhook registration failed: ${e?.message ?? e}`));
+startMaintenance();

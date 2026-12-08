@@ -380,6 +380,19 @@ async function downloadAndDecrypt(candidate: MediaCandidate): Promise<{ bytes: B
   return { bytes, contentType };
 }
 
+export function trimMediaCaches(): void {
+  for (const map of [phoneLidsCache, lidPhoneCache, recoveryFailures]) {
+    if (map.size <= 5000) continue;
+    const drop = map.size - 4000;
+    let removed = 0;
+    for (const key of map.keys()) {
+      map.delete(key);
+      removed += 1;
+      if (removed >= drop) break;
+    }
+  }
+}
+
 const recoveryFailures = new Map<string, number>();
 const RECOVERY_FAILURE_TTL = 10 * 60 * 1000;
 

@@ -742,41 +742,41 @@ export function Chat({ conversation, messages, templates, conversations, setting
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (files.length === 0) return;
-    const readFile = (file: File) =>
-      new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error ?? new Error('读取失败'));
-        reader.readAsDataURL(file);
+    // FormData streams the file straight off disk — no dataURL/base64 copy in
+    // JS memory, which is what OOM'd low-end phones on 30-image albums.
+    const rawPost = async (path: string, form: FormData) => {
+      const res = await fetch(`${getApiBase()}/api${path}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${getToken()}` },
+        body: form,
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data as any)?.error || `发送失败（${res.status}）`);
+      return data;
+    };
     try {
       if (attachMode === 'album') {
-        const items = [];
-        for (const file of files.slice(0, 30)) {
-          if (!file.type.startsWith('image/')) continue;
+        const images = files.slice(0, 30).filter((f) => f.type.startsWith('image/'));
+        if (images.length < 2) throw new Error('相册至少选择 2 张图片');
+        for (const file of images) {
           if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB');
-          const data = await readFile(file);
-          items.push({ base64: data.split(',')[1], mimetype: file.type, caption: '' });
         }
-        if (items.length < 2) throw new Error('相册至少选择 2 张图片');
-        await post(`/conversations/${conversation.id}/album`, { items });
+        const form = new FormData();
+        for (const file of images) form.append('files', file);
+        await rawPost(`/conversations/${conversation.id}/album`, form);
       } else {
         const file = files[0];
         if (file.size > 25 * 1024 * 1024) throw new Error('文件超过 25MB');
-        const data = await readFile(file);
-        const base64 = data.split(',')[1];
+        const form = new FormData();
+        form.append('file', file);
         if (attachMode === 'sticker') {
           await post(`/conversations/${conversation.id}/sticker`, {
-            base64,
+            base64: await readBase64(file),
             mimetype: file.type || 'image/webp',
             filename: file.name,
           });
         } else {
-          await post(`/conversations/${conversation.id}/media`, {
-            base64,
-            mimetype: file.type || 'application/octet-stream',
-            filename: file.name,
-          });
+          await rawPost(`/conversations/${conversation.id}/media`, form);
         }
       }
       setAttachOpen(false);
@@ -785,6 +785,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
     } catch (e: any) {
       onToast('err', e.message);
     }
+  }
+
+  function readBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+      reader.onerror = () => reject(reader.error ?? new Error('读取失败'));
+      reader.readAsDataURL(file);
+    });
   }
 
   async function sendRich() {

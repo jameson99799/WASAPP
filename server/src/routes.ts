@@ -491,17 +491,38 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const { id } = req.params as any;
       const dto = conversationDto(id);
       if (!dto) return reply.code(404).send({ error: '会话不存在' });
-      const body = (req.body ?? {}) as any;
-      if (!body.base64 || !body.mimetype) return reply.code(400).send({ error: '缺少文件数据' });
-      const raw = String(body.base64).replace(/^data:[^;]+;base64,/, '');
-      const buffer = Buffer.from(raw, 'base64');
-      if (buffer.length === 0) return reply.code(400).send({ error: '文件为空' });
+      let buffer: Buffer | null = null;
+      let mimetype = '';
+      let filename: string | undefined;
+      let caption: string | undefined;
+      if (req.isMultipart()) {
+        // FormData upload: the file arrives raw from disk — no base64/dataURL
+        // doubling in client or server memory.
+        for await (const part of req.parts()) {
+          if (part.type === 'file') {
+            buffer = await part.toBuffer();
+            mimetype = part.mimetype || 'application/octet-stream';
+            filename = part.filename;
+          } else if (part.fieldname === 'caption') {
+            caption = String((part as any).value ?? '') || undefined;
+          }
+        }
+      } else {
+        const body = (req.body ?? {}) as any;
+        if (!body.base64 || !body.mimetype) return reply.code(400).send({ error: '缺少文件数据' });
+        const raw = String(body.base64).replace(/^data:[^;]+;base64,/, '');
+        buffer = Buffer.from(raw, 'base64');
+        mimetype = String(body.mimetype);
+        filename = body.filename ? String(body.filename) : undefined;
+        caption = body.caption ? String(body.caption) : undefined;
+      }
+      if (!buffer || buffer.length === 0) return reply.code(400).send({ error: '文件为空' });
       if (buffer.length > 25 * 1024 * 1024) return reply.code(413).send({ error: '文件超过 25MB' });
       return await sendMediaMessage(dto.accountId, id, {
         buffer,
-        mimetype: String(body.mimetype),
-        filename: body.filename ? String(body.filename) : undefined,
-        caption: body.caption ? String(body.caption) : undefined,
+        mimetype: mimetype || 'application/octet-stream',
+        filename,
+        caption,
       });
     } catch (e) {
       return fail(reply, e);
@@ -1129,10 +1150,27 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.post('/api/conversations/:id/album', async (req, reply) => {
+  app.post('/api/conversations/:id/album', { bodyLimit: 160 * 1024 * 1024 }, async (req, reply) => {
     try {
-      const b = (req.body ?? {}) as any;
-      return await sendAlbum((req.params as any).id, Array.isArray(b.items) ? b.items : []);
+      let items: Array<{ base64: string; mimetype: string; caption?: string }> = [];
+      if (req.isMultipart()) {
+        for await (const part of req.parts()) {
+          if (part.type === 'file') {
+            const buffer = await part.toBuffer();
+            if (buffer.length > 25 * 1024 * 1024) {
+              return reply.code(413).send({ error: `单张图片超过 25MB：${part.filename}` });
+            }
+            items.push({
+              base64: buffer.toString('base64'),
+              mimetype: part.mimetype || 'image/jpeg',
+            });
+          }
+        }
+      } else {
+        const b = (req.body ?? {}) as any;
+        items = Array.isArray(b.items) ? b.items : [];
+      }
+      return await sendAlbum((req.params as any).id, items);
     } catch (e) {
       return fail(reply, e);
     }
@@ -1722,7 +1760,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.7.4',
+    version: '0.7.5',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

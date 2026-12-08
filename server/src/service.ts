@@ -4,7 +4,7 @@ import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupLidPhone, lookupLidsForPhone, lookupStoredMessageId, lookupStoredSender, lookupStoredSenders } from './openwa-media.js';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
 
@@ -76,11 +76,23 @@ export function updateAccountConfig(id: string, config: Record<string, any>, sta
 
 export function deleteAccount(id: string) {
   const db = getDb();
-  const convs = db.prepare('SELECT id FROM conversations WHERE account_id = ?').all(id) as { id: string }[];
-  for (const c of convs) db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(c.id);
-  db.prepare('DELETE FROM conversations WHERE account_id = ?').run(id);
-  db.prepare('DELETE FROM contacts WHERE account_id = ?').run(id);
-  db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+  // messages carries account_id directly — one DELETE, and the whole teardown
+  // must be atomic so a mid-way failure can't leave half-deleted data.
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM messages WHERE account_id = ?').run(id);
+    db.prepare('DELETE FROM conversations WHERE account_id = ?').run(id);
+    db.prepare('DELETE FROM contacts WHERE account_id = ?').run(id);
+    db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+    db.exec('COMMIT');
+  } catch (e) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* ignore */
+    }
+    throw e;
+  }
 }
 
 export function connectAccount(id: string) {
@@ -181,13 +193,23 @@ export function ensureConversation(
   return db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId) as unknown as ConversationRow;
 }
 
-export function conversationDto(id: string) {
-  const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as unknown as ConversationRow | undefined;
-  if (!conv) return null;
-  const contact = getDb().prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
-  const last = getDb()
-    .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
-    .get(id) as unknown as MessageRow | undefined;
+type ContactLike = {
+  id: string;
+  wa_id: string;
+  name: string;
+  language: string;
+  avatar: string | null;
+  note: string | null;
+  verified_name: string | null;
+  is_business: number | null;
+  push_name: string | null;
+  username: string | null;
+  about: string | null;
+  is_my_contact: number | null;
+  lid: string | null;
+};
+
+function dtoFrom(conv: ConversationRow, contact: ContactLike, last: MessageRow | undefined) {
   return {
     id: conv.id,
     accountId: conv.account_id,
@@ -229,15 +251,85 @@ export function conversationDto(id: string) {
   };
 }
 
+export function conversationDto(id: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as unknown as ConversationRow | undefined;
+  if (!conv) return null;
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactLike;
+  const last = db
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
+    .get(id) as unknown as MessageRow | undefined;
+  return dtoFrom(conv, contact, last);
+}
+
 export function listConversations(accountId?: string) {
-  const rows = getDb()
+  const db = getDb();
+  // One JOIN query instead of 1 + 3N point lookups: contacts ride along and the
+  // last message id comes from an index-backed correlated subquery.
+  const rows = db
     .prepare(
-      `SELECT * FROM conversations
-       WHERE (? IS NULL OR account_id = ?)
-       ORDER BY pinned DESC, last_message_at DESC`,
+      `SELECT c.*,
+        ct.id AS _ct_id, ct.wa_id AS _ct_wa_id, ct.name AS _ct_name, ct.language AS _ct_language,
+        ct.avatar AS _ct_avatar, ct.note AS _ct_note, ct.verified_name AS _ct_verified_name,
+        ct.is_business AS _ct_is_business, ct.push_name AS _ct_push_name, ct.username AS _ct_username,
+        ct.about AS _ct_about, ct.is_my_contact AS _ct_is_my_contact, ct.lid AS _ct_lid,
+        (SELECT id FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS _last_msg_id
+      FROM conversations c
+      LEFT JOIN contacts ct ON ct.id = c.contact_id
+      WHERE (? IS NULL OR c.account_id = ?)
+      ORDER BY c.pinned DESC, c.last_message_at DESC`,
     )
-    .all(accountId ?? null, accountId ?? null) as unknown as ConversationRow[];
-  return rows.map((r) => conversationDto(r.id)).filter(Boolean);
+    .all(accountId ?? null, accountId ?? null) as unknown as (ConversationRow & {
+    _ct_id: string | null;
+    _ct_wa_id: string | null;
+    _ct_name: string | null;
+    _ct_language: string | null;
+    _ct_avatar: string | null;
+    _ct_note: string | null;
+    _ct_verified_name: string | null;
+    _ct_is_business: number | null;
+    _ct_push_name: string | null;
+    _ct_username: string | null;
+    _ct_about: string | null;
+    _ct_is_my_contact: number | null;
+    _ct_lid: string | null;
+    _last_msg_id: string | null;
+  })[];
+
+  const lastIds = rows.map((r) => r._last_msg_id).filter((v): v is string => Boolean(v));
+  const lastById = new Map<string, MessageRow>();
+  for (let i = 0; i < lastIds.length; i += 500) {
+    const chunk = lastIds.slice(i, i + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    const list = db
+      .prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`)
+      .all(...chunk) as unknown as MessageRow[];
+    for (const row of list) lastById.set(row.id, row);
+  }
+
+  return rows
+    .filter((r) => r._ct_id)
+    .map((r) =>
+      dtoFrom(
+        r,
+        {
+          id: r._ct_id!,
+          wa_id: r._ct_wa_id ?? '',
+          name: r._ct_name ?? '',
+          language: r._ct_language ?? 'en',
+          avatar: r._ct_avatar,
+          note: r._ct_note,
+          verified_name: r._ct_verified_name,
+          is_business: r._ct_is_business,
+          push_name: r._ct_push_name,
+          username: r._ct_username,
+          about: r._ct_about,
+          is_my_contact: r._ct_is_my_contact,
+          lid: r._ct_lid,
+        },
+        r._last_msg_id ? lastById.get(r._last_msg_id) : undefined,
+      ),
+    );
 }
 
 export function messageDto(row: MessageRow) {
@@ -554,6 +646,60 @@ export interface SyncJob {
 
 const syncJobs = new Map<string, SyncJob>();
 const syncPromises = new Map<string, Promise<void>>();
+
+/** Periodic housekeeping: expire translate cache rows and prune cache
+ * directories / in-memory maps that would otherwise grow without bound. */
+export function runMaintenance(): void {
+  try {
+    const db = getDb();
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    db.prepare('DELETE FROM translate_cache WHERE created_at < ?').run(cutoff);
+  } catch {
+    /* best effort */
+  }
+  try {
+    for (const dirName of ['media-cache', 'avatar-cache']) {
+      const dir = path.join(config.dataDir, dirName);
+      if (!existsSync(dir)) continue;
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      for (const file of readdirSync(dir)) {
+        const full = path.join(dir, file);
+        try {
+          if (statSync(full).mtimeMs < cutoff) unlinkSync(full);
+        } catch {
+          /* skip */
+        }
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+  try {
+    if (syncJobs.size > 400) {
+      const drop = syncJobs.size - 300;
+      let removed = 0;
+      for (const key of syncJobs.keys()) {
+        syncJobs.delete(key);
+        removed += 1;
+        if (removed >= drop) break;
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    void import('./openwa-media.js').then((m) => m.trimMediaCaches()).catch(() => {});
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Runs maintenance now and every 6 hours. */
+export function startMaintenance(): void {
+  runMaintenance();
+  setInterval(runMaintenance, 6 * 60 * 60 * 1000).unref?.();
+}
 
 export interface GlobalSyncJob {
   running: boolean;
@@ -936,12 +1082,14 @@ export async function markConversationRead(conversationId: string) {
     | ConversationRow
     | undefined;
   if (!conv) throw new Error('会话不存在');
+  // Clear locally FIRST: a gateway round-trip opens a window in which an inbound
+  // message can increment unread, and the update below would wipe it again.
+  db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
   const account = accountRow(conv.account_id);
   if (account) {
     const provider = await providerFor(toProviderAccount(account));
     await provider.markRead?.(toProviderAccount(account), conv.wa_chat_id).catch(() => {});
   }
-  db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
   return { ok: true };
 }
 
@@ -1914,7 +2062,9 @@ export async function searchGlobal(accountId: string, query: string, limit = 50)
 
 /** Full-text search over stored messages. */
 export function searchMessages(query: string, accountId?: string) {
-  const q = `%${query.trim()}%`;
+  // Escape LIKE wildcards so a "%"/"_" query doesn't match everything.
+  const escaped = query.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const q = `%${escaped}%`;
   const rows = getDb()
     .prepare(
       `SELECT m.id, m.conversation_id, m.direction, m.text, m.translation, m.created_at,
@@ -1922,7 +2072,7 @@ export function searchMessages(query: string, accountId?: string) {
        FROM messages m
        JOIN conversations c ON c.id = m.conversation_id
        JOIN contacts ct ON ct.id = c.contact_id
-       WHERE (m.text LIKE ? OR m.translation LIKE ?)
+       WHERE (m.text LIKE ? ESCAPE '\\' OR m.translation LIKE ? ESCAPE '\\')
          AND (? IS NULL OR c.account_id = ?)
        ORDER BY m.created_at DESC LIMIT 80`,
     )
@@ -2836,15 +2986,24 @@ export async function syncAccountHistory(
       failed += 1;
     }
 
+    // Trust the operator's local read state over the gateway's counter, and never
+    // push an empty chat to the top with a fabricated timestamp.
     const unread = Number(chat?.unreadCount ?? 0) || 0;
-    const lastAt = maxAt || toMillis(chat?.timestamp) || Date.now();
+    const lastAt = maxAt || toMillis(chat?.timestamp) || 0;
     const pinned = chat?.pinned ? 1 : 0;
-    db.prepare('UPDATE conversations SET unread = ?, pinned = ?, last_message_at = ? WHERE id = ?').run(
-      unread,
-      pinned,
-      lastAt,
-      conv.id,
-    );
+    const current = db.prepare('SELECT unread, last_message_at FROM conversations WHERE id = ?').get(conv.id) as
+      | { unread: number; last_message_at: number }
+      | undefined;
+    if (current) {
+      const nextUnread = current.unread === 0 ? unread : Math.max(current.unread, unread);
+      const nextLastAt = lastAt > 0 ? Math.max(current.last_message_at, lastAt) : current.last_message_at;
+      db.prepare('UPDATE conversations SET unread = ?, pinned = ?, last_message_at = ? WHERE id = ?').run(
+        nextUnread,
+        pinned,
+        nextLastAt,
+        conv.id,
+      );
+    }
     await sleep(160);
   }
 
