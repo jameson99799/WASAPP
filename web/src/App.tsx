@@ -339,11 +339,13 @@ export default function App() {
           if (evt.job && !evt.job.running) {
             notify('同步完成', `${evt.job.completed ?? 0} 个会话 / ${evt.job.messages ?? 0} 条消息`);
           }
-        } else if (evt.type === 'chat.typing') {
+        } else if (evt.type === 'chat.typing' || evt.type === 'presence') {
+          // presence is the canonical channel (routes broadcasts it); chat.typing
+          // remains for older servers mid-upgrade.
           const state = String(evt.state ?? '').toLowerCase();
-          if (state === 'paused' || state === 'available') {
+          if (state === 'paused' || state === 'available' || state === 'unavailable') {
             setTyping(null);
-          } else {
+          } else if (/typing|composing/.test(state)) {
             const current = { conversationId: String(evt.conversationId), at: Date.now() };
             setTyping(current);
             window.setTimeout(() => {

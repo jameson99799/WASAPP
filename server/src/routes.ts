@@ -1080,6 +1080,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (payload?.event === 'presence.update') {
       const data = payload.data ?? {};
+      // OpenWA echoes the session's OWN composing state back (an artifact of
+      // our typing POSTs) — that must never surface as "客户正在输入".
+      if (data.fromMe || data.self || data.isFromMe) return { ok: true };
+      const state = String(data.state ?? data.presence ?? '').toLowerCase();
+      // 'available' / 'unavailable' are presence, not typing.
+      if (!/typing|composing|paused/.test(state)) return { ok: true };
       const raw = String(data.chatId ?? data.id ?? '');
       const chatId = raw.replace(/@s\.whatsapp\.net$/i, '@c.us');
       const db = getDb();
@@ -1094,7 +1100,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         broadcast({
           type: 'presence',
           conversationId: conv.id,
-          state: String(data.state ?? data.presence ?? 'typing'),
+          state,
+          participantId: data.participantId ?? data.participant ?? null,
           lastSeen: data.lastSeen ?? null,
           groupOnlineCount: data.groupOnlineCount ?? null,
         });
@@ -1772,7 +1779,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.7.9',
+    version: '0.8.0',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

@@ -122,7 +122,48 @@ export function cleanTranslation(raw: string): string {
 function promptFor(cfg: AiConfigRow, target: string): string {
   const name = LANG_NAMES[target] ?? target;
   const template = (cfg.system_prompt || '').trim() || DEFAULT_PROMPT;
-  return template.replaceAll('${to}', name).replaceAll('{to}', name);
+  // Replace every placeholder style the user might use, including the
+  // {langName} convention from their browser extension.
+  return template
+    .replaceAll('{langName}', name)
+    .replaceAll('{lang}', name)
+    .replaceAll('${to}', name)
+    .replaceAll('{to}', name);
+}
+
+/** The strict per-request instruction the browser extension appends — this is
+ * what keeps direction rules working and thinking models from rambling. */
+function instructionFor(target: string): string {
+  const name = LANG_NAMES[target] ?? target;
+  if (target === 'zh' || target === 'zh-TW') {
+    return `请翻译三反引号中的文本；遵循上方提示词中的方向规则；若上方提示词未指定目标语言，则翻译成"${name}"。通用规则：\n1. 直接输出译文，不要任何与翻译无关的解释、注释、说明或原文。\n2. 保持原始格式（包括换行）。\n3. 禁止输出任何思考、推理过程或 think 块，只输出译文本身。`;
+  }
+  return `Translate the text enclosed in triple backticks, following the direction rules defined in the prompt above; if the prompt above does not specify a target language, translate into "${name}". General rules:\n1. Directly output the translated text without any explanations, comments, or notes.\n2. Preserve original formatting (including line breaks).\n3. Do not output any thinking or reasoning process or think blocks, output only the translation itself.`;
+}
+
+/** DeepSeek/Qwen/GLM reasoning models emit think blocks; strip them before
+ * treating the reply as the translation. Mirrors the browser extension. */
+function stripThinkingContent(text: string): string {
+  let cleaned = String(text || '')
+    .replace(/```(?:think|thinking|reasoning)[\s\S]*?```/gi, '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+    .replace(/<Thought>[\s\S]*?<\/Thought>/gi, '');
+  if (/```(?:think|thinking|reasoning)|<think|<thinking|<Thought/i.test(cleaned)) {
+    cleaned = cleaned
+      .replace(/```(?:think|thinking|reasoning)/i, '')
+      .replace(/<think>/i, '')
+      .replace(/<thinking>/i, '')
+      .replace(/<Thought>/i, '');
+    const segments = cleaned.split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+    if (segments.length > 1) {
+      cleaned = segments.slice(1).join('\n\n');
+    } else {
+      const lines = cleaned.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+      if (lines.length > 1) cleaned = lines.slice(1).join('\n');
+    }
+  }
+  return cleaned;
 }
 
 function plainPromptFor(target: string): string {
@@ -154,7 +195,7 @@ async function requestTranslation(
     ...(withLimit ? { max_tokens: maxTokens } : {}),
     messages: [
       { role: 'system', content: plain ? plainPromptFor(target) : promptFor(cfg, target) },
-      { role: 'user', content: text },
+      { role: 'user', content: `${instructionFor(target)}\n\n\`\`\`\n${text}\n\`\`\`` },
     ],
   });
   let res: Response;
@@ -196,7 +237,7 @@ async function requestTranslation(
     throw Object.assign(new Error(`AI 接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'AI_BAD_JSON' });
   }
   const content = json?.choices?.[0]?.message?.content ?? json?.output_text ?? '';
-  return cleanTranslation(typeof content === 'string' ? content : JSON.stringify(content));
+  return cleanTranslation(stripThinkingContent(typeof content === 'string' ? content : JSON.stringify(content)));
 }
 
 function cacheKey(configId: string, target: string, text: string): string {
@@ -326,7 +367,10 @@ export async function streamTranslateText(
           const delta = parsed?.choices?.[0]?.delta?.content;
           if (typeof delta === 'string' && delta) {
             full += delta;
-            onDelta(full);
+            // Reasoning models stream think blocks first; only surface content
+            // once something outside the think tags exists.
+            const visible = stripThinkingContent(full);
+            if (visible) onDelta(visible);
           }
         } catch {
           /* ignore malformed keepalive */
@@ -343,7 +387,7 @@ export async function streamTranslateText(
     }
   }
 
-  const translated = cleanTranslation(full);
+  const translated = cleanTranslation(stripThinkingContent(full));
   if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
   db()
     .prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')

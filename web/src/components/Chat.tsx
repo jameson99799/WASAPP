@@ -102,6 +102,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const typingSentRef = useRef(false);
   const lastHotkeyAt = useRef(0);
   const sendingRef = useRef(false);
+  const lastOwnTypingAt = useRef(0);
 
   function buildOptimistic(id: string, sentText: string, extra?: Partial<Message>): Message {
     return {
@@ -270,10 +271,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
     const timer = window.setTimeout(() => {
       send('typing');
       typingSentRef.current = true;
+      lastOwnTypingAt.current = Date.now();
     }, 1200);
     const heartbeat = window.setInterval(() => {
       if (!text.trim()) return;
       send('typing');
+      lastOwnTypingAt.current = Date.now();
     }, 10_000);
     return () => {
       window.clearTimeout(timer);
@@ -1218,7 +1221,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </button>
       </header>
 
-      {typing && <div className="typing-indicator">{conversation.contact.name} 正在输入…</div>}
+      {typing && !text.trim() && Date.now() - lastOwnTypingAt.current > 2500 && (
+        <div className="typing-indicator">{conversation.contact.name} 正在输入…</div>
+      )}
 
       {syncJob && (syncJob.status === 'running' || syncJob.status === 'done' || syncJob.status === 'error') && (
         <div className="sync-banner">
@@ -1257,6 +1262,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onReact={react}
           onReply={(m) => setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text })}
           onMenu={(m) => setMenuMsg(m)}
+          onTicks={(m) => void loadReceipts(m)}
         />
       </div>
 

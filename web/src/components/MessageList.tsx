@@ -18,19 +18,32 @@ function dayLabel(ts: number): string {
     : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-function Ticks({ status }: { status: string }) {
-  if (status === 'pending')
-    return (
-      <span className="ticks pending">
+function Ticks({ status, onClick }: { status: string; onClick?: () => void }) {
+  const clickable = Boolean(onClick);
+  const content = (() => {
+    if (status === 'pending')
+      return (
         <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
           <circle cx="6" cy="6" r="4.6" />
           <path d="M6 3.6v2.6l1.8 1" />
         </svg>
-      </span>
+      );
+    if (status === 'read') return <IconChecks size={14} />;
+    if (status === 'delivered') return <IconChecks size={14} />;
+    return <IconCheck size={14} />;
+  })();
+  if (clickable) {
+    return (
+      <button
+        className={`ticks ${status === 'read' ? 'read' : ''} ticks-btn`}
+        title={status === 'read' ? '已读 · 点击查看详情' : status === 'pending' ? '发送中' : '已送达 · 点击查看详情'}
+        onClick={onClick}
+      >
+        {content}
+      </button>
     );
-  if (status === 'read') return <span className="ticks read"><IconChecks size={14} /></span>;
-  if (status === 'delivered') return <span className="ticks"><IconChecks size={14} /></span>;
-  return <span className="ticks"><IconCheck size={14} /></span>;
+  }
+  return <span className={`ticks ${status === 'read' ? 'read' : ''}`}>{content}</span>;
 }
 
 interface Props {
@@ -52,6 +65,7 @@ interface Props {
   onReact: (id: string, emoji: string) => void;
   onReply: (message: Message) => void;
   onMenu: (message: Message) => void;
+  onTicks: (message: Message) => void;
 }
 
 const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -74,6 +88,7 @@ interface RowProps {
   onReact: Props['onReact'];
   onReply: Props['onReply'];
   onMenu: Props['onMenu'];
+  onTicks: Props['onTicks'];
 }
 
 /**
@@ -98,6 +113,7 @@ const MessageRow = memo(function MessageRow({
   onReact,
   onReply,
   onMenu,
+  onTicks,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -221,7 +237,9 @@ const MessageRow = memo(function MessageRow({
               </>
             )}
             <span>{timeOf(m.createdAt)}</span>
-            {m.direction === 'out' && <Ticks status={m.status} />}
+            {m.direction === 'out' && (
+              <Ticks status={m.status} onClick={m.waMessageId ? () => onTicks(m) : undefined} />
+            )}
           </div>
           {reacting && (
             <div className="react-row">
@@ -257,6 +275,7 @@ function MessageListImpl({
   onReact,
   onReply,
   onMenu,
+  onTicks,
 }: Props) {
   return (
     <>
@@ -289,6 +308,7 @@ function MessageListImpl({
             onReact={onReact}
             onReply={onReply}
             onMenu={onMenu}
+            onTicks={onTicks}
           />
         );
       })}
