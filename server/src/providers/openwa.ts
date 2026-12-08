@@ -435,6 +435,23 @@ export const openWaProvider: WhatsAppProvider = {
     }
   },
 
+  async getContactLid(account: ProviderAccount, phone: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      const data = await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(phone)}/lid`,
+        20_000,
+        2,
+      );
+      const raw = String(data?.lid ?? data?.contactId ?? data?.id ?? '').replace(/@.*$/, '').replace(/\D/g, '');
+      return raw || null;
+    } catch {
+      return null;
+    }
+  },
+
   async getGroupInfo(account: ProviderAccount, groupId: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return null;

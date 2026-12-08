@@ -1441,6 +1441,10 @@ export async function getConversationDetails(conversationId: string) {
     }
     if (!phone && !/@lid$/i.test(rawId)) phone = phoneDigits(rawId);
     const phoneLids = phone ? lookupLidsForPhone(phone) : [];
+    if (phone && phoneLids.length === 0) {
+      const lid = await provider.getContactLid?.(pa, phone);
+      if (lid) phoneLids.push(lid);
+    }
     const waId = phone || rawId.replace(/@.*$/, '');
     const pushName = String(p.pushName ?? p.notify ?? '').trim();
     let existing = db

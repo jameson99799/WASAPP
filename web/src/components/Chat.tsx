@@ -77,6 +77,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [headerMenu, setHeaderMenu] = useState(false);
   const [details, setDetails] = useState<ConversationDetails | null>(null);
+  const [memberView, setMemberView] = useState<GroupParticipant | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
@@ -480,20 +481,24 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const regionClock = region ? localTime(region.tz) : '';
   const participants: GroupParticipant[] = details?.participants ?? [];
   const participantOf = (message: Message) => {
-    const id = digitsOf(message.senderPhone || message.senderId || '');
-    if (!id) {
+    const ids = Array.from(
+      new Set([message.senderPhone, message.senderId].map((value) => digitsOf(value)).filter(Boolean)),
+    );
+    if (ids.length === 0) {
       const name = String(message.senderName ?? '').trim();
       return name
         ? participants.find((p) => p.name === name || p.pushName === name) ?? null
         : null;
     }
     return (
-      participants.find(
-        (p) =>
-          (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
-          (p.lid && digitsOf(p.lid) === id) ||
-          (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
-          (p.waId && digitsOf(p.waId) === id),
+      participants.find((p) =>
+        ids.some(
+          (id) =>
+            (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
+            (p.lid && digitsOf(p.lid) === id) ||
+            (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
+            (p.waId && digitsOf(p.waId) === id),
+        ),
       ) ?? null
     );
   };
@@ -573,14 +578,20 @@ export function Chat({ conversation, messages, templates, conversations, setting
               <div className={`msg-row ${m.direction}`}>
                 <div className="bubble">
                   {conversation.isGroup && m.direction === 'in' && (
-                    <div className="sender-line">
+                    <button
+                      className="sender-line"
+                      onClick={() => {
+                        const participant = participantOf(m);
+                        if (participant) setMemberView(participant);
+                      }}
+                    >
                       <Avatar
                         name={senderTitle(m, participants)}
                         size={20}
                         src={participantOf(m)?.avatar ?? null}
                       />
                       <span>{senderTitle(m, participants)}</span>
-                    </div>
+                    </button>
                   )}
                   <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants)} /></div>
                   {m.type !== 'text' && m.waMessageId && (
@@ -933,7 +944,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
               </div>
               <div className="wa-participants">
                 {participants.map((p) => (
-                  <div key={p.id} className="wa-participant">
+                  <button key={p.id} className="wa-participant" onClick={() => setMemberView(p)}>
                     <Avatar name={p.name} src={p.avatar} size={38} />
                     <div>
                       <strong>{p.name}</strong>
@@ -942,7 +953,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                         {p.isSuperAdmin ? ' · 群主' : p.isAdmin ? ' · 管理员' : ''}
                       </span>
                     </div>
-                  </div>
+                  </button>
                 ))}
                 {participants.length === 0 && <p className="muted">正在读取群成员…</p>}
               </div>
@@ -993,6 +1004,55 @@ export function Chat({ conversation, messages, templates, conversations, setting
           </details>
         </div>
       </Sheet>
+
+      <Sheet open={!!memberView} title="群成员信息" onClose={() => setMemberView(null)}>
+        {memberView && (() => {
+          const memberRegion = regionOf(memberView.number || memberView.waId);
+          return (
+            <div className="wa-contact">
+              <div className="wa-contact-hero">
+                <Avatar name={memberView.name} src={memberView.avatar} size={96} />
+                <h3>{memberView.name}</h3>
+                {memberView.pushName && <span className="wa-username">~{memberView.pushName}</span>}
+                {memberView.number && <span className="wa-phone">{formatPhone(memberView.number)}</span>}
+                {memberRegion && (
+                  <span className="wa-time" style={{ color: settings.timeColor }}>
+                    {memberRegion.name}当地时间 {localTime(memberRegion.tz)}
+                  </span>
+                )}
+                <div className="wa-actions">
+                  <button
+                    onClick={async () => {
+                      const phone = memberView.number ? formatPhone(memberView.number) : '';
+                      if (!phone) return;
+                      await navigator.clipboard.writeText(phone.replace(/\s/g, '')).catch(() => {});
+                      onToast('ok', '号码已复制');
+                    }}
+                  >
+                    <span>📋</span>
+                    <small>复制号码</small>
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMemberView(null);
+                      setText((prev) => `${prev}${prev ? ' ' : ''}@${memberView.lid || memberView.waId} `);
+                      taRef.current?.focus();
+                    }}
+                  >
+                    <span>@</span>
+                    <small>提及</small>
+                  </button>
+                </div>
+              </div>
+              <div className="wa-facts">
+                <div><span>身份</span><strong>{memberView.isSuperAdmin ? '群主' : memberView.isAdmin ? '管理员' : '成员'}</strong></div>
+                {(memberView.lids ?? []).length > 0 && <div><span>LID</span><strong>{memberView.lids[0]}</strong></div>}
+              </div>
+            </div>
+          );
+        })()}
+      </Sheet>
+
       <Sheet open={headerMenu} title="会话操作" onClose={() => setHeaderMenu(false)}>
         <div className="menu-list">
           <button onClick={() => applyFlag({ muted: !conversation.muted })}>

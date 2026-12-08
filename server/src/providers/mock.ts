@@ -45,6 +45,10 @@ export const mockProvider: WhatsAppProvider = {
     return null;
   },
 
+  async getContactLid(): Promise<string | null> {
+    return null;
+  },
+
   async getGroupInfo(): Promise<any> {
     return null;
   },
