@@ -216,6 +216,7 @@ export default function App() {
   async function openConversation(conv: Conversation) {
     setActiveConv(conv);
     setTab('chats');
+    setMessages([]);
     try {
       const list = await get<Message[]>(`/conversations/${conv.id}/messages`);
       setMessages(list);

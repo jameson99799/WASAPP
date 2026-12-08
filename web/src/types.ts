@@ -184,6 +184,7 @@ export interface GroupParticipant {
   id: string;
   waId: string;
   lid: string | null;
+  lids: string[];
   name: string;
   pushName: string | null;
   number: string | null;

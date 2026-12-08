@@ -71,6 +71,7 @@ export function senderTitle(message: { senderName: string | null; senderId: stri
     (p) =>
       (p.number && phone && digitsOf(p.number).endsWith(phone.slice(-10))) ||
       (p.lid && phone && digitsOf(p.lid) === phone) ||
+      (p.lids ?? []).some((lid) => digitsOf(lid) === phone) ||
       (p.waId && phone && digitsOf(p.waId) === phone),
   );
   if (hit) {
@@ -93,6 +94,8 @@ export function formatMentions(text: string, participants: GroupParticipant[]): 
     const hit = participants.find(
       (p) =>
         (p.number && digitsOf(p.number).endsWith(digits.slice(-10))) ||
+        (p.lid && digitsOf(p.lid) === digits) ||
+        (p.lids ?? []).some((lid) => digitsOf(lid) === digits) ||
         digitsOf(p.waId) === digits ||
         (p.number && digitsOf(p.number) === digits),
     );

@@ -3,7 +3,7 @@ import { providerFor, type ProviderAccount } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
-import { recoverOpenwaMedia, lookupLidPhone } from './openwa-media.js';
+import { recoverOpenwaMedia, lookupLidPhone, lookupLidsForPhone, lookupStoredMessageId } from './openwa-media.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
@@ -276,7 +276,18 @@ export function listMessages(conversationId: string, limit = 2000) {
       'SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
     )
     .all(conversationId, Math.min(limit, 5000)) as unknown as MessageRow[];
-  return rows.map(messageDto);
+  // History rows often carry only a LID as sender_id/sender_phone. Resolve those to real
+  // phone numbers here so the chat can match senders against the group participant list.
+  const mapped = new Map<string, string | null>();
+  return rows.map((row) => {
+    const raw = String(row.sender_phone ?? row.sender_id ?? '').replace(/\D/g, '');
+    let phone = row.sender_phone ?? null;
+    if (raw) {
+      if (!mapped.has(raw)) mapped.set(raw, lookupLidPhone(raw));
+      phone = mapped.get(raw) ?? phone;
+    }
+    return phone === row.sender_phone ? messageDto(row) : messageDto({ ...row, sender_phone: phone });
+  });
 }
 
 const autoSyncing = new Set<string>();
@@ -1429,6 +1440,7 @@ export async function getConversationDetails(conversationId: string) {
       phone = (await provider.getContactPhone?.(pa, rawId)) ?? '';
     }
     if (!phone && !/@lid$/i.test(rawId)) phone = phoneDigits(rawId);
+    const phoneLids = phone ? lookupLidsForPhone(phone) : [];
     const waId = phone || rawId.replace(/@.*$/, '');
     const pushName = String(p.pushName ?? p.notify ?? '').trim();
     let existing = db
@@ -1461,7 +1473,8 @@ export async function getConversationDetails(conversationId: string) {
     participants.push({
       id: existing.id,
       waId,
-      lid: lidDigits || existing.lid || null,
+      lid: lidDigits || existing.lid || phoneLids[0] || null,
+      lids: Array.from(new Set([...(lidDigits ? [lidDigits] : []), ...(existing.lid ? [existing.lid] : []), ...phoneLids])),
       name,
       pushName: pushName || existing.push_name || null,
       number: phone || null,
@@ -1924,10 +1937,35 @@ export async function sendMessage(
     translatedLang = target;
   }
 
-  const provider = await providerFor(toProviderAccount(account));
-  const sent = opts.replyToWaId && provider.sendReply
-    ? await provider.sendReply(toProviderAccount(account), conv.wa_chat_id, opts.replyToWaId, sentText)
-    : await provider.sendText(toProviderAccount(account), conv.wa_chat_id, sentText);
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  const sessionId = String(pa.config.sessionId ?? '');
+  // Include WhatsApp mention metadata so `@<digits>` renders as a real mention.
+  const mentions = Array.from(sentText.matchAll(/@(\d{7,16})/g)).map((match) => {
+    const digits = match[1];
+    const domain = digits.length >= 14 || lookupLidPhone(digits) ? 'lid' : 'c.us';
+    return `${digits}@${domain}`;
+  });
+  let quotedId = opts.replyToWaId ?? '';
+  if (quotedId) {
+    const resolved = lookupStoredMessageId(sessionId, quotedId);
+    if (resolved) quotedId = resolved;
+  }
+  let sent: { id?: string };
+  if (quotedId && provider.sendReply) {
+    try {
+      sent = await provider.sendReply(pa, conv.wa_chat_id, quotedId, sentText, mentions);
+    } catch (error: any) {
+      // A reply to a message OpenWA no longer has (older history) must not block the send.
+      if (/not found|404/i.test(String(error?.message ?? ''))) {
+        sent = await provider.sendText(pa, conv.wa_chat_id, sentText, mentions);
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    sent = await provider.sendText(pa, conv.wa_chat_id, sentText, mentions);
+  }
 
   const id = uid('m');
   const at = Date.now();

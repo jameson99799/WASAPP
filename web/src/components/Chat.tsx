@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { del, get, patch, post } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
@@ -79,11 +79,30 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [details, setDetails] = useState<ConversationDetails | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const lastScrollConvRef = useRef<string>('');
   const taRef = useRef<HTMLTextAreaElement>(null);
 
-  useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || messages.length === 0) return;
+    if (lastScrollConvRef.current !== conversation.id) {
+      // Opening a chat: jump straight to the newest message, no animated scroll.
+      el.scrollTop = el.scrollHeight;
+      lastScrollConvRef.current = conversation.id;
+      return;
+    }
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [messages.length, conversation.id]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [conversation.id]);
 
   useEffect(() => {
     setText('');
@@ -473,6 +492,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         (p) =>
           (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
           (p.lid && digitsOf(p.lid) === id) ||
+          (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
           (p.waId && digitsOf(p.waId) === id),
       ) ?? null
     );

@@ -307,13 +307,13 @@ export const openWaProvider: WhatsAppProvider = {
     return readSessionStatus(account, sessionId);
   },
 
-  async sendText(account: ProviderAccount, chatId: string, text: string): Promise<{ id?: string }> {
+  async sendText(account: ProviderAccount, chatId: string, text: string, mentions?: string[]): Promise<{ id?: string }> {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
     const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/send-text`, {
       method: 'POST',
       headers: headers(account),
-      body: JSON.stringify({ chatId, text }),
+      body: JSON.stringify({ chatId, text, ...(mentions && mentions.length > 0 ? { mentions } : {}) }),
       signal: AbortSignal.timeout(30_000),
     });
     const data = await readJson(res);
@@ -330,13 +330,18 @@ export const openWaProvider: WhatsAppProvider = {
     return fetchPairingCode(account, sessionId, phoneNumber);
   },
 
-  async sendReply(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string) {
+  async sendReply(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string, mentions?: string[]) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
     const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/reply`, {
       method: 'POST',
       headers: headers(account),
-      body: JSON.stringify({ chatId, quotedMessageId, text }),
+      body: JSON.stringify({
+        chatId,
+        quotedMessageId,
+        text,
+        ...(mentions && mentions.length > 0 ? { mentions } : {}),
+      }),
       signal: AbortSignal.timeout(30_000),
     });
     const data = await readJson(res);

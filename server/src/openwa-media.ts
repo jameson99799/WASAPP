@@ -106,10 +106,75 @@ function openDb(): { db: DatabaseSync; path: string } | null {
   return null;
 }
 
+/** Resolve a short message key to the full serialized id OpenWA stores (for reply/quote). */
+export function lookupStoredMessageId(sessionId: string, messageId: string): string | null {
+  const id = String(messageId ?? '').trim();
+  if (!id || !sessionId) return null;
+  const opened = openDb();
+  if (!opened) return null;
+  try {
+    const exact = opened.db
+      .prepare('SELECT waMessageId FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId = ? LIMIT 1')
+      .get(sessionId, id) as { waMessageId?: string } | undefined;
+    if (exact?.waMessageId) return exact.waMessageId;
+    const short = id.split('_').pop() ?? id;
+    if (short.length >= 5) {
+      const row = opened.db
+        .prepare(
+          'SELECT waMessageId FROM baileys_stored_messages WHERE sessionId = ? AND waMessageId LIKE ? ORDER BY createdAt DESC LIMIT 1',
+        )
+        .get(sessionId, `%${short}`) as { waMessageId?: string } | undefined;
+      if (row?.waMessageId) return row.waMessageId;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      opened.db.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+const phoneLidsCache = new Map<string, { value: string[]; at: number }>();
+
+/** All LIDs OpenWA knows for a phone (so LID-authored messages match the participant). */
+export function lookupLidsForPhone(phone: string): string[] {
+  const digits = String(phone ?? '').replace(/\D/g, '');
+  if (!digits) return [];
+  const cached = phoneLidsCache.get(digits);
+  if (cached && Date.now() - cached.at < LID_CACHE_MS) return cached.value;
+  const opened = openDb();
+  if (!opened) return [];
+  try {
+    const rows = opened.db
+      .prepare('SELECT lid FROM lid_mappings WHERE phone = ? LIMIT 5')
+      .all(digits) as { lid?: string }[];
+    const value = rows.map((row) => String(row.lid ?? '').replace(/\D/g, '')).filter(Boolean);
+    phoneLidsCache.set(digits, { value, at: Date.now() });
+    return value;
+  } catch {
+    return [];
+  } finally {
+    try {
+      opened.db.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+const lidPhoneCache = new Map<string, { value: string | null; at: number }>();
+const LID_CACHE_MS = 5 * 60 * 1000;
+
 /** lid -> E.164 phone from OpenWA's persisted mapping table (best effort). */
 export function lookupLidPhone(lid: string): string | null {
   const digits = String(lid ?? '').replace(/\D/g, '');
   if (!digits) return null;
+  const cached = lidPhoneCache.get(digits);
+  if (cached && Date.now() - cached.at < LID_CACHE_MS) return cached.value;
   const opened = openDb();
   if (!opened) return null;
   try {
@@ -117,7 +182,9 @@ export function lookupLidPhone(lid: string): string | null {
       .prepare('SELECT phone FROM lid_mappings WHERE lid = ? LIMIT 1')
       .get(digits) as { phone?: string | null } | undefined;
     const phone = String(row?.phone ?? '').replace(/\D/g, '');
-    return phone || null;
+    const value = phone || null;
+    lidPhoneCache.set(digits, { value, at: Date.now() });
+    return value;
   } catch {
     return null;
   } finally {

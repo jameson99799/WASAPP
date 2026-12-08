@@ -12,10 +12,10 @@ export interface WhatsAppProvider {
   readonly name: string;
   connect(account: ProviderAccount): Promise<ConnectResult>;
   status(account: ProviderAccount): Promise<string>;
-  sendText(account: ProviderAccount, chatId: string, text: string): Promise<{ id?: string }>;
+  sendText(account: ProviderAccount, chatId: string, text: string, mentions?: string[]): Promise<{ id?: string }>;
   parseWebhook(account: ProviderAccount, payload: any): IncomingEvent | null;
   requestPairingCode?(account: ProviderAccount, phoneNumber: string): Promise<{ pairingCode: string; status: string }>;
-  sendReply?(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string): Promise<{ id?: string }>;
+  sendReply?(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string, mentions?: string[]): Promise<{ id?: string }>;
   react?(account: ProviderAccount, chatId: string, messageId: string, emoji: string): Promise<void>;
   markRead?(account: ProviderAccount, chatId: string): Promise<void>;
   sendMedia?(
