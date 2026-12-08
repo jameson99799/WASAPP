@@ -68,7 +68,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   .shell { grid-template-columns: var(--list-width, 384px) 1fr; }
 }
 .list-pane {
-  position: relative;
+  position: relative; min-width: 0; width: 100%;
   min-height: 0; display: flex; flex-direction: column;
   background: var(--panel); border-right: 1px solid var(--line);
 }
@@ -78,7 +78,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 }
 .pane-resizer:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 @media (max-width: 899px) { .pane-resizer { display: none; } }
-.chat-pane { min-height: 0; display: none; flex-direction: column; background: var(--bg-soft); }
+.chat-pane { min-width: 0; width: 100%; min-height: 0; display: none; flex-direction: column; background: var(--bg-soft); }
 .app.chat-open .list-pane { display: none; }
 .app.chat-open .chat-pane { display: flex; }
 @media (min-width: 900px) {
@@ -119,10 +119,10 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 }
 
 /* ---------- conversation list ---------- */
-.list-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.list-wrap { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .list-head {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 18px 16px 10px; gap: 8px;
+  padding: 18px 16px 10px; gap: 8px; min-width: 0;
 }
 .list-title { display: flex; align-items: baseline; gap: 10px; }
 .list-title h1 { font-size: 24px; font-weight: 750; letter-spacing: -0.02em; }
@@ -148,7 +148,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   color: var(--muted); border: 1px solid transparent;
 }
 .search:focus-within { border-color: var(--accent); background: var(--panel); }
-.search input { flex: 1; border: none; outline: none; background: transparent; font-size: 13.5px; }
+.search input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; font-size: 13.5px; }
 
 .conv-list { flex: 1; overflow-y: auto; padding: 4px 8px 12px; }
 .conv {
@@ -188,6 +188,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   padding: 10px 12px; background: var(--panel);
   border-bottom: 1px solid var(--line);
   padding-top: max(10px, env(safe-area-inset-top));
+  min-width: 0;
 }
 .chat-title { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .chat-title strong { font-size: 15.5px; }
