@@ -172,13 +172,20 @@ export async function recoverOpenwaMedia(
   messageIds: string[],
 ): Promise<{ bytes: Buffer; contentType: string } | null> {
   if (!sessionId) return null;
+  let stored: any = null;
   try {
-    const stored = loadStoredMessage(sessionId, messageIds.filter(Boolean));
-    if (!stored) return null;
-    const candidate = findMedia(stored?.message ?? stored);
-    if (!candidate) return null;
-    return await downloadAndDecrypt(candidate);
+    stored = loadStoredMessage(sessionId, messageIds.filter(Boolean));
   } catch {
+    return null;
+  }
+  if (!stored) return null;
+  const candidate = findMedia(stored?.message ?? stored);
+  if (!candidate) return null;
+  try {
+    return await downloadAndDecrypt(candidate);
+  } catch (error: any) {
+    // Journal-friendly line: explains why a fallback recovery produced no bytes.
+    console.warn(`[media-recover] ${candidate.kind}: ${error?.message ?? String(error)}`);
     return null;
   }
 }
