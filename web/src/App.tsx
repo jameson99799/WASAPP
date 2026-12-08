@@ -8,11 +8,12 @@ import type { SearchHit } from './components/ConversationList';
 import { Chat } from './components/Chat';
 import { Settings } from './components/Settings';
 import { Templates } from './components/Templates';
+import { Features } from './components/Features';
 import { Contacts } from './components/Contacts';
 import type { ContactListItem } from './types';
-import { Avatar, IconBook, IconChat, IconSettings } from './components/ui';
+import { Avatar, IconBook, IconChat, IconSettings, IconSpark } from './components/ui';
 
-type Tab = 'chats' | 'templates' | 'contacts';
+type Tab = 'chats' | 'templates' | 'contacts' | 'features';
 
 function sameConversation(a: Conversation, b: Conversation): boolean {
   if (a.id === b.id) return true;
@@ -543,8 +544,10 @@ export default function App() {
             />
           ) : tab === 'templates' ? (
             <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} />
-          ) : (
+          ) : tab === 'contacts' ? (
             <Contacts accounts={accounts} onOpen={openContactItem} />
+          ) : (
+            <Features accounts={accounts} activeAccount={activeAccount} onToast={showToast} />
           )}
 
           <nav className="bottom-nav">
@@ -560,6 +563,10 @@ export default function App() {
             <button className={tab === 'contacts' ? 'on' : ''} onClick={() => setTab('contacts')}>
               <IconChat size={20} />
               <span>联系人</span>
+            </button>
+            <button className={tab === 'features' ? 'on' : ''} onClick={() => setTab('features')}>
+              <IconSpark size={20} />
+              <span>功能</span>
             </button>
             <button onClick={() => setSettingsOpen(true)}>
               <IconSettings size={20} />

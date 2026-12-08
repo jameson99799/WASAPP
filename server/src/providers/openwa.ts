@@ -756,6 +756,107 @@ export const openWaProvider: WhatsAppProvider = {
     if (!res.ok) throw new Error(`移除标签失败 ${res.status}`);
   },
 
+  async getStatuses(account: ProviderAccount) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return [];
+    try {
+      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status`, 30_000, 1);
+      return Array.isArray(data?.statuses) ? data.statuses : Array.isArray(data) ? data : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async sendStatusText(account: ProviderAccount, text: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-text`, { text });
+  },
+
+  async getChannels(account: ProviderAccount) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return [];
+    try {
+      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/channels`, 30_000, 1);
+      return Array.isArray(data) ? data : Array.isArray(data?.channels) ? data.channels : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async getChannelMessages(account: ProviderAccount, channelId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return [];
+    try {
+      const data = await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/channels/${encodeURIComponent(channelId)}/messages?limit=50`,
+        30_000,
+        1,
+      );
+      return Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async subscribeChannel(account: ProviderAccount, inviteCode: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/channels/subscribe`, { inviteCode });
+  },
+
+  async getCatalog(account: ProviderAccount) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/catalog`, 30_000, 1);
+    } catch {
+      return null;
+    }
+  },
+
+  async getCatalogProducts(account: ProviderAccount) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return [];
+    try {
+      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/catalog/products?limit=50`, 30_000, 1);
+      return Array.isArray(data?.products) ? data.products : Array.isArray(data) ? data : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async updateProfileName(account: ProviderAccount, name: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/profile/name`, {
+      method: 'PUT',
+      headers: headers(account),
+      body: JSON.stringify({ name }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`修改昵称失败 ${res.status}`);
+  },
+
+  async updateProfileStatus(account: ProviderAccount, status: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/profile/status`, {
+      method: 'PUT',
+      headers: headers(account),
+      body: JSON.stringify({ status }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`修改签名失败 ${res.status}`);
+  },
+
+  async createCallLink(account: ProviderAccount, type: 'audio' | 'video', startTime: number) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) throw new Error('账号尚未连接');
+    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/calls/link`, { type, startTime });
+  },
+
   async deleteMessage(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');

@@ -15,6 +15,7 @@ import {
   createAccount,
   createConversationForContact,
   createGroupConversation,
+  createCallLink,
   dedupeAccountConversations,
   deleteAccount,
   deleteConversationChat,
@@ -24,9 +25,16 @@ import {
   getConversationDetails,
   getConversationLabels,
   getConversationPresence,
+  getChannels,
+  getChannelMessages,
+  getCatalog,
+  getCatalogProducts,
   getGlobalSyncJob,
   getGroupInvite,
   getGroupSettings,
+  getStatuses,
+  subscribeChannel,
+  updateProfile,
   getMessageMedia,
   getMessageReactions,
   getMessageReceipts,
@@ -58,6 +66,7 @@ import {
   sendMessage,
   sendPoll,
   sendSticker,
+  sendStatusText,
   sendTyping,
   setConversationFlags,
   starMessageById,
@@ -1166,6 +1175,49 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  // ---------- status / channels / catalog / profile / calls ----------
+  app.get('/api/status', async (req) => getStatuses(String((req.query as any).accountId ?? '')));
+  app.post('/api/status/text', async (req, reply) => {
+    try {
+      return await sendStatusText(String((req.body as any)?.accountId ?? ''), String((req.body as any)?.text ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/channels', async (req) => getChannels(String((req.query as any).accountId ?? '')));
+  app.get('/api/channels/:channelId/messages', async (req) =>
+    getChannelMessages(String((req.query as any).accountId ?? ''), (req.params as any).channelId),
+  );
+  app.post('/api/channels/subscribe', async (req, reply) => {
+    try {
+      return await subscribeChannel(String((req.body as any)?.accountId ?? ''), String((req.body as any)?.inviteCode ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/catalog', async (req) => getCatalog(String((req.query as any).accountId ?? '')));
+  app.get('/api/catalog/products', async (req) => getCatalogProducts(String((req.query as any).accountId ?? '')));
+
+  app.put('/api/profile', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await updateProfile(String(b.accountId ?? ''), { name: b.name, status: b.status });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/calls/link', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return await createCallLink(String(b.accountId ?? ''), b.type === 'audio' ? 'audio' : 'video', Number(b.startTime) || Date.now());
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   // ---------- dev / demo ----------
   app.post('/api/dev/simulate', async (req, reply) => {
     const body = (req.body ?? {}) as any;
@@ -1187,7 +1239,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.6.1',
+    version: '0.6.2',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

@@ -53,6 +53,16 @@ export interface WhatsAppProvider {
   getChatLabels?(account: ProviderAccount, chatId: string): Promise<any[]>;
   addChatLabel?(account: ProviderAccount, chatId: string, labelId: string): Promise<void>;
   removeChatLabel?(account: ProviderAccount, chatId: string, labelId: string): Promise<void>;
+  getStatuses?(account: ProviderAccount): Promise<any[]>;
+  sendStatusText?(account: ProviderAccount, text: string): Promise<any>;
+  getChannels?(account: ProviderAccount): Promise<any[]>;
+  getChannelMessages?(account: ProviderAccount, channelId: string): Promise<any[]>;
+  subscribeChannel?(account: ProviderAccount, inviteCode: string): Promise<any>;
+  getCatalog?(account: ProviderAccount): Promise<any>;
+  getCatalogProducts?(account: ProviderAccount): Promise<any[]>;
+  updateProfileName?(account: ProviderAccount, name: string): Promise<void>;
+  updateProfileStatus?(account: ProviderAccount, status: string): Promise<void>;
+  createCallLink?(account: ProviderAccount, type: 'audio' | 'video', startTime: number): Promise<any>;
   deleteMessage?(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean): Promise<void>;
   editMessage?(account: ProviderAccount, chatId: string, messageId: string, body: string): Promise<void>;
   forwardMessage?(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string): Promise<{ id?: string }>;

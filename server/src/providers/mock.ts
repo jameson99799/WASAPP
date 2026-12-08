@@ -112,6 +112,32 @@ export const mockProvider: WhatsAppProvider = {
   },
   async addChatLabel(): Promise<void> {},
   async removeChatLabel(): Promise<void> {},
+  async getStatuses(): Promise<any[]> {
+    return [];
+  },
+  async sendStatusText(): Promise<any> {
+    return { ok: true };
+  },
+  async getChannels(): Promise<any[]> {
+    return [];
+  },
+  async getChannelMessages(): Promise<any[]> {
+    return [];
+  },
+  async subscribeChannel(): Promise<any> {
+    return null;
+  },
+  async getCatalog(): Promise<any> {
+    return null;
+  },
+  async getCatalogProducts(): Promise<any[]> {
+    return [];
+  },
+  async updateProfileName(): Promise<void> {},
+  async updateProfileStatus(): Promise<void> {},
+  async createCallLink(): Promise<any> {
+    return null;
+  },
 
   async deleteMessage(): Promise<void> {},
   async editMessage(): Promise<void> {},

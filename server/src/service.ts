@@ -1418,6 +1418,83 @@ export async function removeConversationLabel(conversationId: string, labelId: s
   return { ok: true };
 }
 
+export async function getStatuses(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getStatuses?.(pa)) ?? [];
+}
+
+export async function sendStatusText(accountId: string, text: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.sendStatusText) throw new Error('该账号不支持发送动态');
+  return provider.sendStatusText(pa, text);
+}
+
+export async function getChannels(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getChannels?.(pa)) ?? [];
+}
+
+export async function getChannelMessages(accountId: string, channelId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getChannelMessages?.(pa, channelId)) ?? [];
+}
+
+export async function subscribeChannel(accountId: string, inviteCode: string) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.subscribeChannel) throw new Error('该账号不支持频道');
+  return provider.subscribeChannel(pa, inviteCode);
+}
+
+export async function getCatalog(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return null;
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return provider.getCatalog?.(pa) ?? null;
+}
+
+export async function getCatalogProducts(accountId: string) {
+  const account = accountRow(accountId);
+  if (!account) return [];
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  return (await provider.getCatalogProducts?.(pa)) ?? [];
+}
+
+export async function updateProfile(accountId: string, input: { name?: string; status?: string }) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (typeof input.name === 'string') await provider.updateProfileName?.(pa, input.name);
+  if (typeof input.status === 'string') await provider.updateProfileStatus?.(pa, input.status);
+  return { ok: true };
+}
+
+export async function createCallLink(accountId: string, type: 'audio' | 'video', startTime: number) {
+  const account = accountRow(accountId);
+  if (!account) throw new Error('账号不存在');
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  if (!provider.createCallLink) throw new Error('该账号不支持通话链接');
+  return provider.createCallLink(pa, type, startTime);
+}
+
 /** Full-text search over stored messages. */
 export function searchMessages(query: string, accountId?: string) {
   const q = `%${query.trim()}%`;
