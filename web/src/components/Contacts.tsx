@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { get } from '../api';
 import type { Account, ContactListItem } from '../types';
+import { contactTitle, formatPhone } from '../contact';
 import { Avatar, IconSearch } from './ui';
 
 interface Props {
@@ -46,18 +47,18 @@ export function Contacts({ accounts, onOpen }: Props) {
       {people.length > 0 && <h4 className="tpl-cat">个人</h4>}
       {people.map((c) => (
         <button key={c.id} className="conv" onClick={() => onOpen(c)}>
-          <Avatar name={c.name} size={44} src={c.avatar} />
+          <Avatar name={contactTitle(c, c.isGroup)} size={44} src={c.avatar} />
           <div className="conv-main">
             <div className="conv-row">
               <span className="conv-name">
-                {c.name}
+                {contactTitle(c, c.isGroup)}
                 {c.isBusiness && <span className="biz-badge">官方</span>}
               </span>
               {c.unread > 0 && <span className="badge">{c.unread}</span>}
             </div>
             <div className="conv-row">
               <span className="conv-preview">
-                {c.note ? `备注：${c.note}` : c.waId}
+                {c.note ? `备注：${c.note}` : c.waId ? formatPhone(c.waId) : ''}
                 {c.verifiedName ? ` · ${c.verifiedName}` : ''}
               </span>
             </div>
@@ -68,10 +69,10 @@ export function Contacts({ accounts, onOpen }: Props) {
       {groups.length > 0 && <h4 className="tpl-cat">群组</h4>}
       {groups.map((c) => (
         <button key={c.id} className="conv" onClick={() => onOpen(c)}>
-          <Avatar name={c.name} size={44} src={c.avatar} />
+          <Avatar name={contactTitle(c, true)} size={44} src={c.avatar} />
           <div className="conv-main">
             <div className="conv-row">
-              <span className="conv-name">{c.name}<span className="mini-tag">群</span></span>
+              <span className="conv-name">{contactTitle(c, true)}<span className="mini-tag">群</span></span>
               {c.unread > 0 && <span className="badge">{c.unread}</span>}
             </div>
             <div className="conv-row">

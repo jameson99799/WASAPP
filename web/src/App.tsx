@@ -32,6 +32,7 @@ export default function App() {
     autoLoadVideos: false,
     autoLoadAudio: true,
     draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'],
+    timeColor: '#667781',
     publicBaseUrl: '',
   });
   const [tab, setTab] = useState<Tab>('chats');
@@ -303,6 +304,8 @@ export default function App() {
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification(title, { body, icon: '/icon.svg' });
+      } else if (document.hidden) {
+        showToast('ok', `${title}：${body}`);
       }
     } catch {
       /* ignore */
@@ -391,6 +394,7 @@ export default function App() {
               onSyncAll={syncAll}
               syncing={syncing}
               canSimulate={canSimulate}
+              timeColor={settings.timeColor}
             />
           ) : tab === 'templates' ? (
             <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} />

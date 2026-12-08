@@ -66,6 +66,63 @@ function promptFor(cfg: AiConfigRow, target: string): string {
   return template.replaceAll('${to}', name).replaceAll('{to}', name);
 }
 
+function plainPromptFor(target: string): string {
+  const name = LANG_NAMES[target] ?? target;
+  return `Translate the user's message into ${name}. Output only the translation, keeping names, numbers and links unchanged.`;
+}
+
+function looksLikeRefusal(text: string): boolean {
+  if (!text || text.length > 240) return false;
+  return /(无法翻译|不能翻译|抱歉|对不起|作为.{0,8}(AI|人工智能)|cannot translate|can't translate|unable to translate|I'm sorry|I am sorry|as an ai)/i.test(
+    text,
+  );
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function requestTranslation(
+  cfg: AiConfigRow,
+  text: string,
+  target: string,
+  plain: boolean,
+): Promise<string> {
+  const body = {
+    model: cfg.model,
+    temperature: cfg.temperature ?? 0.2,
+    messages: [
+      { role: 'system', content: plain ? plainPromptFor(target) : promptFor(cfg, target) },
+      { role: 'user', content: text },
+    ],
+  };
+  let res: Response;
+  try {
+    res = await fetch(chatUrl(cfg.url), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.api_key}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch (e: any) {
+    throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    const hint = res.status === 400 && /model/i.test(raw) ? '（模型名不正确：请在设置里点「拉取模型」选择可用模型）' : '';
+    throw Object.assign(new Error(`AI 接口返回 ${res.status}：${raw.slice(0, 200)}${hint}`), { code: 'AI_HTTP', status: res.status });
+  }
+  let json: any;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error(`AI 接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'AI_BAD_JSON' });
+  }
+  const content = json?.choices?.[0]?.message?.content ?? json?.output_text ?? '';
+  return cleanTranslation(typeof content === 'string' ? content : JSON.stringify(content));
+}
+
 function cacheKey(configId: string, target: string, text: string): string {
   return createHash('sha256').update(`${configId}|${target}|${text}`).digest('hex');
 }
@@ -88,47 +145,37 @@ export async function translateText(input: {
     if (hit) return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
   }
 
-  const body = {
-    model: cfg.model,
-    temperature: cfg.temperature ?? 0.2,
-    messages: [
-      { role: 'system', content: promptFor(cfg, input.target) },
-      { role: 'user', content: text },
-    ],
-  };
-
-  let res: Response;
-  try {
-    res = await fetch(chatUrl(cfg.url), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cfg.api_key}`,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(90_000),
-    });
-  } catch (e: any) {
-    throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
+  let lastError: any = null;
+  let plain = false;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const translated = await requestTranslation(cfg, text, input.target, plain);
+      if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+      if (looksLikeRefusal(translated) && !plain) {
+        plain = true;
+        lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
+        await sleep(400 * attempt);
+        continue;
+      }
+      db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)').run(key, translated, Date.now());
+      return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
+    } catch (error: any) {
+      lastError = error;
+      const retryable =
+        error?.code === 'AI_NETWORK' ||
+        error?.code === 'AI_BAD_JSON' ||
+        error?.code === 'AI_EMPTY' ||
+        error?.code === 'AI_REFUSAL' ||
+        error?.status === 429 ||
+        (Number(error?.status) >= 500 && Number(error?.status) < 600);
+      if (attempt < 3 && retryable) {
+        await sleep(600 * attempt);
+        continue;
+      }
+      throw error;
+    }
   }
-
-  const raw = await res.text();
-  if (!res.ok) {
-    const hint = res.status === 400 && /model/i.test(raw) ? '（模型名不正确：请在设置里点「拉取模型」选择可用模型）' : '';
-    throw Object.assign(new Error(`AI 接口返回 ${res.status}：${raw.slice(0, 200)}${hint}`), { code: 'AI_HTTP', status: res.status });
-  }
-  let json: any;
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    throw Object.assign(new Error(`AI 接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'AI_BAD_JSON' });
-  }
-  const content = json?.choices?.[0]?.message?.content ?? json?.output_text ?? '';
-  const translated = cleanTranslation(typeof content === 'string' ? content : JSON.stringify(content));
-  if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-
-  db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)').run(key, translated, Date.now());
-  return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
+  throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
 }
 
 export async function testConfig(cfg: AiConfigRow): Promise<{ ok: boolean; status?: number; latencyMs: number; sample?: string; error?: string }> {
@@ -190,33 +237,57 @@ export async function transcribeAudio(input: {
   if (!cfg) throw Object.assign(new Error('尚未配置语音转文字接口，请先在设置里选择'), { code: 'NO_AI_CONFIG' });
   if (!cfg.url) throw Object.assign(new Error('语音接口缺少地址'), { code: 'AI_CONFIG_INCOMPLETE' });
   const model = (input.model || '').trim() || 'whisper-1';
-  const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(input.buffer)], { type: input.mimetype || 'audio/ogg' }), input.filename || 'voice.ogg');
-  form.append('model', model);
-  form.append('response_format', 'json');
+  const stripped = model.includes(':') ? model.split(':')[0] : '';
+  const candidates = [model, ...(stripped && stripped !== model ? [stripped] : [])];
 
-  const res = await fetch(transcriptionUrl(cfg.url), {
-    method: 'POST',
-    headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
-    body: form,
-    signal: AbortSignal.timeout(120_000),
-  });
-  const raw = await res.text();
-  if (!res.ok) {
-    let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
-    if (res.status === 404) message = '该接口没有 /audio/transcriptions（不支持 Whisper 语音转文字）';
-    else if (res.status === 401 || res.status === 403) message = `语音接口鉴权失败（${res.status}）`;
-    else if (res.status === 429) message = '语音接口请求过于频繁（429），请稍后再试';
-    else if (res.status === 503) message = '语音接口当前没有可用的语音模型（503）';
-    throw Object.assign(new Error(message), { code: 'ASR_HTTP', status: res.status });
+  let lastError: any = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const usedModel = candidates[i];
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const form = new FormData();
+      form.append('file', new Blob([new Uint8Array(input.buffer)], { type: input.mimetype || 'audio/ogg' }), input.filename || 'voice.ogg');
+      form.append('model', usedModel);
+      form.append('response_format', 'json');
+      const res = await fetch(transcriptionUrl(cfg.url), {
+        method: 'POST',
+        headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
+        body: form,
+        signal: AbortSignal.timeout(120_000),
+      });
+      const raw = await res.text();
+      if (!res.ok) {
+        let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
+        if (res.status === 404) message = '该接口没有 /audio/transcriptions（不支持 Whisper 语音转文字）';
+        else if (res.status === 401 || res.status === 403) message = `语音接口鉴权失败（${res.status}）`;
+        else if (res.status === 429) message = '语音接口请求过于频繁（429），请稍后再试';
+        else if (res.status === 503) message = '语音接口当前没有可用的语音模型（503）';
+        lastError = Object.assign(new Error(message), { code: 'ASR_HTTP', status: res.status });
+        const retryable = res.status === 429 || res.status >= 500;
+        if (attempt < 2 && retryable) {
+          await sleep(800);
+          continue;
+        }
+        // A model suffix such as `:free` is often a display name, not an API id.
+        if (i + 1 < candidates.length && ![401, 403, 404].includes(res.status)) break;
+        throw lastError;
+      }
+      let json: any = {};
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        lastError = Object.assign(new Error(`语音接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'ASR_BAD_JSON' });
+        if (i + 1 < candidates.length) break;
+        throw lastError;
+      }
+      const text = String(json?.text ?? '').trim();
+      if (!text) {
+        lastError = Object.assign(new Error('语音转文字结果为空'), { code: 'ASR_EMPTY' });
+        if (i + 1 < candidates.length) break;
+        throw lastError;
+      }
+      return { text, configId: cfg.id, model: usedModel };
+    }
   }
-  let json: any = {};
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    throw Object.assign(new Error(`语音接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'ASR_BAD_JSON' });
-  }
-  const text = String(json?.text ?? '').trim();
-  if (!text) throw Object.assign(new Error('语音转文字结果为空'), { code: 'ASR_EMPTY' });
-  return { text, configId: cfg.id, model };
+  throw lastError ?? Object.assign(new Error('语音转文字失败'), { code: 'ASR_UNKNOWN' });
 }

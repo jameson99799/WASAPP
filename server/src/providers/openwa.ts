@@ -413,6 +413,55 @@ export const openWaProvider: WhatsAppProvider = {
     return getContactById(account, sessionId, contactId);
   },
 
+  async getContactPhone(account: ProviderAccount, contactId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      const data = await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}/phone`,
+        20_000,
+        2,
+      );
+      const phone = String(data?.phone ?? '').replace(/\D/g, '');
+      return phone || null;
+    } catch {
+      return null;
+    }
+  },
+
+  async getGroupInfo(account: ProviderAccount, groupId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      return await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}`,
+        30_000,
+        2,
+      );
+    } catch {
+      return null;
+    }
+  },
+
+  async getGroupPicture(account: ProviderAccount, groupId: string) {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return null;
+    try {
+      const data = await apiGet(
+        account,
+        `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}/picture`,
+        30_000,
+        2,
+      );
+      const url = String(data?.url ?? '');
+      return /^https?:\/\//i.test(url) ? url : null;
+    } catch {
+      return null;
+    }
+  },
+
   async deleteMessage(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
@@ -506,6 +555,12 @@ export const openWaProvider: WhatsAppProvider = {
       isGroup,
       senderName: isGroup ? data?.chatName ?? message?.chatName ?? undefined : undefined,
       senderId: isGroup ? data?.author ?? message?.author ?? undefined : undefined,
+      senderPhone: String(data?.senderPhone ?? data?.contact?.number ?? '').replace(/\D/g, '') || undefined,
+      mentions: Array.isArray(data?.mentionedIds)
+        ? data.mentionedIds.map((id: unknown) => String(id))
+        : Array.isArray(message?.mentionedIds)
+          ? message.mentionedIds.map((id: unknown) => String(id))
+          : undefined,
     };
   },
 };

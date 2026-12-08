@@ -19,6 +19,11 @@ export interface ContactRow {
   note: string | null;
   verified_name: string | null;
   is_business: number;
+  push_name: string | null;
+  username: string | null;
+  about: string | null;
+  is_my_contact: number;
+  lid: string | null;
 }
 
 export interface ConversationRow {
@@ -52,6 +57,8 @@ export interface MessageRow {
   translated_lang: string | null;
   sender_name: string | null;
   sender_id: string | null;
+  sender_phone: string | null;
+  mentions_json: string | null;
   reaction: string | null;
   transcript: string | null;
   transcript_translation: string | null;
@@ -94,6 +101,8 @@ export interface IncomingEvent {
   isGroup?: boolean;
   senderName?: string;
   senderId?: string;
+  senderPhone?: string;
+  mentions?: string[];
 }
 
 export interface ConnectResult {

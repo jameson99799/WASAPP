@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { del, get, patch, post } from '../api';
-import type { ChatTemplate, Conversation, Message, SettingsInfo } from '../types';
+import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
-import { regionOf, localTime } from '../timezone';
+import { regionOf, regionOfName, localTime } from '../timezone';
+import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle } from '../contact';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob } from './MediaInline';
@@ -75,6 +76,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [editText, setEditText] = useState('');
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [headerMenu, setHeaderMenu] = useState(false);
+  const [details, setDetails] = useState<ConversationDetails | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -89,7 +91,21 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setError('');
     setReplyTo(null);
     setReactFor(null);
+    setDetails(null);
   }, [conversation.id]);
+
+  useEffect(() => {
+    if (!conversation.isGroup) return;
+    let cancelled = false;
+    void get<ConversationDetails>(`/conversations/${conversation.id}/details`)
+      .then((d) => {
+        if (!cancelled) setDetails(d);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [conversation.id, conversation.isGroup]);
 
   useEffect(() => {
     if (!text.trim()) {
@@ -403,7 +419,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
-  function openContact() {
+  async function openContact() {
     setContactForm({
       name: conversation.contact.name,
       language: conversation.contact.language,
@@ -411,6 +427,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
       note: conversation.contact.note ?? '',
     });
     setContactOpen(true);
+    try {
+      const d = await get<ConversationDetails>(`/conversations/${conversation.id}/details`);
+      setDetails(d);
+    } catch {
+      /* details are best effort */
+    }
   }
 
   async function saveContact() {
@@ -427,13 +449,16 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
-  const region = regionOf(conversation.contact.waId);
+  const region = conversation.isGroup
+    ? null
+    : regionOf(conversation.contact.waId) ?? regionOfName(conversation.contact.name);
   const draftChoices = (settings.draftLangs && settings.draftLangs.length > 0 ? settings.draftLangs : DEFAULT_DRAFT_LANGS).filter(
     (code) => code === 'contact' || LANGS.some((l) => l.code === code),
   );
   const currentDraft = conversation.draftLang ?? '';
   const missingDraft = currentDraft && currentDraft !== 'contact' && !draftChoices.includes(currentDraft);
   const regionClock = region ? localTime(region.tz) : '';
+  const participants: GroupParticipant[] = details?.participants ?? [];
 
   return (
     <section className="chat">
@@ -442,18 +467,27 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <IconBack />
         </button>
         <button className="chat-identity" onClick={openContact} title="查看联系人信息">
-          <Avatar name={conversation.contact.name} size={40} src={conversation.contact.avatar} />
+          <Avatar name={contactTitle(conversation.contact, conversation.isGroup)} size={40} src={conversation.contact.avatar} />
           <div className="chat-title">
             <strong>
-              {conversation.contact.name}
+              {contactTitle(conversation.contact, conversation.isGroup)}
               {(conversation.contact.isBusiness || conversation.contact.verifiedName) && (
                 <span className="biz-badge">官方</span>
               )}
               {conversation.isGroup && <span className="mini-tag">群</span>}
             </strong>
             <span className="muted">
-              {conversation.contact.waId} · {langZh(conversation.contact.language)}
-              {region ? ` · ${region.name} ${regionClock}` : ''}
+              {conversation.isGroup
+                ? details?.participants?.length
+                  ? `${details.participants.length} 位成员`
+                  : '群组会话'
+                : contactSubtitle(conversation.contact) || formatPhone(conversation.contact.waId)}
+              {region ? (
+                <>
+                  {' · '}
+                  <span style={{ color: settings.timeColor }}>{region.name} {regionClock}</span>
+                </>
+              ) : null}
             </span>
           </div>
         </button>
@@ -500,13 +534,22 @@ export function Chat({ conversation, messages, templates, conversations, setting
               {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
               <div className={`msg-row ${m.direction}`}>
                 <div className="bubble">
-                  {conversation.isGroup && m.direction === 'in' && m.senderName && (
+                  {conversation.isGroup && m.direction === 'in' && (
                     <div className="sender-line">
-                      <Avatar name={m.senderName} size={18} />
-                      <span>{m.senderName}</span>
+                      <Avatar
+                        name={senderTitle(m, participants)}
+                        size={20}
+                        src={
+                          participants.find((p) => {
+                            const id = (m.senderPhone || m.senderId || '').replace(/\D/g, '');
+                            return (p.number && id && p.number.endsWith(id.slice(-10))) || (p.waId && id && p.waId.replace(/\D/g, '') === id);
+                          })?.avatar ?? null
+                        }
+                      />
+                      <span>{senderTitle(m, participants)}</span>
                     </div>
                   )}
-                  <div className="bubble-text"><WhatsAppText text={m.text} /></div>
+                  <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants)} /></div>
                   {m.type !== 'text' && m.waMessageId && (
                     <MediaInline
                       message={m}
@@ -726,55 +769,179 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </div>
       </Sheet>
 
-      <Sheet open={contactOpen} title="联系人信息" onClose={() => setContactOpen(false)}>
-        <div className="form">
-          <div className="contact-top">
-            <Avatar name={conversation.contact.name} src={conversation.contact.avatar} size={64} />
-            <div className="contact-meta">
-              <strong>{conversation.contact.name}</strong>
-              <span className="muted">{conversation.contact.waId}</span>
-              {region && <span className="muted">{region.name} · 当地 {localTime(region.tz)}</span>}
-              <span className="muted">
-                {conversation.isGroup ? '群组会话' : '个人会话'} · 对方语言 {langZh(conversation.contact.language)}
+      <Sheet open={contactOpen} title={conversation.isGroup ? '群组信息' : '联系人信息'} onClose={() => setContactOpen(false)} tall>
+        <div className="wa-contact">
+          <div className="wa-contact-hero">
+            <Avatar
+              name={contactTitle(conversation.contact, conversation.isGroup)}
+              src={details?.group?.picture || conversation.contact.avatar}
+              size={96}
+            />
+            <h3>{contactTitle(conversation.contact, conversation.isGroup)}</h3>
+            {!conversation.isGroup && contactSubtitle(conversation.contact) && (
+              <span className="wa-username">{contactSubtitle(conversation.contact)}</span>
+            )}
+            {conversation.isGroup && details?.group?.description && (
+              <span className="wa-username">{details.group.description}</span>
+            )}
+            {!conversation.isGroup && (
+              <span className="wa-phone">{formatPhone(conversation.contact.waId) || '号码未知'}</span>
+            )}
+            {region && (
+              <span className="wa-time" style={{ color: settings.timeColor }}>
+                {region.name}当地时间 {localTime(region.tz)}
               </span>
+            )}
+            <div className="wa-actions">
+              <button
+                onClick={async () => {
+                  const phone = formatPhone(conversation.contact.waId);
+                  if (!phone) return;
+                  await navigator.clipboard.writeText(phone.replace(/\s/g, '')).catch(() => {});
+                  onToast('ok', '号码已复制');
+                }}
+              >
+                <span>📋</span>
+                <small>复制号码</small>
+              </button>
+              <button
+                onClick={async () => {
+                  try {
+                    const d = await post<ConversationDetails>(`/conversations/${conversation.id}/refresh`);
+                    setDetails(d);
+                    onToast('ok', '资料已刷新');
+                  } catch (e: any) {
+                    onToast('err', e.message);
+                  }
+                }}
+              >
+                <span>🔄</span>
+                <small>刷新资料</small>
+              </button>
+              <button
+                onClick={() => {
+                  setTplOpen(true);
+                }}
+              >
+                <span>💬</span>
+                <small>话术</small>
+              </button>
             </div>
           </div>
-          <Field label="名称 / 备注名">
-            <input
-              className="input"
-              value={contactForm.name}
-              onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })}
-            />
-          </Field>
-          <Field label="对方语言（发消息时翻译成）">
-            <select
-              className="input"
-              value={contactForm.language}
-              onChange={(e) => setContactForm({ ...contactForm, language: e.target.value })}
-            >
-              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
-            </select>
-          </Field>
-          <Field label="翻译成（你阅读的语言）">
-            <select
-              className="input"
-              value={contactForm.targetLang}
-              onChange={(e) => setContactForm({ ...contactForm, targetLang: e.target.value })}
-            >
-              {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
-            </select>
-          </Field>
-          <Field label="备注">
-            <textarea
-              className="input textarea"
-              rows={3}
-              value={contactForm.note}
-              onChange={(e) => setContactForm({ ...contactForm, note: e.target.value })}
-            />
-          </Field>
-          <button className="btn btn-primary btn-block" disabled={savingContact} onClick={saveContact}>
-            {savingContact ? '保存中…' : '保存'}
+
+          <button className="wa-note-row" onClick={() => document.getElementById('wa-note-field')?.focus()}>
+            <span>{conversation.contact.note ? `备注：${conversation.contact.note}` : '添加顾客备注。'}</span>
+            <span>✎</span>
           </button>
+
+          {conversation.isGroup && (
+            <div className="wa-facts">
+              <div><span>群成员</span><strong>{details?.participants?.length ?? 0} 位</strong></div>
+              {details?.group?.owner && <div><span>群主</span><strong>{formatPhone(details.group.owner)}</strong></div>}
+              <div><span>限时消息</span><strong>已关闭</strong></div>
+            </div>
+          )}
+
+          <div className="wa-section-head">
+            <span>影音内容、链接和文档</span>
+            <span>{details?.mediaCount ?? messages.filter((m) => m.type === 'image' || m.type === 'video').length}</span>
+          </div>
+          <div className="wa-media-grid">
+            {messages
+              .filter((m) => (m.type === 'image' || m.type === 'video') && m.waMessageId)
+              .slice(-6)
+              .map((m) => (
+                <MediaInline key={m.id} message={m} auto={m.type === 'image' ? settings.autoLoadImages : settings.autoLoadVideos} onOpen={() => openMedia(m)} />
+              ))}
+            {messages.filter((m) => m.type === 'image' || m.type === 'video').length === 0 && (
+              <p className="muted">暂无媒体</p>
+            )}
+          </div>
+
+          <div className="wa-row">
+            <span>⭐ 已加星标消息</span>
+            <span>{details?.starredCount ?? messages.filter((m) => m.starred).length}</span>
+          </div>
+          <div className="wa-row">
+            <span>🔔 静音通知</span>
+            <button
+              className={`switch ${conversation.muted ? 'on' : ''}`}
+              onClick={() => applyFlag({ muted: !conversation.muted })}
+            >
+              <span />
+            </button>
+          </div>
+          <div className="wa-row">
+            <span>⏳ 限时消息</span>
+            <span className="muted">已关闭</span>
+          </div>
+
+          {conversation.isGroup && (
+            <>
+              <div className="wa-section-head">
+                <span>群成员</span>
+                <span>{details?.participants?.length ?? 0}</span>
+              </div>
+              <div className="wa-participants">
+                {participants.map((p) => (
+                  <div key={p.id} className="wa-participant">
+                    <Avatar name={p.name} src={p.avatar} size={38} />
+                    <div>
+                      <strong>{p.name}</strong>
+                      <span className="muted">
+                        {p.number ? formatPhone(p.number) : p.pushName ? `~${p.pushName}` : '号码未知'}
+                        {p.isSuperAdmin ? ' · 群主' : p.isAdmin ? ' · 管理员' : ''}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+                {participants.length === 0 && <p className="muted">正在读取群成员…</p>}
+              </div>
+            </>
+          )}
+
+          <details className="wa-edit">
+            <summary>编辑联系人资料</summary>
+            <div className="form">
+              <Field label="名称 / 备注名">
+                <input
+                  className="input"
+                  value={contactForm.name}
+                  onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })}
+                />
+              </Field>
+              <Field label="对方语言（发消息时翻译成）">
+                <select
+                  className="input"
+                  value={contactForm.language}
+                  onChange={(e) => setContactForm({ ...contactForm, language: e.target.value })}
+                >
+                  {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
+                </select>
+              </Field>
+              <Field label="翻译成（你阅读的语言）">
+                <select
+                  className="input"
+                  value={contactForm.targetLang}
+                  onChange={(e) => setContactForm({ ...contactForm, targetLang: e.target.value })}
+                >
+                  {LANGS.map((l) => <option key={l.code} value={l.code}>{l.zh}</option>)}
+                </select>
+              </Field>
+              <Field label="备注">
+                <textarea
+                  id="wa-note-field"
+                  className="input textarea"
+                  rows={3}
+                  value={contactForm.note}
+                  onChange={(e) => setContactForm({ ...contactForm, note: e.target.value })}
+                />
+              </Field>
+              <button className="btn btn-primary btn-block" disabled={savingContact} onClick={saveContact}>
+                {savingContact ? '保存中…' : '保存'}
+              </button>
+            </div>
+          </details>
         </div>
       </Sheet>
       <Sheet open={headerMenu} title="会话操作" onClose={() => setHeaderMenu(false)}>
@@ -786,6 +953,21 @@ export function Chat({ conversation, messages, templates, conversations, setting
             {conversation.archived ? '取消归档' : '归档'}
           </button>
           <button onClick={() => applyFlag({ unread: true })}>标为未读</button>
+          <button onClick={() => { setHeaderMenu(false); void translateAll(); }}>重试失败翻译</button>
+          <button
+            onClick={async () => {
+              setHeaderMenu(false);
+              try {
+                const d = await post<ConversationDetails>(`/conversations/${conversation.id}/refresh`);
+                setDetails(d);
+                onToast('ok', '资料已刷新');
+              } catch (e: any) {
+                onToast('err', e.message);
+              }
+            }}
+          >
+            刷新联系人/群资料
+          </button>
         </div>
       </Sheet>
 

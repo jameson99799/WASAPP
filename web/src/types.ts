@@ -7,6 +7,11 @@ export interface Contact {
   note: string | null;
   verifiedName: string | null;
   isBusiness: boolean;
+  pushName: string | null;
+  username: string | null;
+  about: string | null;
+  isMyContact: boolean;
+  lid: string | null;
 }
 
 export interface ContactListItem extends Contact {
@@ -54,6 +59,8 @@ export interface Message {
   translatedLang: string | null;
   senderName: string | null;
   senderId: string | null;
+  senderPhone: string | null;
+  mentions: string[];
   reaction: string | null;
   transcript: string | null;
   transcriptTranslation: string | null;
@@ -110,6 +117,7 @@ export interface SettingsInfo {
   autoLoadVideos: boolean;
   autoLoadAudio: boolean;
   draftLangs: string[];
+  timeColor: string;
   publicBaseUrl: string;
 }
 
@@ -170,6 +178,36 @@ export function langZh(code: string): string {
   if (code === 'contact') return '跟随对方';
   if (code === 'auto') return '自动';
   return LANGS.find((l) => l.code === code)?.zh ?? code.toUpperCase();
+}
+
+export interface GroupParticipant {
+  id: string;
+  waId: string;
+  name: string;
+  pushName: string | null;
+  number: string | null;
+  avatar: string | null;
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  isMe: boolean;
+}
+
+export interface ConversationDetails {
+  isGroup: boolean;
+  contact: Contact | null;
+  group: {
+    id: string;
+    name: string;
+    description: string;
+    owner: string;
+    createdAt: number | null;
+    isAnnounce: boolean;
+    isReadOnly: boolean;
+    picture: string | null;
+  } | null;
+  participants: GroupParticipant[];
+  starredCount: number;
+  mediaCount: number;
 }
 
 export const DEFAULT_DRAFT_LANGS = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];

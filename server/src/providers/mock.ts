@@ -41,6 +41,18 @@ export const mockProvider: WhatsAppProvider = {
     return null;
   },
 
+  async getContactPhone(): Promise<string | null> {
+    return null;
+  },
+
+  async getGroupInfo(): Promise<any> {
+    return null;
+  },
+
+  async getGroupPicture(): Promise<string | null> {
+    return null;
+  },
+
   async deleteMessage(): Promise<void> {},
   async editMessage(): Promise<void> {},
   async forwardMessage(): Promise<{ id?: string }> {

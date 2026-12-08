@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Account, Conversation, ContactListItem } from '../types';
 import { countryClock } from '../timezone';
+import { contactTitle } from '../contact';
 import { Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
 
 export interface SearchHit {
@@ -30,12 +31,14 @@ interface Props {
   onSyncAll: () => void;
   syncing: boolean;
   canSimulate: boolean;
+  timeColor: string;
 }
 
 export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
+    timeColor,
   } = props;
 
   const [, setClockTick] = useState(0);
@@ -126,24 +129,24 @@ export function ConversationList(props: Props) {
           const last = c.lastMessage;
           const preview = last ? last.translation || last.text : '暂无消息';
           const isOut = last?.direction === 'out';
-          const clock = countryClock(c.contact.waId);
+          const clock = c.isGroup ? null : countryClock(c.contact.waId, c.contact.name);
           return (
             <button
               key={c.id}
               className={`conv ${activeId === c.id ? 'on' : ''}`}
               onClick={() => onSelect(c)}
             >
-              <Avatar name={c.contact.name} size={48} src={c.contact.avatar} />
+              <Avatar name={contactTitle(c.contact, c.isGroup)} size={48} src={c.contact.avatar} />
               <div className="conv-main">
                 <div className="conv-row">
                   <span className="conv-name">
-                    {c.contact.name}
+                    {contactTitle(c.contact, c.isGroup)}
                     {c.isGroup && <span className="mini-tag">群</span>}
                     {c.muted && <span className="mini-tag">静音</span>}
                     {c.archived && <span className="mini-tag">归档</span>}
                     {c.pinned && <IconPin size={13} className="pin" />}
                     {clock && (
-                      <span className="country-clock" title={`${clock.name}当地时间`}>
+                      <span className="country-clock" style={{ color: timeColor }} title={`${clock.name}当地时间`}>
                         {clock.name} {clock.time}
                       </span>
                     )}

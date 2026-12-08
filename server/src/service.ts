@@ -210,6 +210,11 @@ export function conversationDto(id: string) {
       note: contact.note ?? null,
       verifiedName: contact.verified_name ?? null,
       isBusiness: Boolean(contact.is_business),
+      pushName: contact.push_name ?? null,
+      username: contact.username ?? null,
+      about: contact.about ?? null,
+      isMyContact: Boolean(contact.is_my_contact),
+      lid: contact.lid ?? null,
     },
     lastMessage: last
       ? {
@@ -245,6 +250,17 @@ export function messageDto(row: MessageRow) {
     translatedLang: row.translated_lang,
     senderName: row.sender_name,
     senderId: row.sender_id,
+    senderPhone: row.sender_phone ?? null,
+    mentions: row.mentions_json
+      ? (() => {
+          try {
+            const parsed = JSON.parse(row.mentions_json);
+            return Array.isArray(parsed) ? parsed.map(String) : [];
+          } catch {
+            return [];
+          }
+        })()
+      : [],
     reaction: row.reaction,
     transcript: row.transcript,
     transcriptTranslation: row.transcript_translation,
@@ -301,6 +317,9 @@ export function ingest(
       .get(accountId, event.waChatId),
   );
   const conv = ensureConversation(accountId, event.waChatId, event.contactName, event.isGroup);
+  if (!existed && !event.isGroup && /@lid$/i.test(event.waChatId)) {
+    scheduleDedupe(accountId);
+  }
   const rawAt = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
   // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.
   const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
@@ -317,7 +336,7 @@ export function ingest(
   const direction = event.fromMe ? 'out' : 'in';
   const eventType = event.type ?? 'text';
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
     id,
     conv.id,
@@ -331,6 +350,8 @@ export function ingest(
     null,
     event.senderName ?? null,
     event.senderId ?? null,
+    event.senderPhone ?? null,
+    event.mentions && event.mentions.length > 0 ? JSON.stringify(event.mentions) : null,
     'delivered',
     at,
     null,
@@ -451,6 +472,7 @@ export interface GlobalSyncJob {
   total: number;
   completed: number;
   messages: number;
+  deduped?: number;
   currentConversationId: string | null;
   currentName: string | null;
   startedAt: number;
@@ -508,6 +530,15 @@ export function startGlobalSync(): GlobalSyncJob {
         /* keep going: one bad chat must not stop the rest */
       }
       job.completed += 1;
+      broadcast({ type: 'sync.all', job });
+    }
+    for (const accountId of openwaIds) {
+      try {
+        await refreshAccountDirectory(accountId);
+        job.deduped = (job.deduped ?? 0) + (await dedupeAccountConversations(accountId));
+      } catch {
+        /* directory refresh is best effort */
+      }
       broadcast({ type: 'sync.all', job });
     }
     job.running = false;
@@ -650,42 +681,9 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
     if (offset > 10000) break;
   }
 
-  // Refresh name / verified name / avatar from the gateway.
+  // Refresh name / push name / avatar / number; for groups this also refreshes the picture.
   try {
-    let info: any = null;
-    for (const candidate of candidates) {
-      info = await getContactById(pa, sessionId, candidate);
-      if (info) break;
-      await sleep(200);
-    }
-    if (!info) {
-      const contacts = await listContacts(pa, sessionId, 1000);
-      info = contacts.find(
-        (c: any) =>
-          String(c?.id ?? '') === conv.wa_chat_id ||
-          normalizeChatId(String(c?.id ?? '')) === conv.wa_chat_id ||
-          (digits && String(c?.number ?? '') === digits),
-      );
-    }
-    if (info) {
-      const name = String(info.name || info.pushName || info.verifiedName || '').trim();
-      if (name && !/^\d+$/.test(name)) db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(name, conv.contact_id);
-      if (info.verifiedName) db.prepare('UPDATE contacts SET verified_name = ? WHERE id = ?').run(String(info.verifiedName), conv.contact_id);
-      if (info.isBusiness || info.isEnterprise) db.prepare('UPDATE contacts SET is_business = 1 WHERE id = ?').run(conv.contact_id);
-      if (info.profilePicUrl) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(info.profilePicUrl, conv.contact_id);
-      const number = String(info.number ?? '').replace(/\D/g, '');
-      if (number) {
-        try {
-          db.prepare('UPDATE OR IGNORE contacts SET wa_id = ? WHERE id = ?').run(number, conv.contact_id);
-        } catch {
-          /* keep the old number on conflict */
-        }
-      }
-    } else if (digits) {
-      const pics = await getProfilePictures(pa, sessionId, [`${digits}@c.us`]);
-      const url = pics[`${digits}@c.us`];
-      if (url) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, conv.contact_id);
-    }
+    await refreshConversationContact(conv.id);
   } catch {
     /* best effort */
   }
@@ -1051,6 +1049,10 @@ export function listContacts(accountId?: string) {
     note: r.note ?? null,
     verifiedName: r.verified_name ?? null,
     isBusiness: Boolean(r.is_business),
+    pushName: r.push_name ?? null,
+    username: r.username ?? null,
+    about: r.about ?? null,
+    isMyContact: Boolean(r.is_my_contact),
     isGroup: Boolean(r.is_group),
     conversationId: r.conversation_id ?? null,
     lastMessageAt: r.last_message_at ?? 0,
@@ -1068,10 +1070,178 @@ export function createConversationForContact(accountId: string, waId: string, na
   return conversationDto(conv.id);
 }
 
-/** Refreshes name / verified name / avatar / number from WhatsApp. */
-export async function refreshConversationContact(conversationId: string) {
+function phoneDigits(value: unknown): string {
+  const digits = String(value ?? '').replace(/\D/g, '');
+  return /^\d{7,15}$/.test(digits) ? digits : '';
+}
+
+function mergeContacts(keepId: string, dropId: string): string {
+  if (!keepId || !dropId || keepId === dropId) return keepId;
+  const db = getDb();
+  const keep = db.prepare('SELECT * FROM contacts WHERE id = ?').get(keepId) as unknown as ContactRow | undefined;
+  const drop = db.prepare('SELECT * FROM contacts WHERE id = ?').get(dropId) as unknown as ContactRow | undefined;
+  if (!keep) return dropId;
+  if (!drop) return keepId;
+
+  db.prepare('UPDATE conversations SET contact_id = ? WHERE contact_id = ?').run(keepId, dropId);
+  // Free the unique (account_id, wa_id) slot before giving it to the surviving row.
+  db.prepare("UPDATE contacts SET wa_id = wa_id || '#merged-' || id WHERE id = ?").run(dropId);
+  const keepPhone = phoneDigits(keep.wa_id);
+  const dropPhone = phoneDigits(drop.wa_id);
+  const number = keepPhone || dropPhone || keep.wa_id;
+  const preferSaved = Boolean(drop.is_my_contact) && !Boolean(keep.is_my_contact);
+  const name = preferSaved ? drop.name || keep.name : keep.name || drop.name;
+  try {
+    db.prepare(
+      `UPDATE contacts SET wa_id=?, name=?, language=?, avatar=?, note=?, verified_name=?, is_business=?,
+         push_name=?, username=?, about=?, is_my_contact=?, lid=? WHERE id=?`,
+    ).run(
+      number,
+      name,
+      keep.language || drop.language || 'en',
+      keep.avatar || drop.avatar,
+      keep.note || drop.note,
+      keep.verified_name || drop.verified_name,
+      Math.max(Number(keep.is_business) || 0, Number(drop.is_business) || 0),
+      keep.push_name || drop.push_name,
+      keep.username || drop.username,
+      keep.about || drop.about,
+      Math.max(Number(keep.is_my_contact) || 0, Number(drop.is_my_contact) || 0),
+      keep.lid || drop.lid,
+      keepId,
+    );
+  } catch {
+    /* keep the original row if a constraint still refuses */
+  }
+  try {
+    db.prepare('DELETE FROM contacts WHERE id = ?').run(dropId);
+  } catch {
+    /* ignore */
+  }
+  return keepId;
+}
+
+/** Moves all messages/flags of `dropId` into `keepId`, then deletes the duplicate. */
+export function mergeConversations(keepId: string, dropId: string): string {
+  if (!keepId || !dropId || keepId === dropId) return keepId;
+  const db = getDb();
+  const keep = db.prepare('SELECT * FROM conversations WHERE id = ?').get(keepId) as unknown as ConversationRow | undefined;
+  const drop = db.prepare('SELECT * FROM conversations WHERE id = ?').get(dropId) as unknown as ConversationRow | undefined;
+  if (!keep) return dropId;
+  if (!drop) return keepId;
+
+  db.prepare('UPDATE messages SET conversation_id = ? WHERE conversation_id = ?').run(keepId, dropId);
+  db.prepare(
+    `UPDATE conversations SET unread = unread + ?, pinned = MAX(pinned, ?), muted = MAX(muted, ?),
+       archived = MAX(archived, ?), last_message_at = MAX(last_message_at, ?),
+       sync_status = NULL, sync_total = 0, sync_fetched = 0, last_synced_at = NULL
+     WHERE id = ?`,
+  ).run(drop.unread, drop.pinned, drop.muted, drop.archived, drop.last_message_at, keepId);
+  db.prepare('DELETE FROM conversations WHERE id = ?').run(dropId);
+  if (keep.contact_id !== drop.contact_id) {
+    mergeContacts(keep.contact_id, drop.contact_id);
+  }
+  return keepId;
+}
+
+/** Makes every spelling of one person (phone / @lid / @s.whatsapp.net) point at one conversation. */
+export function canonicalizeConversation(conversationId: string, phone: string): string {
+  const digits = phoneDigits(phone);
+  if (!digits) return conversationId;
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv || conv.is_group) return conversationId;
+  const target = `${digits}@c.us`;
+  if (conv.wa_chat_id === target) return conversationId;
+
+  const twin = db
+    .prepare('SELECT * FROM conversations WHERE account_id = ? AND wa_chat_id = ? AND id <> ?')
+    .get(conv.account_id, target, conversationId) as unknown as ConversationRow | undefined;
+
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
+  const contactTwin = db
+    .prepare('SELECT * FROM contacts WHERE account_id = ? AND wa_id = ? AND id <> ?')
+    .get(conv.account_id, digits, conv.contact_id) as unknown as ContactRow | undefined;
+  const lid = /@lid$/i.test(conv.wa_chat_id) ? conv.wa_chat_id.replace(/@.*$/, '') : contact?.lid ?? null;
+
+  if (contactTwin) {
+    const keepContactId = mergeContacts(contactTwin.id, conv.contact_id);
+    db.prepare('UPDATE conversations SET contact_id = ? WHERE id = ?').run(keepContactId, conversationId);
+    if (lid) db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(lid, keepContactId);
+  } else {
+    try {
+      db.prepare('UPDATE contacts SET wa_id = ?, lid = COALESCE(lid, ?) WHERE id = ?').run(digits, lid, conv.contact_id);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (twin) {
+    const keepConvId = twin.id < conversationId ? twin.id : conversationId;
+    const dropConvId = keepConvId === twin.id ? conversationId : twin.id;
+    return mergeConversations(keepConvId, dropConvId);
+  }
+  db.prepare('UPDATE conversations SET wa_chat_id = ? WHERE id = ?').run(target, conversationId);
+  return conversationId;
+}
+
+const dedupeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** Debounced duplicate repair after a new LID-keyed chat appears. */
+export function scheduleDedupe(accountId: string): void {
+  const current = dedupeTimers.get(accountId);
+  if (current) clearTimeout(current);
+  dedupeTimers.set(
+    accountId,
+    setTimeout(() => {
+      dedupeTimers.delete(accountId);
+      void dedupeAccountConversations(accountId).catch(() => {});
+    }, 2500),
+  );
+}
+
+/** Resolves LID/alt spellings to phone numbers and merges conversations that name the same person. */
+export async function dedupeAccountConversations(accountId: string): Promise<number> {
+  const db = getDb();
+  const account = accountRow(accountId);
+  if (!account) return 0;
+  const provider = await providerFor(toProviderAccount(account));
+  const pa = toProviderAccount(account);
+  const rows = db
+    .prepare(
+      `SELECT c.*, ct.wa_id AS contact_wa, ct.lid AS contact_lid
+       FROM conversations c JOIN contacts ct ON ct.id = c.contact_id
+       WHERE c.account_id = ? AND c.is_group = 0`,
+    )
+    .all(accountId) as unknown as (ConversationRow & { contact_wa: string; contact_lid: string | null })[];
+
+  const before = rows.length;
+  for (const row of rows) {
+    try {
+      let phone = phoneDigits(row.wa_chat_id);
+      if (!phone && (row.contact_lid || /@lid$/i.test(row.wa_chat_id))) {
+        phone = (await provider.getContactPhone?.(pa, row.wa_chat_id)) ?? '';
+      }
+      if (!phone) phone = phoneDigits(row.contact_wa);
+      if (phone) canonicalizeConversation(row.id, phone);
+    } catch {
+      /* one bad row must not stop the repair */
+    }
+  }
+  const after = (
+    db.prepare('SELECT COUNT(*) AS n FROM conversations WHERE account_id = ? AND is_group = 0').get(accountId) as {
+      n: number;
+    }
+  ).n;
+  return Math.max(0, before - after);
+}
+
+/** Refreshes name / push name / avatar / number / group picture from WhatsApp. */
+export async function refreshConversationContact(conversationId: string) {
+  const db = getDb();
+  let conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
     | ConversationRow
     | undefined;
   if (!conv) return null;
@@ -1083,54 +1253,334 @@ export async function refreshConversationContact(conversationId: string) {
   const { getContactById, normalizeChatId, listContacts: listWaContacts, getProfilePictures } = await import(
     './providers/openwa.js'
   );
-  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
-  const digits = String(contact?.wa_id ?? '').replace(/\D/g, '');
-  const candidates = [conv.wa_chat_id, digits ? `${digits}@c.us` : ''].filter((v, i, arr) => v && arr.indexOf(v) === i);
+  const provider = await providerFor(pa);
+  let resolvedId = conversationId;
 
-  let info: any = null;
-  for (const candidate of candidates) {
-    info = await getContactById(pa, sessionId, candidate);
-    if (info) break;
-  }
-  if (!info) {
+  if (conv.is_group) {
     try {
-      const all = await listWaContacts(pa, sessionId, 1000);
-      info = all.find(
-        (c: any) =>
-          String(c?.id ?? '') === conv.wa_chat_id ||
-          normalizeChatId(String(c?.id ?? '')) === conv.wa_chat_id ||
-          (digits && String(c?.number ?? '') === digits),
-      );
+      const info = await provider.getGroupInfo?.(pa, conv.wa_chat_id);
+      if (info) {
+        const name = String(info.name ?? '').trim();
+        if (name) db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(name, conv.contact_id);
+        if (info.description) db.prepare('UPDATE contacts SET about = ? WHERE id = ?').run(String(info.description), conv.contact_id);
+      }
+      const picture = await provider.getGroupPicture?.(pa, conv.wa_chat_id);
+      if (picture) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(picture, conv.contact_id);
     } catch {
-      /* ignore */
+      /* best effort */
     }
-  }
-  if (info) {
-    const name = String(info.name || info.pushName || info.verifiedName || '').trim();
-    if (name && !/^\d+$/.test(name)) db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(name, conv.contact_id);
-    if (info.verifiedName) db.prepare('UPDATE contacts SET verified_name = ? WHERE id = ?').run(String(info.verifiedName), conv.contact_id);
-    if (info.isBusiness || info.isEnterprise) db.prepare('UPDATE contacts SET is_business = 1 WHERE id = ?').run(conv.contact_id);
-    if (info.profilePicUrl) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(info.profilePicUrl, conv.contact_id);
-    const number = String(info.number ?? '').replace(/\D/g, '');
-    if (number) {
+  } else {
+    let contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
+    const convChatId = conv.wa_chat_id;
+    const digits = phoneDigits(contact?.wa_id);
+    const candidates = [convChatId, digits ? `${digits}@c.us` : ''].filter((v, i, arr) => v && arr.indexOf(v) === i);
+
+    let info: any = null;
+    for (const candidate of candidates) {
+      info = await getContactById(pa, sessionId, candidate);
+      if (info) break;
+    }
+    if (!info) {
       try {
-        db.prepare('UPDATE OR IGNORE contacts SET wa_id = ? WHERE id = ?').run(number, conv.contact_id);
+        const all = await listWaContacts(pa, sessionId, 1000);
+        info = all.find(
+          (c: any) =>
+            String(c?.id ?? '') === convChatId ||
+            normalizeChatId(String(c?.id ?? '')) === convChatId ||
+            (digits && String(c?.number ?? '') === digits),
+        );
       } catch {
-        /* ignore conflict */
+        /* ignore */
       }
     }
-  } else if (digits) {
-    try {
-      const pics = await getProfilePictures(pa, sessionId, [`${digits}@c.us`]);
-      const url = pics[`${digits}@c.us`];
-      if (url) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, conv.contact_id);
-    } catch {
-      /* ignore */
+
+    let phone = phoneDigits(info?.number);
+    if (!phone && /@lid$/i.test(conv.wa_chat_id)) {
+      phone = (await provider.getContactPhone?.(pa, conv.wa_chat_id)) ?? '';
+    }
+    if (!phone) {
+      const digitsFromChat = phoneDigits(conv.wa_chat_id);
+      // Only trust a phone-shaped chat id when it is a real phone dialect.
+      if (!/@lid$/i.test(conv.wa_chat_id)) phone = digitsFromChat;
+    }
+
+    if (info) {
+      const savedName = String(info.name ?? '').trim();
+      const pushName = String(info.pushName ?? info.notify ?? '').trim();
+      const verified = String(info.verifiedName ?? '').trim();
+      const about = String(info.about ?? info.status ?? '').trim();
+      const username = String(info.username ?? '').trim();
+      const isMyContact = Boolean(info.isMyContact ?? savedName);
+      if (savedName && !/^\d+$/.test(savedName)) {
+        db.prepare('UPDATE contacts SET name = ?, is_my_contact = 1 WHERE id = ?').run(savedName, conv.contact_id);
+      }
+      if (pushName) db.prepare('UPDATE contacts SET push_name = COALESCE(NULLIF(push_name, ""), ?) WHERE id = ?').run(pushName, conv.contact_id);
+      if (verified) db.prepare('UPDATE contacts SET verified_name = ? WHERE id = ?').run(verified, conv.contact_id);
+      if (about) db.prepare('UPDATE contacts SET about = ? WHERE id = ?').run(about, conv.contact_id);
+      if (username) db.prepare('UPDATE contacts SET username = ? WHERE id = ?').run(username, conv.contact_id);
+      if (info.isBusiness || info.isEnterprise) db.prepare('UPDATE contacts SET is_business = 1 WHERE id = ?').run(conv.contact_id);
+      if (info.profilePicUrl) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(info.profilePicUrl, conv.contact_id);
+      db.prepare('UPDATE contacts SET is_my_contact = ? WHERE id = ?').run(isMyContact ? 1 : 0, conv.contact_id);
+    }
+
+    if (phone) {
+      // Remember the private id before rewriting the conversation to the phone dialect.
+      if (/@lid$/i.test(conv.wa_chat_id)) {
+        db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(
+          conv.wa_chat_id.replace(/@.*$/, ''),
+          conv.contact_id,
+        );
+      }
+      resolvedId = canonicalizeConversation(conversationId, phone);
+      conv = (db.prepare('SELECT * FROM conversations WHERE id = ?').get(resolvedId) as unknown as ConversationRow) ?? conv;
+      contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
+    }
+
+    if (!contact?.avatar) {
+      try {
+        const chatId = phone ? `${phone}@c.us` : conv.wa_chat_id;
+        const pics = await getProfilePictures(pa, sessionId, [chatId]);
+        const url = pics[chatId];
+        if (url) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, conv.contact_id);
+      } catch {
+        /* ignore */
+      }
     }
   }
-  const dto = conversationDto(conversationId);
-  broadcast({ type: 'conversation.updated', conversation: dto });
+
+  const dto = conversationDto(resolvedId);
+  if (dto) broadcast({ type: 'conversation.updated', conversation: dto });
   return dto;
+}
+
+/** Group members with avatars/phone numbers (WhatsApp Web-style contact panel). */
+export async function getConversationDetails(conversationId: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
+    | ConversationRow
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const account = accountRow(conv.account_id);
+  if (!account) throw new Error('账号不存在');
+
+  const refreshed = await refreshConversationContact(conversationId).catch(() => null);
+  const resolvedId = refreshed?.id ?? conversationId;
+  const fresh = (db.prepare('SELECT * FROM conversations WHERE id = ?').get(resolvedId) as unknown as ConversationRow) ?? conv;
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(fresh.contact_id) as unknown as ContactRow;
+  if (!fresh.is_group) {
+    return {
+      isGroup: false,
+      contact: conversationDto(resolvedId)?.contact ?? null,
+      starredCount: (
+        db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND starred = 1').get(resolvedId) as {
+          n: number;
+        }
+      ).n,
+      mediaCount: (
+        db
+          .prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND type IN ('image','video')")
+          .get(resolvedId) as { n: number }
+      ).n,
+      participants: [],
+      group: null,
+    };
+  }
+
+  const pa = toProviderAccount(account);
+  const provider = await providerFor(pa);
+  const sessionId = String(pa.config.sessionId ?? '');
+  const info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
+  const rawParticipants: any[] = Array.isArray(info?.participants) ? info.participants : [];
+  const { getProfilePictures } = await import('./providers/openwa.js');
+
+  const ids = rawParticipants.map((p) => String(p.id ?? '')).filter(Boolean);
+  let pics: Record<string, string | null> = {};
+  try {
+    if (ids.length > 0) pics = await getProfilePictures(pa, sessionId, ids.slice(0, 50));
+  } catch {
+    /* best effort */
+  }
+
+  const participants = [];
+  for (const p of rawParticipants) {
+    const rawId = String(p.id ?? '');
+    let phone = /@lid$/i.test(rawId) ? '' : phoneDigits(p.number);
+    const lidDigits = /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : '';
+    if (!phone && lidDigits) {
+      const known = db
+        .prepare('SELECT wa_id FROM contacts WHERE account_id = ? AND lid = ? LIMIT 1')
+        .get(fresh.account_id, lidDigits) as { wa_id?: string } | undefined;
+      phone = phoneDigits(known?.wa_id);
+    }
+    if (!phone && lidDigits) {
+      phone = (await provider.getContactPhone?.(pa, rawId)) ?? '';
+    }
+    if (!phone && !/@lid$/i.test(rawId)) phone = phoneDigits(rawId);
+    const waId = phone || rawId.replace(/@.*$/, '');
+    const pushName = String(p.pushName ?? p.notify ?? '').trim();
+    let existing = db
+      .prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id = ? OR lid = ?) LIMIT 1')
+      .get(fresh.account_id, waId, rawId.replace(/@.*$/, '')) as unknown as ContactRow | undefined;
+    const name = String(p.name ?? pushName ?? existing?.name ?? '').trim() || waId;
+    const avatar = pics[rawId] ?? existing?.avatar ?? null;
+    if (existing) {
+      db.prepare(
+        `UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
+           push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(?, avatar),
+           lid = COALESCE(NULLIF(?, ''), lid) WHERE id = ?`,
+      ).run(String(p.name ?? ''), String(p.name ?? ''), pushName, avatar, /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : '', existing.id);
+    } else {
+      const id = uid('ct');
+      db.prepare(
+        'INSERT INTO contacts (id, account_id, wa_id, name, language, avatar, push_name, lid) VALUES (?,?,?,?,?,?,?,?)',
+      ).run(
+        id,
+        fresh.account_id,
+        waId,
+        name,
+        'en',
+        avatar,
+        pushName || null,
+        /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : null,
+      );
+      existing = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id) as unknown as ContactRow;
+    }
+    participants.push({
+      id: existing.id,
+      waId,
+      name,
+      pushName: pushName || existing.push_name || null,
+      number: phone || null,
+      avatar,
+      isAdmin: Boolean(p.isAdmin),
+      isSuperAdmin: Boolean(p.isSuperAdmin),
+      isMe: Boolean(p.isMe),
+    });
+  }
+
+  const groupPicture = await provider.getGroupPicture?.(pa, fresh.wa_chat_id);
+  if (groupPicture) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(groupPicture, fresh.contact_id);
+  if (info?.name) db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(String(info.name), fresh.contact_id);
+  if (info?.description) db.prepare('UPDATE contacts SET about = ? WHERE id = ?').run(String(info.description), fresh.contact_id);
+
+  return {
+    isGroup: true,
+    contact: conversationDto(resolvedId)?.contact ?? null,
+    group: {
+      id: fresh.wa_chat_id,
+      name: String(info?.name ?? contact?.name ?? ''),
+      description: String(info?.description ?? contact?.about ?? ''),
+      owner: String(info?.owner ?? ''),
+      createdAt: Number(info?.createdAt ?? 0) || null,
+      isAnnounce: Boolean(info?.isAnnounce),
+      isReadOnly: Boolean(info?.isReadOnly),
+      picture: groupPicture || contact?.avatar || null,
+    },
+    participants,
+    starredCount: (
+      db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND starred = 1').get(resolvedId) as {
+        n: number;
+      }
+    ).n,
+    mediaCount: (
+      db
+        .prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND type IN ('image','video')")
+        .get(resolvedId) as { n: number }
+    ).n,
+  };
+}
+
+/** Address-book names + avatars for every conversation of one account. */
+export async function refreshAccountDirectory(accountId: string): Promise<number> {
+  const db = getDb();
+  const account = accountRow(accountId);
+  if (!account || account.provider !== 'openwa') return 0;
+  const pa = toProviderAccount(account);
+  const sessionId = String(pa.config.sessionId ?? '');
+  if (!sessionId) return 0;
+  const { listContacts: listWaContacts, getProfilePictures, normalizeChatId } = await import('./providers/openwa.js');
+  let updated = 0;
+  try {
+    const waContacts = await listWaContacts(pa, sessionId, 1000);
+    for (const c of waContacts) {
+      const number = String(c?.number ?? '').replace(/\D/g, '');
+      const waRaw = String(c?.id ?? '');
+      const waId = number || waRaw.replace(/@.*$/, '');
+      if (!waId) continue;
+      const existing = db
+        .prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id = ? OR lid = ?) LIMIT 1')
+        .get(accountId, waId, /@lid$/i.test(waRaw) ? waRaw.replace(/@.*$/, '') : '') as unknown as
+        | ContactRow
+        | undefined;
+      const savedName = String(c?.name ?? '').trim();
+      const pushName = String(c?.pushName ?? '').trim();
+      const avatar = String(c?.profilePicUrl ?? '').trim();
+      if (existing) {
+        db.prepare(
+          `UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
+             push_name = COALESCE(NULLIF(?, ''), push_name),
+             avatar = COALESCE(NULLIF(?, ''), avatar),
+             is_my_contact = CASE WHEN ? != '' THEN 1 ELSE is_my_contact END,
+             lid = COALESCE(NULLIF(?, ''), lid) WHERE id = ?`,
+        ).run(
+          savedName,
+          savedName,
+          pushName,
+          avatar,
+          savedName,
+          /@lid$/i.test(waRaw) ? waRaw.replace(/@.*$/, '') : '',
+          existing.id,
+        );
+        updated += 1;
+      } else {
+        db.prepare(
+          'INSERT INTO contacts (id, account_id, wa_id, name, language, avatar, push_name, is_my_contact, lid) VALUES (?,?,?,?,?,?,?,?,?)',
+        ).run(
+          uid('ct'),
+          accountId,
+          waId,
+          savedName || pushName || waId,
+          'en',
+          avatar || null,
+          pushName || null,
+          savedName ? 1 : 0,
+          /@lid$/i.test(waRaw) ? waRaw.replace(/@.*$/, '') : null,
+        );
+        updated += 1;
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+
+  // Unsaved chats still deserve an avatar: batch-fetch by conversation id.
+  const convs = db
+    .prepare("SELECT c.id, c.wa_chat_id, c.contact_id FROM conversations c WHERE c.account_id = ? AND c.is_group = 0")
+    .all(accountId) as unknown as { id: string; wa_chat_id: string; contact_id: string }[];
+  for (let i = 0; i < convs.length; i += 50) {
+    const chunk = convs.slice(i, i + 50);
+    try {
+      const pics = await getProfilePictures(pa, sessionId, chunk.map((c) => normalizeChatId(c.wa_chat_id)));
+      for (const c of chunk) {
+        const url = pics[normalizeChatId(c.wa_chat_id)];
+        if (url) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ? AND (avatar IS NULL OR avatar = "")').run(url, c.contact_id);
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+  return updated;
+}
+
+/** Puts every conversation back to "never synced" so a full pull starts from scratch. */
+export function resetAllSyncStatuses(): number {
+  const db = getDb();
+  const result = db
+    .prepare(
+      `UPDATE conversations SET sync_status = NULL, sync_total = 0, sync_fetched = 0, last_synced_at = NULL`,
+    )
+    .run();
+  return Number(result.changes ?? 0);
 }
 
 const transcribing = new Set<string>();

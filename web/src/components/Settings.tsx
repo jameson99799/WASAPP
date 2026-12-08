@@ -59,6 +59,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [asrModelsLoading, setAsrModelsLoading] = useState(false);
   const [draftLangs, setDraftLangs] = useState<string[]>(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
   const [addLang, setAddLang] = useState('');
+  const [notifyPermission, setNotifyPermission] = useState<string>('');
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
@@ -90,6 +91,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   useEffect(() => {
     setAsrForm({ configId: settings.asrConfigId ?? '', model: settings.asrModel || 'whisper-1' });
   }, [settings.asrConfigId, settings.asrModel]);
+
+  useEffect(() => {
+    if (typeof Notification !== 'undefined') setNotifyPermission(Notification.permission);
+  }, []);
 
   useEffect(() => {
     setDraftLangs(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
@@ -372,19 +377,78 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
+  async function resetAndResync() {
+    if (!window.confirm('把所有会话恢复为未同步，然后重新拉取全部对话和消息？这不会删除现有消息，但耗时较长。')) return;
+    try {
+      await post('/sync-all/reset');
+      setGlobalSync({ running: true, total: 0, completed: 0, messages: 0 });
+      onToast('ok', '已重置，正在重新同步全部会话…');
+      await onRefresh();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function dedupeNow() {
+    try {
+      const r = await post<{ merged: number }>('/dedupe');
+      await onRefresh();
+      onToast('ok', r.merged > 0 ? `已合并 ${r.merged} 个重复会话` : '没有发现重复会话');
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
   async function copyText(text: string) {
     await navigator.clipboard.writeText(text).catch(() => {});
     onToast('ok', '已复制');
   }
 
-  async function enableNotifications() {    try {
-      if (typeof Notification !== 'undefined') await Notification.requestPermission();
+  async function enableNotifications() {
+    try {
       const { Capacitor } = await import('@capacitor/core');
       if (Capacitor.isNativePlatform()) {
         const { LocalNotifications } = await import('@capacitor/local-notifications');
-        await LocalNotifications.requestPermissions();
+        const result = await LocalNotifications.requestPermissions();
+        if (result.display !== 'granted') {
+          onToast('err', '系统没有授予通知权限，请到手机设置 → 应用 → 通知里开启');
+          return;
+        }
+        await LocalNotifications.schedule({
+          notifications: [
+            {
+              id: 1,
+              title: 'WA 客服台',
+              body: '本地通知已开启，收到新消息会提醒你。',
+            },
+          ],
+        });
+        setNotifyPermission('granted');
+        onToast('ok', '本地通知已开启');
+        return;
       }
-      onToast('ok', '已请求通知权限');
+
+      if (typeof Notification === 'undefined') {
+        onToast('err', '当前环境不支持系统通知，请用 HTTPS 打开或用 APK');
+        return;
+      }
+      if (!window.isSecureContext) {
+        onToast(
+          'err',
+          '浏览器通知需要 HTTPS（或 localhost）。当前是 HTTP，只能使用页面内提醒；请在 Nginx 配置证书后再开启。',
+        );
+        return;
+      }
+      const permission = await Notification.requestPermission();
+      setNotifyPermission(permission);
+      if (permission === 'granted') {
+        new Notification('WA 客服台', { body: '通知已开启，收到新消息时会提醒你。', icon: '/icon.svg' });
+        onToast('ok', '系统通知已开启');
+      } else if (permission === 'denied') {
+        onToast('err', '通知被浏览器拒绝，请在地址栏左侧的站点设置里允许通知');
+      } else {
+        onToast('err', '还没有获得通知权限，请再点一次');
+      }
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -615,9 +679,17 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                     {globalSync?.running ? `${globalSync.completed ?? 0}/${globalSync.total ?? '…'}` : '空闲'}
                   </span>
                 </div>
-                <button className="btn-mini" disabled={globalSync?.running} onClick={startGlobalSync}>
-                  同步全部未完成
-                </button>
+                <div className="card-actions">
+                  <button className="btn-mini" disabled={globalSync?.running} onClick={startGlobalSync}>
+                    同步全部未完成
+                  </button>
+                  <button className="btn-mini" disabled={globalSync?.running} onClick={resetAndResync}>
+                    重置并全部重同步
+                  </button>
+                  <button className="btn-mini" onClick={dedupeNow}>
+                    合并重复会话
+                  </button>
+                </div>
               </div>
               {globalSync?.running && (
                 <div className="kv"><span>当前</span><code>{globalSync.currentName ?? '准备中…'}</code></div>
@@ -699,11 +771,25 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   <span />
                 </button>
               </div>
+              <div className="kv"><span>国家时间颜色</span>
+                <input
+                  type="color"
+                  className="color-input"
+                  value={settings.timeColor || '#667781'}
+                  onChange={(e) => updatePrefs({ timeColor: e.target.value })}
+                />
+              </div>
               <div className="kv">
                 <span>系统通知</span>
-                <button className="btn-mini" onClick={enableNotifications}>开启通知</button>
+                <button className="btn-mini" onClick={enableNotifications}>
+                  {notifyPermission === 'granted' ? '已开启 · 发送测试' : notifyPermission === 'denied' ? '已被拒绝' : '开启通知'}
+                </button>
               </div>
-              <p className="field-hint">电脑浏览器/PWA 用系统通知；APK 用本地通知（首次会请求权限）。</p>
+              <p className="field-hint">
+                电脑浏览器/PWA 用系统通知；APK 用本地通知（首次会请求权限）。
+                浏览器通知要求 HTTPS（或 localhost），HTTP 地址无法弹出系统通知。
+                当前权限：{notifyPermission || '未知'}。
+              </p>
             </div>
 
             <div className="settings-card">

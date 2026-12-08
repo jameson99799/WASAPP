@@ -9,10 +9,12 @@ import {
   conversationDto,
   createAccount,
   createConversationForContact,
+  dedupeAccountConversations,
   deleteAccount,
   deleteMessageById,
   editMessageById,
   forwardMessageById,
+  getConversationDetails,
   getGlobalSyncJob,
   getMessageMedia,
   getSetting,
@@ -25,7 +27,10 @@ import {
   listSyncJobs,
   markConversationRead,
   reactToMessage,
+  refreshAccountDirectory,
   refreshAccountStatus,
+  refreshConversationContact,
+  resetAllSyncStatuses,
   searchMessages,
   sendMediaMessage,
   sendMessage,
@@ -210,6 +215,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return listMessages((req.params as any).id, Math.min(Number(limit) || 2000, 5000));
   });
 
+  app.get('/api/conversations/:id/details', async (req, reply) => {
+    try {
+      return await getConversationDetails((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/conversations/:id/refresh', async (req, reply) => {
+    try {
+      await refreshConversationContact((req.params as any).id);
+      return await getConversationDetails((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.post('/api/conversations/:id/sync-history', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
@@ -247,6 +269,27 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/sync-all', async () => startGlobalSync());
 
   app.get('/api/sync-all/status', async () => getGlobalSyncJob() ?? { running: false, total: 0, completed: 0, messages: 0 });
+
+  app.post('/api/sync-all/reset', async () => {
+    const reset = resetAllSyncStatuses();
+    const job = startGlobalSync();
+    return { ok: true, reset, job };
+  });
+
+  app.post('/api/dedupe', async (req, reply) => {
+    try {
+      const accountId = String((req.body as any)?.accountId ?? '');
+      const accounts = listAccounts().filter((a) => a.provider === 'openwa' && (!accountId || a.id === accountId));
+      let merged = 0;
+      for (const account of accounts) {
+        await refreshAccountDirectory(account.id).catch(() => {});
+        merged += await dedupeAccountConversations(account.id);
+      }
+      return { ok: true, merged };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.post('/api/conversations/:id/typing', async (req, reply) => {
     try {
@@ -610,6 +653,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       autoLoadVideos: getSetting('auto_load_videos', '0') === '1',
       autoLoadAudio: getSetting('auto_load_audio', '1') === '1',
       draftLangs,
+      timeColor: getSetting('time_color', '#667781'),
       publicBaseUrl: config.publicBaseUrl,
     };
   }
@@ -649,6 +693,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         'draft_langs',
         JSON.stringify(codes),
       );
+    }
+    if (typeof body.timeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.timeColor)) {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('time_color', body.timeColor);
     }
     return settingsPayload();
   });
@@ -719,7 +766,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.3.5',
+    version: '0.3.6',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

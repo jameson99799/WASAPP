@@ -121,6 +121,13 @@ function migrate(db: DatabaseSync): void {
   add('contacts', 'note', 'TEXT');
   add('contacts', 'verified_name', 'TEXT');
   add('contacts', 'is_business', 'INTEGER NOT NULL DEFAULT 0');
+  add('contacts', 'push_name', 'TEXT');
+  add('contacts', 'username', 'TEXT');
+  add('contacts', 'about', 'TEXT');
+  add('contacts', 'is_my_contact', 'INTEGER NOT NULL DEFAULT 0');
+  add('contacts', 'lid', 'TEXT');
+  add('messages', 'sender_phone', 'TEXT');
+  add('messages', 'mentions_json', 'TEXT');
 }
 
 function seedIfEmpty(db: DatabaseSync): void {
