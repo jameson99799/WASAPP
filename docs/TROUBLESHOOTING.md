@@ -205,6 +205,23 @@
 6. 测试手机端用 puppeteer `isMobile:true, 390x844`；**脚本里同样不能出现中文字面量**
    （aria-label/title 含中文时用索引或 `\uXXXX` 选择）。
 
+## 九点一、手机端打开会话 10-20 秒（v0.9.13 补充）
+
+1. **症状**：APK 上打开一个会话要 10-20 秒才看到消息；网页端正常。
+2. **根因**：客户端一次拉 `limit=800` 条消息（含译文），未压缩 JSON 上 MB；手机走公网
+   IP/弱网时传输 + 解析都慢。会话本身的消息路由是纯 SQLite 查询，不是服务端慢。
+3. **修复**：
+   - 服务端启用 **@fastify/compress**（`br`/`gzip`，threshold 1KB）：实测 200 条消息
+     110KB → gzip 4.2KB / br 3KB（**~30 倍**）。
+   - 首屏窗口 **800 → 200 条**；更早历史本来就有 `/messages/page?before=...` 上滚分页。
+4. **⚠️ @fastify/compress 的坑**：`onUnsupportedEncoding` 的**返回值会被当成响应体直接
+   发送**。曾返回字符串 `'identity'`，导致不发送 Accept-Encoding 的客户端收到 8 字节
+   的 `"identity"` 而不是数据。**不要设置该回调**；无 Accept-Encoding 的客户端自动走
+   identity 分支发原文。
+5. 验证：`performance.getEntriesByType('resource')` 看 `encodedBodySize`；
+   `curl -H 'Accept-Encoding: gzip' --compressed` 看体积；不带 Accept-Encoding 必须返回
+   完整 JSON。
+
 ---
 
 ## 十、测试与验证方法

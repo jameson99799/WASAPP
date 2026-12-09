@@ -101,7 +101,7 @@ export default function App() {
         const chatLast = messagesRef.current[messagesRef.current.length - 1]?.createdAt ?? 0;
         if (listLast > chatLast) {
           const fetchId = openRequestRef.current;
-          void get<Message[]>(`/conversations/${exact.id}/messages?limit=800`)
+          void get<Message[]>(`/conversations/${exact.id}/messages?limit=200`)
             .then((messages) => {
               if (openRequestRef.current !== fetchId) return;
               cacheMessages(exact.id, messages);
@@ -122,7 +122,7 @@ export default function App() {
         if (twin) {
           const fetchId = openRequestRef.current;
           setActiveConv(twin);
-          void get<Message[]>(`/conversations/${twin.id}/messages?limit=800`)
+          void get<Message[]>(`/conversations/${twin.id}/messages?limit=200`)
             .then((messages) => {
               if (openRequestRef.current !== fetchId) return;
               cacheMessages(twin.id, messages);
@@ -166,7 +166,7 @@ export default function App() {
   const refreshActiveMessages = useCallback(async () => {
     const conv = activeRef.current;
     if (!conv) return;
-    const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
+    const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=200`);
     cacheMessages(conv.id, list);
     setMessages(list);
   }, [cacheMessages]);
@@ -432,7 +432,10 @@ export default function App() {
     const cached = messagesCache.current.get(conv.id);
     setMessages(cached ?? []);
     try {
-      const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=800`);
+      // 200 recent messages is the first paint window; older pages load on
+      // scroll-up ("load earlier"). 800 used to drag a megabyte-plus payload
+      // over mobile links and delayed the chat 10-20s.
+      const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=200`);
       if (requestId !== openRequestRef.current) return;
       cacheMessages(conv.id, list);
       setMessages(list);

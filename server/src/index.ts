@@ -3,6 +3,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import multipart from '@fastify/multipart';
+import compress from '@fastify/compress';
 import fs from 'node:fs';
 import { config } from './config.js';
 import { consumeWsTicket, verifyToken } from './auth.js';
@@ -16,6 +17,15 @@ await app.register(cors, {
   origin: true,
   methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+});
+// 手机端在弱网下打开一个 800 条消息的会话要传输上 MB 的 JSON（要 10-20 秒）。
+// 压缩后体积降到 ~15-25%，加载时间同步下降。阈值以下不压（省 CPU）。
+// 注意：不要设置 onUnsupportedEncoding —— 它的返回值会被当成响应体直接发送；
+// 无 Accept-Encoding 的客户端走 identity 分支即可。
+await app.register(compress, {
+  global: true,
+  threshold: 1024,
+  encodings: ['br', 'gzip'],
 });
 await app.register(websocket);
 await app.register(multipart, {
