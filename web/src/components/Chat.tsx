@@ -8,7 +8,7 @@ import { saveMedia } from '../mediaSave';
 import { humanizeMessageText } from '../messageText';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
-import { MediaInline, fetchMediaBlob } from './MediaInline';
+import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
 import { MessageList } from './MessageList';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
@@ -49,6 +49,8 @@ interface SyncJobInfo {
 export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
+  /** Message translations are shown only after "translate" in this visit. */
+  const [showTranslations, setShowTranslations] = useState(false);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
   const [action, setAction] = useState<'sync' | 'translateAll' | null>(null);
   const [translating, setTranslating] = useState<string[]>([]);
@@ -60,7 +62,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [replyTo, setReplyTo] = useState<{ id: string; waMessageId: string; text: string } | null>(null);
   const [reactFor, setReactFor] = useState<string | null>(null);
   const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
-  const [mediaView, setMediaView] = useState<{ url: string; type: string; name: string } | null>(null);
+  const [mediaView, setMediaView] = useState<{ url: string; type: string; name: string; kind: 'image' | 'video' | 'audio' | 'file' } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [transcribing, setTranscribing] = useState<string[]>([]);
   const [menuMsg, setMenuMsg] = useState<Message | null>(null);
@@ -218,12 +220,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!draftLoadedRef.current) return;
     const key = `wa_draft:${draftConvRef.current}`;
     try {
-      if (!text && !preview) localStorage.removeItem(key);
-      else localStorage.setItem(key, JSON.stringify({ text, preview }));
+      // Only the original draft is restored; its translation preview is
+      // intentionally visit-scoped and must be requested again.
+      if (!text) localStorage.removeItem(key);
+      else localStorage.setItem(key, JSON.stringify({ text }));
     } catch {
       /* storage may be unavailable */
     }
-  }, [text, preview]);
+  }, [text]);
 
   useEffect(() => {
     // Switching conversations must close and clear every transient state:
@@ -240,7 +244,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
       saved = null;
     }
     setText(typeof saved?.text === 'string' ? saved.text : '');
-    setPreview(typeof saved?.preview === 'string' ? saved.preview : null);
+    setPreview(null);
+    setShowTranslations(false);
     draftLoadedRef.current = true;
     setError('');
     setReplyTo(null);
@@ -1110,7 +1115,21 @@ export function Chat({ conversation, messages, templates, conversations, setting
         message.filename ||
         (placeholder ? `file-${new Date(message.createdAt || Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '')}` : message.text) ||
         'file';
-      setMediaView({ url: blob.url, type: blob.type, name });
+      // Decide the viewer by the message's own classification: a document whose
+      // bytes were served with an audio MIME (OpenWA does that for XLSX) must
+      // never open a voice player.
+      const kind = mediaKind(message);
+      const type =
+        kind === 'audio' || kind === 'image' || kind === 'video'
+          ? /^(audio|image|video)\//i.test(blob.type)
+            ? blob.type
+            : kind === 'image'
+              ? 'image/jpeg'
+              : kind === 'video'
+                ? 'video/mp4'
+                : 'audio/ogg'
+          : 'application/octet-stream';
+      setMediaView({ url: blob.url, type, name, kind });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1330,6 +1349,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function translateAll() {
+    setShowTranslations(true);
     if (action) return;
     setAction('translateAll');
     onToast('ok', '正在翻译本会话…');
@@ -1348,6 +1368,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function translateOne(messageId: string, force = false) {
+    setShowTranslations(true);
     if (translating.includes(messageId)) return;
     setTranslating((prev) => [...prev, messageId]);
     try {
@@ -1629,6 +1650,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onForward={(m) => setForwardMsg(m)}
           onStartChat={(name, phone) => void startChatFromCard(name, phone)}
           onSaveContact={(name, phone) => void saveContactFromCard(name, phone)}
+          showTranslations={showTranslations}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
         />
@@ -2615,11 +2637,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
           </div>
           <div className="media-viewer-body" onClick={closeMedia}>
             <div className="media-viewer-stage" onClick={(e) => e.stopPropagation()}>
-              {mediaView.type.startsWith('image/') ? (
+              {mediaView.kind === 'image' ? (
                 <img src={mediaView.url} alt={mediaView.name} />
-              ) : mediaView.type.startsWith('video/') ? (
+              ) : mediaView.kind === 'video' ? (
                 <video src={mediaView.url} controls playsInline autoPlay />
-              ) : mediaView.type.startsWith('audio/') ? (
+              ) : mediaView.kind === 'audio' ? (
                 <div className="media-viewer-audio">
                   <div className="media-viewer-file">🎧 {mediaView.name}</div>
                   <audio src={mediaView.url} controls autoPlay />

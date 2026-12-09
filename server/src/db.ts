@@ -212,15 +212,23 @@ function migrate(db: DatabaseSync): void {
   // audio. Repair them once on boot so an XLSX/ZIP stops rendering as a player.
   try {
     const audioExt = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
+    const anyExt = /\.[A-Za-z0-9]{1,8}$/;
     const rows = db
       .prepare("SELECT id, filename, mimetype, text FROM messages WHERE type IN ('audio', 'voice', 'ptt')")
       .all() as { id: string; filename: string | null; mimetype: string | null; text: string }[];
     const fix = db.prepare('UPDATE messages SET type = ?, text = ? WHERE id = ?');
     for (const row of rows) {
-      const filename = String(row.filename ?? '');
-      const mimetype = String(row.mimetype ?? '');
-      if ((mimetype && !/^audio\//i.test(mimetype)) || (filename && !audioExt.test(filename))) {
-        const text = /^\[[^\]]{1,12}\]$/.test(String(row.text ?? '').trim()) ? '[文件]' : row.text;
+      const filename = String(row.filename ?? '').trim();
+      const mimetype = String(row.mimetype ?? '').trim();
+      const caption = String(row.text ?? '').trim();
+      // The filename wins: OpenWA reports audio/ogg for XLSX/ZIP too, so the
+      // MIME alone must never keep a document classified as a voice note.
+      let audio: boolean;
+      if (filename) audio = audioExt.test(filename) || !anyExt.test(filename);
+      else if (caption && !/^\[[^\]]{1,12}\]$/.test(caption)) audio = audioExt.test(caption) || !anyExt.test(caption);
+      else audio = !mimetype || /^audio\//i.test(mimetype);
+      if (!audio) {
+        const text = /^\[[^\]]{1,12}\]$/.test(caption) ? '[文件]' : row.text;
         fix.run('document', text, row.id);
       }
     }

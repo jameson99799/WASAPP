@@ -157,6 +157,8 @@ interface Props {
   onForward: (message: Message) => void;
   onStartChat: (name: string, phone: string) => void;
   onSaveContact: (name: string, phone: string) => void;
+  /** Translations are only visible after the user asks to translate this visit. */
+  showTranslations: boolean;
   /** First message that was unread when the chat was opened (WhatsApp divider). */
   unreadAnchorId?: string | null;
   /** Message to flash after "jump to message" from search / pinned banner. */
@@ -192,6 +194,7 @@ interface RowProps {
   onForward: Props['onForward'];
   onStartChat: Props['onStartChat'];
   onSaveContact: Props['onSaveContact'];
+  showTranslations: boolean;
 }
 
 /**
@@ -223,6 +226,7 @@ const MessageRow = memo(function MessageRow({
   onForward,
   onStartChat,
   onSaveContact,
+  showTranslations,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -329,7 +333,7 @@ const MessageRow = memo(function MessageRow({
               )}
             </div>
           )}
-          {m.translation && m.direction === 'in' && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
+          {showTranslations && m.translation && m.direction === 'in' && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
             <button
               className="trans-divider"
               title="点击重新翻译（忽略缓存）"
@@ -337,7 +341,7 @@ const MessageRow = memo(function MessageRow({
               onClick={() => onTranslate(m.id, true)}
             />
           )}
-          {m.translation && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
+          {showTranslations && m.translation && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
             <div className="bubble-trans">
               <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
               <span><WhatsAppText text={m.translation} /></span>
@@ -345,7 +349,7 @@ const MessageRow = memo(function MessageRow({
           )}
           {m.reaction && <div className="bubble-reaction">{m.reaction}</div>}
           <div className="bubble-meta">
-            {!m.translation && (
+            {(!m.translation || !showTranslations) && (
               <button
                 className="msg-trans"
                 title="翻译这条消息"
@@ -420,6 +424,7 @@ function MessageListImpl({
   onForward,
   onStartChat,
   onSaveContact,
+  showTranslations,
   unreadAnchorId,
   highlightId,
 }: Props) {
@@ -470,6 +475,7 @@ function MessageListImpl({
             onForward={onForward}
             onStartChat={onStartChat}
             onSaveContact={onSaveContact}
+            showTranslations={showTranslations}
             />
           </Fragment>
         );

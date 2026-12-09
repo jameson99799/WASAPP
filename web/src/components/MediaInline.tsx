@@ -99,6 +99,27 @@ function isAudio(type: string) {
   return type === 'audio' || type === 'voice' || type === 'ptt';
 }
 
+const AUDIO_EXT = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
+const ANY_EXT = /\.[A-Za-z0-9]{1,8}$/;
+
+/** A document mislabelled as audio by the gateway, judged by name first. */
+function looksLikeDocument(message: Message): boolean {
+  if (!isAudio(message.type)) return false;
+  const name = String(message.filename ?? '').trim();
+  if (name) return !AUDIO_EXT.test(name) && ANY_EXT.test(name);
+  const mime = String(message.mimetype ?? '');
+  if (mime) return !/^audio\//i.test(mime);
+  return false;
+}
+
+/** What the message should be rendered as, regardless of a wrong MIME type. */
+export function mediaKind(message: Message): 'image' | 'video' | 'audio' | 'file' {
+  if (isImage(message.type)) return 'image';
+  if (isVideo(message.type)) return 'video';
+  if (isAudio(message.type) && !looksLikeDocument(message)) return 'audio';
+  return 'file';
+}
+
 /** Extension from the stored filename, e.g. "报表.xlsx" -> "xlsx". */
 function extOf(name: string | null | undefined): string {
   const match = /\.([A-Za-z0-9]{1,8})$/.exec(String(name ?? ''));
@@ -170,7 +191,7 @@ function FileCard({ message, error, onOpen }: { message: Message; error: string;
 export function MediaInline({ message, auto, onOpen }: Props) {
   const wantedImage = isImage(message.type);
   const wantedVideo = isVideo(message.type);
-  const wantedAudio = isAudio(message.type);
+  const wantedAudio = isAudio(message.type) && !looksLikeDocument(message);
   const hostRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const [media, setMedia] = useState<{ url: string; type: string } | null>(

@@ -63,6 +63,7 @@ export interface Message {
   mentions: string[];
   reaction: string | null;
   filename?: string | null;
+  mimetype?: string | null;
   transcript: string | null;
   transcriptTranslation: string | null;
   starred: boolean;

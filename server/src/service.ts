@@ -389,13 +389,55 @@ export function listConversations(accountId?: string) {
     );
 }
 
+const AUDIO_FILE_EXTENSION = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
+const ANY_FILE_EXTENSION = /\.[A-Za-z0-9]{1,8}$/;
+
+function isAudioType(type: string): boolean {
+  return type === 'audio' || type === 'voice' || type === 'ptt';
+}
+
+/**
+ * Decides whether an audio-typed message is really audio. The filename wins
+ * over the MIME type: OpenWA reports `audio/ogg` for XLSX/ZIP documents, which
+ * turned a file into a 0:00 voice note every time the chat was reloaded.
+ */
+function looksLikeAudioMedia(
+  filename: string | null | undefined,
+  mimetype: string | null | undefined,
+  caption?: string | null,
+): boolean {
+  const name = String(filename ?? '').trim();
+  if (name) {
+    if (AUDIO_FILE_EXTENSION.test(name)) return true;
+    if (ANY_FILE_EXTENSION.test(name)) return false;
+  }
+  // Some gateways only carry the original name in the caption text.
+  const text = String(caption ?? '').trim();
+  if (text && !/^\[[^\]]{1,12}\]$/.test(text)) {
+    if (AUDIO_FILE_EXTENSION.test(text)) return true;
+    if (ANY_FILE_EXTENSION.test(text)) return false;
+  }
+  if (mimetype) return /^audio\//i.test(String(mimetype));
+  return true;
+}
+
+function normalizedMediaType(
+  type: string,
+  filename: string | null | undefined,
+  mimetype: string | null | undefined,
+  caption?: string | null,
+): string {
+  if (!isAudioType(type)) return type;
+  return looksLikeAudioMedia(filename, mimetype, caption) ? type : 'document';
+}
+
 export function messageDto(row: MessageRow) {
   return {
     id: row.id,
     conversationId: row.conversation_id,
     waMessageId: row.wa_message_id,
     direction: row.direction,
-    type: row.type,
+    type: normalizedMediaType(row.type, row.filename, row.mimetype, row.text),
     text: row.text,
     translation: row.translation,
     translatedLang: row.translated_lang,
@@ -571,16 +613,11 @@ function isTranslatable(text: string, type?: string): boolean {
   return t === 'text' && !/^\[[^\]]{1,12}\]$/.test(body);
 }
 
-/** OpenWA sometimes tags generic files as voice notes; trust MIME/filename. */
+/** OpenWA sometimes tags generic files as voice notes; trust filename/caption/MIME. */
 function normalizedEventType(event: IncomingEvent): string {
   let type = event.type ?? 'text';
-  const audioExtension = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
-  if (
-    (type === 'audio' || type === 'voice' || type === 'ptt') &&
-    ((event.mimetype && !/^audio\//i.test(event.mimetype)) ||
-      (event.filename && !audioExtension.test(event.filename)))
-  ) {
-    type = 'document';
+  if (isAudioType(type) && (event.filename || event.mimetype || event.text)) {
+    if (!looksLikeAudioMedia(event.filename, event.mimetype, event.text)) type = 'document';
   }
   if (type === 'text' && /BEGIN:VCARD/i.test(String(event.text ?? ''))) type = 'contact';
   return type;
@@ -1678,12 +1715,46 @@ export async function getContactAvatar(accountId: string, jid: string): Promise<
   if (!sessionId) return null;
   const id = String(jid ?? '').trim();
   if (!id) return null;
-  const { getProfilePictures, normalizeChatId } = await import('./providers/openwa.js');
-  const normalized = normalizeChatId(id);
-  const pictures = await getProfilePictures(pa, sessionId, [normalized]).catch(
-    () => ({}) as Record<string, string | null>,
-  );
-  return pictures[normalized] ?? null;
+  const digits = id.replace(/@.*$/, '').replace(/\D/g, '');
+  if (!digits) return null;
+
+  // A contact we already know may carry the avatar from an earlier sync; this
+  // avoids a gateway round-trip (and works when OpenWA is momentarily busy).
+  try {
+    const local = getDb()
+      .prepare(
+        "SELECT avatar FROM contacts WHERE account_id = ? AND avatar IS NOT NULL AND avatar != '' AND (wa_id = ? OR wa_id = ? OR lid = ? OR wa_id LIKE ?) LIMIT 1",
+      )
+      .get(accountId, `${digits}@c.us`, digits, `${digits}@lid`, `${digits}@%`) as { avatar?: string } | undefined;
+    if (local?.avatar) return local.avatar;
+  } catch {
+    /* best effort */
+  }
+
+  const { getProfilePictures, getContactById, normalizeChatId } = await import('./providers/openwa.js');
+  // Ask one id form at a time: a single unknown JID can make some OpenWA
+  // versions reject the whole batch, which would hide a valid avatar.
+  const batches = [
+    [`${digits}@c.us`],
+    Array.from(new Set([`${digits}@s.whatsapp.net`, `${digits}@lid`, normalizeChatId(id)])),
+  ];
+  for (const batch of batches) {
+    const pictures = await getProfilePictures(pa, sessionId, batch).catch(
+      () => ({}) as Record<string, string | null>,
+    );
+    for (const candidate of batch) {
+      const url = pictures[candidate];
+      if (url) return url;
+    }
+  }
+  // The batch endpoint may not know a number that is not in the address book;
+  // the single-contact endpoint resolves it and returns its current photo.
+  for (const candidate of batches.flat().slice(0, 2)) {
+    const contact = await getContactById(pa, sessionId, candidate);
+    const url = contact?.profilePicUrl ?? contact?.avatar ?? contact?.profilePicture ?? null;
+    if (url) return String(url);
+  }
+  return null;
 }
 
 export async function sendTyping(conversationId: string, state: 'typing' | 'recording' | 'paused') {

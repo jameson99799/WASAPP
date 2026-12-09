@@ -1643,14 +1643,16 @@ export const openWaProvider: WhatsAppProvider = {
           message?.file?.filename ??
           '',
       ) || undefined;
-    // OpenWA occasionally reports a document as ptt/audio. Filename/mimetype
-    // are the reliable signal; without this, XLSX/ZIP rows render as players.
+    // OpenWA occasionally reports a document as ptt/audio. The filename is the
+    // reliable signal (it also lies about MIME as audio/ogg); without this,
+    // XLSX/ZIP rows render as voice players after a reload.
     const audioExt = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
-    if (
-      (type === 'audio' || type === 'voice' || type === 'ptt') &&
-      ((mimetype && !/^audio\//i.test(mimetype)) || (filename && !audioExt.test(filename)))
-    ) {
-      type = 'document';
+    const anyExt = /\.[A-Za-z0-9]{1,8}$/;
+    if (type === 'audio' || type === 'voice' || type === 'ptt') {
+      let audio: boolean;
+      if (filename) audio = audioExt.test(filename) || !anyExt.test(filename);
+      else audio = !mimetype || /^audio\//i.test(mimetype);
+      if (!audio) type = 'document';
     }
     const textCandidates: unknown[] = [
       message?.text?.body,
