@@ -66,6 +66,7 @@ interface Props {
   onReply: (message: Message) => void;
   onMenu: (message: Message) => void;
   onTicks: (message: Message) => void;
+  onForward: (message: Message) => void;
   /** First message that was unread when the chat was opened (WhatsApp divider). */
   unreadAnchorId?: string | null;
   /** Message to flash after "jump to message" from search / pinned banner. */
@@ -97,6 +98,7 @@ interface RowProps {
   onReply: Props['onReply'];
   onMenu: Props['onMenu'];
   onTicks: Props['onTicks'];
+  onForward: Props['onForward'];
 }
 
 /**
@@ -124,6 +126,7 @@ const MessageRow = memo(function MessageRow({
   onReply,
   onMenu,
   onTicks,
+  onForward,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -171,7 +174,7 @@ const MessageRow = memo(function MessageRow({
         className={`msg-row ${m.direction}${grouped ? ' grouped' : ''}${highlighted ? ' highlighted' : ''}`}
         data-mid={m.id}
       >
-        <div className={`bubble${mediaReady ? ` has-media type-${m.type}` : ''}`}>
+        <div className={`bubble${mediaReady ? ` has-media type-${m.type} ${showText ? 'has-caption' : 'no-caption'}` : ''}`}>
           {isGroup && m.direction === 'in' && (
             <button
               className="sender-line"
@@ -276,6 +279,16 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
         </div>
+        {m.waMessageId && m.type !== 'revoked' && (
+          <button
+            className="msg-forward-btn"
+            title="转发"
+            aria-label="转发这条消息"
+            onClick={() => onForward(m)}
+          >
+            ↪
+          </button>
+        )}
       </div>
     </>
   );
@@ -303,6 +316,7 @@ function MessageListImpl({
   onReply,
   onMenu,
   onTicks,
+  onForward,
   unreadAnchorId,
   highlightId,
 }: Props) {
@@ -349,6 +363,7 @@ function MessageListImpl({
             onReply={onReply}
             onMenu={onMenu}
             onTicks={onTicks}
+            onForward={onForward}
             />
           </Fragment>
         );

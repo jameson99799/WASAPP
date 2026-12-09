@@ -1569,6 +1569,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onReply={(m) => setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text })}
           onMenu={(m) => setMenuMsg(m)}
           onTicks={(m) => void loadReceipts(m)}
+          onForward={(m) => setForwardMsg(m)}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
         />

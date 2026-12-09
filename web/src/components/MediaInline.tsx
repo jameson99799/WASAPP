@@ -205,9 +205,10 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   if (media) {
     if (wantedImage) {
       body = (
-        <button className="media-inline-btn" onClick={onOpen} title="点击放大">
+        <div className="media-image-wrap">
           <img className="media-inline" src={media.url} alt={message.text || '图片'} loading="lazy" />
-        </button>
+          <button className="media-image-open" onClick={onOpen} title="点击放大" aria-label="放大图片" />
+        </div>
       );
     } else if (wantedVideo) {
       body = (

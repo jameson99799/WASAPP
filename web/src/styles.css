@@ -755,9 +755,33 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 
 /* 气泡 */
-.msg-row { display: flex; width: 100%; }
+.msg-row { display: flex; width: 100%; align-items: flex-start; }
 .msg-row.in { justify-content: flex-start; }
 .msg-row.out { justify-content: flex-end; }
+/* WhatsApp shows a small forward arrow beside the bubble on hover. */
+.msg-forward-btn {
+  flex: none;
+  order: 2;
+  width: 28px;
+  height: 28px;
+  margin: 4px 2px 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--wa-panel);
+  color: var(--wa-text-2);
+  font-size: 15px;
+  opacity: 0;
+  box-shadow: 0 1px 2px rgba(11, 20, 26, 0.16);
+  transition: opacity 0.12s, background 0.12s;
+}
+.msg-row.out .msg-forward-btn { order: 0; }
+.msg-row:hover .msg-forward-btn { opacity: 1; }
+.msg-forward-btn:hover { background: var(--wa-hover); }
+@media (hover: none) {
+  .msg-forward-btn { opacity: 1; }
+}
 .bubble {
   position: relative;
   max-width: min(560px, 78%);
@@ -927,12 +951,42 @@ ul { margin: 0; padding: 0; list-style: none; }
   background: rgba(11, 20, 26, 0.06);
 }
 .media-inline-host { position: relative; width: 100%; }
+.media-image-wrap { position: relative; width: 100%; }
+.media-image-open {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
+.media-image-open:hover { background: rgba(11, 20, 26, 0.06); }
 /* Media bubbles must not collapse to the width of a placeholder caption. */
-.bubble.has-media { min-width: min(300px, 100%); padding: 3px; }
+.bubble.has-media { min-width: min(300px, 100%); max-width: min(340px, 78%); padding: 3px; }
 .bubble.has-media .forwarded-tag { padding: 3px 4px 0; }
 .bubble.has-media .bubble-text { padding: 4px 4px 0; }
 .bubble.has-media .bubble-trans { padding: 4px 4px 0; }
 .bubble.has-media .bubble-meta { padding: 0 3px 1px; }
+/* Media without a caption gets WhatsApp's time overlay on the picture. */
+.bubble.type-image.no-caption > .bubble-meta,
+.bubble.type-video.no-caption > .bubble-meta {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  background: rgba(11, 20, 26, 0.42);
+  color: #fff;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
+  z-index: 2;
+}
+.bubble.type-image.no-caption > .bubble-meta .msg-act,
+.bubble.type-image.no-caption > .bubble-meta .msg-trans,
+.bubble.type-video.no-caption > .bubble-meta .msg-act,
+.bubble.type-video.no-caption > .bubble-meta .msg-trans { color: #fff; }
+.bubble.type-image.no-caption > .bubble-meta .ticks,
+.bubble.type-video.no-caption > .bubble-meta .ticks { color: #fff; }
+.bubble.type-image.no-caption > .bubble-reaction { bottom: -10px; }
 .bubble.has-media .media-inline-host { margin-top: 0; }
 .forwarded-tag {
   display: flex;
