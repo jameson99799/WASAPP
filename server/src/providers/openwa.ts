@@ -1622,17 +1622,36 @@ export const openWaProvider: WhatsAppProvider = {
       };
     }
 
-    const type = String(message?.type ?? data?.type ?? 'text');
-    const mimetype = String(message?.mimetype ?? data?.mimetype ?? message?.media?.mimetype ?? '') || undefined;
+    let type = String(message?.type ?? data?.type ?? 'text');
+    const mimetype = String(
+      message?.mimetype ??
+        data?.mimetype ??
+        message?.media?.mimetype ??
+        data?.media?.mimetype ??
+        message?.document?.mimetype ??
+        data?.document?.mimetype ??
+        '',
+    ) || undefined;
     const filename =
       String(
         message?.filename ??
           data?.filename ??
           message?.media?.filename ??
+          data?.media?.filename ??
           message?.document?.filename ??
+          data?.document?.filename ??
           message?.file?.filename ??
           '',
       ) || undefined;
+    // OpenWA occasionally reports a document as ptt/audio. Filename/mimetype
+    // are the reliable signal; without this, XLSX/ZIP rows render as players.
+    const audioExt = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
+    if (
+      (type === 'audio' || type === 'voice' || type === 'ptt') &&
+      ((mimetype && !/^audio\//i.test(mimetype)) || (filename && !audioExt.test(filename)))
+    ) {
+      type = 'document';
+    }
     const textCandidates: unknown[] = [
       message?.text?.body,
       typeof message?.text === 'string' ? message.text : undefined,
@@ -1643,6 +1662,7 @@ export const openWaProvider: WhatsAppProvider = {
     const found = textCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0);
     const text = found ?? (type !== 'text' ? mediaPlaceholder(type) : '');
     if (!text) return null;
+    if (/BEGIN:VCARD/i.test(String(text))) type = 'contact';
 
     const rawChat =
       message?.chatId ??

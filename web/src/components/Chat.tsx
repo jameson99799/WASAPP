@@ -34,6 +34,8 @@ interface Props {
   onToast: (kind: 'ok' | 'err', text: string) => void;
   /** Fetches one older page and merges it into the chat (infinite scroll-up). */
   onLoadEarlier?: () => Promise<{ added: number; hasMore: boolean }>;
+  /** Opens a conversation created from a shared contact card. */
+  onOpenConversation?: (conversation: Conversation) => void;
 }
 
 interface SyncJobInfo {
@@ -44,7 +46,7 @@ interface SyncJobInfo {
   error?: string;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -543,6 +545,35 @@ export function Chat({ conversation, messages, templates, conversations, setting
     try {
       await patch(`/messages/${message.id}`, { starred: !message.starred });
       await onRefreshMessages();
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function startChatFromCard(name: string, phone: string) {
+    const waId = phone.replace(/\D/g, '');
+    if (!waId) return;
+    try {
+      const conv = await post<Conversation>('/conversations', {
+        accountId: conversation.accountId,
+        waId,
+        name: name || waId,
+      });
+      onOpenConversation?.(conv);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveContactFromCard(name: string, phone: string) {
+    const waId = phone.replace(/\D/g, '');
+    if (!waId) return;
+    try {
+      await put(`/contacts/${encodeURIComponent(`${waId}@c.us`)}`, {
+        accountId: conversation.accountId,
+        firstName: name || waId,
+      });
+      onToast('ok', '联系人已保存');
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1570,6 +1601,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onMenu={(m) => setMenuMsg(m)}
           onTicks={(m) => void loadReceipts(m)}
           onForward={(m) => setForwardMsg(m)}
+          onStartChat={(name, phone) => void startChatFromCard(name, phone)}
+          onSaveContact={(name, phone) => void saveContactFromCard(name, phone)}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
         />

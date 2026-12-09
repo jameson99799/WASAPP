@@ -852,6 +852,7 @@ export default function App() {
               }}
               onToast={showToast}
               onLoadEarlier={loadEarlier}
+              onOpenConversation={openConversation}
             />
           ) : (
             <div className="empty-chat">

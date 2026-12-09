@@ -1,6 +1,7 @@
 /** Turns internal media placeholders from storage into a readable preview. */
 export function humanizeMessageText(value: unknown): string {
   const raw = String(value ?? '');
+  if (/BEGIN:VCARD/i.test(raw)) return '联系人名片';
   const match = /^\[([^\]]{1,12})\]$/.exec(raw.trim());
   if (!match) return raw;
   const map: Record<string, string> = {

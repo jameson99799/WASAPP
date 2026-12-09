@@ -5,6 +5,64 @@ import { WhatsAppText } from './format';
 import { Avatar, IconCheck, IconChecks, timeOf } from './ui';
 import { MediaInline } from './MediaInline';
 
+/** Parses the shared contact card from a vCard or OpenWA's "name number" body. */
+function parseContactCard(text: string): { name: string; phone: string } {
+  const raw = String(text ?? '').replace(/\r/g, '').trim();
+  const vcard = /BEGIN:VCARD[\s\S]*?END:VCARD/i.exec(raw);
+  if (vcard) {
+    const block = vcard[0];
+    const name = /^FN[^:]*:(.+)$/im.exec(block)?.[1]?.trim() || /^N[^:]*:(.+)$/im.exec(block)?.[1]?.trim();
+    const tel = /^TEL[^:]*:(.+)$/im.exec(block)?.[1]?.trim();
+    const digits = String(tel ?? '').replace(/\D/g, '');
+    return { name: String(name ?? '').replace(/;/g, ' ').trim() || 'WhatsApp 联系人', phone: digits ? `+${digits}` : '' };
+  }
+  const plain = raw
+    .split('\n')
+    .map((line) => line.replace(/^[^\p{L}\p{N}+]+/u, '').trim())
+    .filter(Boolean);
+  const joined = plain.join(' ');
+  const match = /^(.*?)\s*(\+{0,2}\d[\d\s()\-]{5,})$/.exec(joined);
+  if (match) {
+    const digits = match[2].replace(/\D/g, '');
+    return {
+      name: match[1].trim() || 'WhatsApp 联系人',
+      phone: digits ? `+${digits}` : '',
+    };
+  }
+  const digits = joined.replace(/\D/g, '');
+  return {
+    name: plain[0] && digits.length < 7 ? plain[0] : 'WhatsApp 联系人',
+    phone: digits.length >= 7 ? `+${digits}` : '',
+  };
+}
+
+function ContactCard({
+  text,
+  onStart,
+  onSave,
+}: {
+  text: string;
+  onStart: (name: string, phone: string) => void;
+  onSave: (name: string, phone: string) => void;
+}) {
+  const { name, phone } = parseContactCard(text);
+  return (
+    <div className="contact-card">
+      <div className="contact-card-main">
+        <span className="contact-card-avatar" aria-hidden="true">👤</span>
+        <span className="contact-card-info">
+          <strong>{name}</strong>
+          <span>{phone || '无号码'}</span>
+        </span>
+      </div>
+      <div className="contact-card-actions">
+        <button disabled={!phone} onClick={() => onStart(name, phone)}>发消息</button>
+        <button disabled={!phone} onClick={() => onSave(name, phone)}>保存联系人</button>
+      </div>
+    </div>
+  );
+}
+
 function dayLabel(ts: number): string {
   if (!ts) return '日期未知';
   const d = new Date(ts);
@@ -67,6 +125,8 @@ interface Props {
   onMenu: (message: Message) => void;
   onTicks: (message: Message) => void;
   onForward: (message: Message) => void;
+  onStartChat: (name: string, phone: string) => void;
+  onSaveContact: (name: string, phone: string) => void;
   /** First message that was unread when the chat was opened (WhatsApp divider). */
   unreadAnchorId?: string | null;
   /** Message to flash after "jump to message" from search / pinned banner. */
@@ -99,6 +159,8 @@ interface RowProps {
   onMenu: Props['onMenu'];
   onTicks: Props['onTicks'];
   onForward: Props['onForward'];
+  onStartChat: Props['onStartChat'];
+  onSaveContact: Props['onSaveContact'];
 }
 
 /**
@@ -127,6 +189,8 @@ const MessageRow = memo(function MessageRow({
   onMenu,
   onTicks,
   onForward,
+  onStartChat,
+  onSaveContact,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -165,7 +229,7 @@ const MessageRow = memo(function MessageRow({
   // Media rows used to show their storage placeholder ("[图片]", "[语音]") above
   // the actual attachment, and that short line also collapsed the bubble so the
   // image rendered tiny. Show text only when it is a real caption.
-  const showText = m.type === 'text' || !mediaReady || (m.type !== 'document' && !placeholderText);
+  const showText = m.type === 'text' || (m.type !== 'contact' && (!mediaReady || (m.type !== 'document' && !placeholderText)));
 
   return (
     <>
@@ -199,8 +263,12 @@ const MessageRow = memo(function MessageRow({
           {m.type !== 'text' && MEDIA_TYPES.has(m.type) && m.waMessageId && (
             <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
           )}
-          {showText && (
-            <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
+          {m.type === 'contact' ? (
+            <ContactCard text={m.text} onStart={onStartChat} onSave={onSaveContact} />
+          ) : (
+            showText && (
+              <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
+            )
           )}
           {(m.type === 'audio' || m.type === 'voice') && (
             <div className="voice-box">
@@ -317,6 +385,8 @@ function MessageListImpl({
   onMenu,
   onTicks,
   onForward,
+  onStartChat,
+  onSaveContact,
   unreadAnchorId,
   highlightId,
 }: Props) {
@@ -364,6 +434,8 @@ function MessageListImpl({
             onMenu={onMenu}
             onTicks={onTicks}
             onForward={onForward}
+            onStartChat={onStartChat}
+            onSaveContact={onSaveContact}
             />
           </Fragment>
         );

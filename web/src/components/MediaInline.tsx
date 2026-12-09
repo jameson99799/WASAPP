@@ -150,6 +150,23 @@ function displayName(message: Message): string {
   return text;
 }
 
+/** WhatsApp-style document card: coloured file-type square, name, kind, download. */
+function FileCard({ message, error, onOpen }: { message: Message; error: string; onOpen: () => void }) {
+  const name = displayName(message);
+  const ext = extOf(name).toUpperCase();
+  const kind = ext ? `${ext} 文件` : '文件';
+  return (
+    <button className={`file-card ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || '点击查看/下载'}>
+      <span className="file-card-icon">{ext.slice(0, 4) || '📄'}</span>
+      <span className="file-card-main">
+        <span className="file-card-name">{name}</span>
+        <span className="file-card-kind">{error || kind}</span>
+      </span>
+      <span className="file-card-dl" aria-hidden="true">⬇</span>
+    </button>
+  );
+}
+
 export function MediaInline({ message, auto, onOpen }: Props) {
   const wantedImage = isImage(message.type);
   const wantedVideo = isVideo(message.type);
@@ -218,13 +235,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
         </div>
       );
     } else if (audioMislabel) {
-      body = (
-        <button className="file-chip" onClick={onOpen} title="点击查看/下载">
-          <span className="file-chip-icon">📄</span>
-          <span className="file-chip-name">{displayName(message)}</span>
-          <span className="file-chip-hint">查看 / 下载</span>
-        </button>
-      );
+      body = <FileCard message={message} error={error} onOpen={onOpen} />;
     } else {
       body = <audio className="media-audio" src={media.url} controls preload="metadata" />;
     }
@@ -239,13 +250,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     body = <span className="media-pending" />;
   } else if (!wantedImage && !wantedVideo && !wantedAudio) {
     // Document: show the real file card (name + extension) instead of a generic button.
-    body = (
-      <button className={`file-chip ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || '点击查看/下载'}>
-        <span className="file-chip-icon">📄</span>
-        <span className="file-chip-name">{displayName(message)}</span>
-        <span className="file-chip-hint">{error || '查看 / 下载'}</span>
-      </button>
-    );
+    body = <FileCard message={message} error={error} onOpen={onOpen} />;
   } else {
     body = (
       <button

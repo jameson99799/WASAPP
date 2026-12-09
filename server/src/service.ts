@@ -637,14 +637,17 @@ export function ingest(
   const id = uid('m');
   const direction = event.fromMe ? 'out' : 'in';
   let eventType = event.type ?? 'text';
-  // OpenWA sometimes tags generic files as voice notes; trust the mimetype.
+  // OpenWA sometimes tags generic files as voice notes; trust the mimetype or
+  // the filename extension. (XLSX/ZIP have no audio MIME and must stay documents.)
+  const audioExtension = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
   if (
     (eventType === 'audio' || eventType === 'voice' || eventType === 'ptt') &&
-    event.mimetype &&
-    !/^audio\//i.test(event.mimetype)
+    ((event.mimetype && !/^audio\//i.test(event.mimetype)) ||
+      (event.filename && !audioExtension.test(event.filename)))
   ) {
     eventType = 'document';
   }
+  if (eventType === 'text' && /BEGIN:VCARD/i.test(String(event.text ?? ''))) eventType = 'contact';
   // Inbound rows are not ack-tracked: "delivered" is an outbound receipt state
   // and made the chat paint a delivery tick under the customer's own message.
   const initialStatus = direction === 'out' ? 'sent' : 'received';
@@ -759,28 +762,35 @@ function messageTimeMs(m: any): number | undefined {
 /** Detects the real content type from magic bytes when the gateway only says
  * "application/octet-stream" — this is what turned PDFs into ".bin" downloads. */
 function sniffContentType(bytes: ArrayBuffer | Buffer, current: string): string {
-  if (current && current !== 'application/octet-stream' && current !== 'binary/octet-stream') return current;
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   if (buf.length < 12) return current || 'application/octet-stream';
   const head = buf.subarray(0, 12);
-  if (head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46) return 'application/pdf';
-  if (head[0] === 0x50 && head[1] === 0x4b && (head[2] === 3 || head[2] === 5 || head[2] === 7)) return 'application/zip';
-  if (head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21) return 'application/x-rar-compressed';
-  if (head[0] === 0x37 && head[1] === 0x7a && head[2] === 0xbc && head[3] === 0xaf) return 'application/x-7z-compressed';
-  if (head[0] === 0x1f && head[1] === 0x8b) return 'application/gzip';
-  if (head[0] === 0x89 && head[1] === 0x50) return 'image/png';
-  if (head[0] === 0xff && head[1] === 0xd8) return 'image/jpeg';
-  if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) return 'image/gif';
-  if (head[0] === 0x42 && head[1] === 0x4d) return 'image/bmp';
-  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'video/webm';
-  if (head.toString('ascii', 4, 8) === 'ftyp') {
-    return head.toString('ascii', 8, 12).startsWith('M4A') ? 'audio/mp4' : 'video/mp4';
-  }
-  if (head.toString('ascii', 0, 4) === 'OggS') return 'audio/ogg';
-  if (head.toString('ascii', 0, 5) === '<?xml' || head.toString('ascii', 0, 5) === '<!xml') return 'text/xml';
-  if (head[0] === 0xd0 && head[1] === 0xcf) return 'application/msword';
-  if (head.toString('utf8', 0, 5) === '{\\rtf' || head.toString('ascii', 0, 5) === '{\\rtf') return 'application/rtf';
-  return current || 'application/octet-stream';
+  const magic = (() => {
+    if (head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46) return 'application/pdf';
+    if (head[0] === 0x50 && head[1] === 0x4b && (head[2] === 3 || head[2] === 5 || head[2] === 7)) return 'application/zip';
+    if (head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21) return 'application/x-rar-compressed';
+    if (head[0] === 0x37 && head[1] === 0x7a && head[2] === 0xbc && head[3] === 0xaf) return 'application/x-7z-compressed';
+    if (head[0] === 0x1f && head[1] === 0x8b) return 'application/gzip';
+    if (head[0] === 0x89 && head[1] === 0x50) return 'image/png';
+    if (head[0] === 0xff && head[1] === 0xd8) return 'image/jpeg';
+    if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) return 'image/gif';
+    if (head[0] === 0x42 && head[1] === 0x4d) return 'image/bmp';
+    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'video/webm';
+    if (head.toString('ascii', 4, 8) === 'ftyp') {
+      // .m4a and an MP4 video share the same container; keep an explicit audio
+      // content type instead of turning a voice note into a video element.
+      if (/^audio\//i.test(current)) return current;
+      return head.toString('ascii', 8, 12).startsWith('M4A') ? 'audio/mp4' : 'video/mp4';
+    }
+    if (head.toString('ascii', 0, 4) === 'OggS') return 'audio/ogg';
+    if (head.toString('ascii', 0, 5) === '<?xml' || head.toString('ascii', 0, 5) === '<!xml') return 'text/xml';
+    if (head[0] === 0xd0 && head[1] === 0xcf) return 'application/msword';
+    if (head.toString('utf8', 0, 5) === '{\\rtf' || head.toString('ascii', 0, 5) === '{\\rtf') return 'application/rtf';
+    return '';
+  })();
+  // Trust real bytes over OpenWA's content-type: it sometimes labels an XLSX or
+  // ZIP as audio/ogg, which made the UI render a document as an audio player.
+  return magic || current || 'application/octet-stream';
 }
 
 function placeholderForType(type: string | undefined | null): string {  const t = String(type ?? '').toLowerCase();

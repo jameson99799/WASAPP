@@ -208,6 +208,26 @@ function migrate(db: DatabaseSync): void {
     /* index creation is best effort */
   }
 
+  // Older builds stored documents that OpenWA mislabelled as voice notes as
+  // audio. Repair them once on boot so an XLSX/ZIP stops rendering as a player.
+  try {
+    const audioExt = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
+    const rows = db
+      .prepare("SELECT id, filename, mimetype, text FROM messages WHERE type IN ('audio', 'voice', 'ptt')")
+      .all() as { id: string; filename: string | null; mimetype: string | null; text: string }[];
+    const fix = db.prepare('UPDATE messages SET type = ?, text = ? WHERE id = ?');
+    for (const row of rows) {
+      const filename = String(row.filename ?? '');
+      const mimetype = String(row.mimetype ?? '');
+      if ((mimetype && !/^audio\//i.test(mimetype)) || (filename && !audioExt.test(filename))) {
+        const text = /^\[[^\]]{1,12}\]$/.test(String(row.text ?? '').trim()) ? '[文件]' : row.text;
+        fix.run('document', text, row.id);
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+
   // Full-text index: built over the final columns, and repaired on every boot
   // if its index is missing or out of sync.
   //
