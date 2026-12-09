@@ -14,6 +14,17 @@ interface Props {
 
 type Tab = 'status' | 'channels' | 'catalog' | 'labels' | 'bulk' | 'profile';
 
+/** One tab's fetched data, kept so re-opening a tab paints instantly. */
+interface FeatureData {
+  statuses?: any[];
+  channels?: any[];
+  catalog?: { info: any; products: any[] };
+  labels?: any[];
+  profile?: { name: string; status: string };
+}
+const FEATURE_TTL = 60_000;
+const featureCache = new Map<string, { at: number; data: FeatureData }>();
+
 /** WhatsApp-ish label palette (index matches OpenWA's 0–19 colour code). */
 const LABEL_COLORS = [
   '#e57373', '#f06292', '#ba68c8', '#9575cd', '#7986cb',
@@ -127,44 +138,78 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const [profileSaving, setProfileSaving] = useState(false);
   const avatarRef = useRef<HTMLInputElement>(null);
 
-  async function load() {
+  /**
+   * 动态/频道/商品要请求 OpenWA 网关，可能要好几秒。打开页面先用上一次的
+   * 结果立即渲染（stale-while-revalidate），60 秒内不重复请求；手动点刷新
+   * 才强制拉取。否则每次切到功能页都要白等网关。
+   */
+  const cacheKey = `${accountId}:${tab}`;
+
+  function applyData(current: Tab, data: FeatureData) {
+    if (current === 'status' && data.statuses) setStatuses(data.statuses);
+    else if (current === 'channels' && data.channels) setChannels(data.channels);
+    else if (current === 'catalog' && data.catalog) {
+      setCatalog(data.catalog.info);
+      setProducts(data.catalog.products);
+    } else if (current === 'labels' && data.labels) setLabels(data.labels);
+    else if (current === 'profile' && data.profile) setProfile(data.profile);
+  }
+
+  async function load(opts: { force?: boolean; background?: boolean } = {}) {
     if (!accountId) return;
-    setLoading(true);
+    const { force = false, background = false } = opts;
+    const key = cacheKey;
+    if (!force) {
+      const cached = featureCache.get(key);
+      if (cached) {
+        applyData(tab, cached.data);
+        if (Date.now() - cached.at < FEATURE_TTL) return;
+      }
+    }
+    if (!background) setLoading(true);
     try {
+      const data: FeatureData = {};
       if (tab === 'status') {
         const list = await get<any[]>(`/status?accountId=${encodeURIComponent(accountId)}`);
-        setStatuses(
-          (Array.isArray(list) ? list : [])
-            .slice()
-            .sort((a, b) => tsMs(b.timestamp) - tsMs(a.timestamp)),
-        );
+        data.statuses = (Array.isArray(list) ? list : [])
+          .slice()
+          .sort((a, b) => tsMs(b.timestamp) - tsMs(a.timestamp));
       } else if (tab === 'channels') {
         const list = await get<any[]>(`/channels?accountId=${encodeURIComponent(accountId)}`);
-        setChannels(Array.isArray(list) ? list : []);
+        data.channels = Array.isArray(list) ? list : [];
       } else if (tab === 'catalog') {
         const [info, list] = await Promise.all([
           get<any>(`/catalog?accountId=${encodeURIComponent(accountId)}`),
           get<any[]>(`/catalog/products?accountId=${encodeURIComponent(accountId)}`),
         ]);
-        setCatalog(info);
-        setProducts(Array.isArray(list) ? list : []);
+        data.catalog = { info, products: Array.isArray(list) ? list : [] };
       } else if (tab === 'labels') {
         const list = await get<any[]>(`/local-labels?accountId=${encodeURIComponent(accountId)}`);
-        setLabels(Array.isArray(list) ? list : []);
+        data.labels = Array.isArray(list) ? list : [];
       } else if (tab === 'profile') {
         const stored = await get<{ name: string; status: string }>(
           `/profile?accountId=${encodeURIComponent(accountId)}`,
         );
-        setProfile({ name: stored?.name ?? '', status: stored?.status ?? '' });
+        data.profile = { name: stored?.name ?? '', status: stored?.status ?? '' };
       }
+      featureCache.set(key, { at: Date.now(), data });
+      applyData(tab, data);
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   }
 
   useEffect(() => {
+    const cached = featureCache.get(cacheKey);
+    if (cached) {
+      // Paint the cached copy immediately; refresh behind it when stale.
+      applyData(tab, cached.data);
+      if (Date.now() - cached.at < FEATURE_TTL) return;
+      void load({ background: true });
+      return;
+    }
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, accountId]);
@@ -188,7 +233,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       await post('/status/text', { accountId, text: statusText });
       setStatusText('');
       onToast('ok', '动态已发布');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
@@ -211,7 +256,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         mimetype: file.type || 'application/octet-stream',
       });
       onToast('ok', '动态已发布');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
@@ -233,7 +278,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     try {
       await del(`/status/${encodeURIComponent(status.id)}?accountId=${encodeURIComponent(accountId)}`);
       onToast('ok', '动态已删除');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -253,7 +298,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       await post('/channels', { accountId, ...channelForm });
       setChannelForm({ name: '', description: '' });
       onToast('ok', '频道已创建');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -265,7 +310,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       await post('/channels/subscribe', { accountId, inviteCode });
       setInviteCode('');
       onToast('ok', '已关注频道');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -276,7 +321,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     try {
       await post(`/channels/${encodeURIComponent(channel.id)}/mute`, { accountId, mute: !muted });
       onToast('ok', muted ? '已取消静音' : '已静音频道');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -295,7 +340,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         await del(`/channels/${encodeURIComponent(channel.id)}/unsubscribe?accountId=${encodeURIComponent(accountId)}`);
       }
       onToast('ok', owned ? '频道已删除' : '已取消关注');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -346,7 +391,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       }
       setLabelForm({ id: '', name: '', color: 0 });
       onToast('ok', '标签已保存');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -358,7 +403,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       await del(`/local-labels/${encodeURIComponent(label.id)}?accountId=${encodeURIComponent(accountId)}`);
       if (labelForm.id === label.id) setLabelForm({ id: '', name: '', color: 0 });
       onToast('ok', '标签已删除');
-      await load();
+      await load({ force: true });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -624,7 +669,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
             ))}
           </select>
         )}
-        <button className="icon-btn" onClick={() => void load()} disabled={loading} title="刷新" aria-label="刷新">
+        <button className="icon-btn" onClick={() => void load({ force: true })} disabled={loading} title="刷新" aria-label="刷新">
           {loading ? <span className="spinner" /> : '↻'}
         </button>
       </header>
@@ -1142,7 +1187,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         title={`分配「${assignLabel?.name ?? ''}」`}
         onClose={() => {
           setAssignLabel(null);
-          void load();
+          void load({ force: true });
         }}
         tall
       >

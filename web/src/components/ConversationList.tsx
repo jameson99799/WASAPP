@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import { useEffect } from 'react';
 import type { Account, Conversation, ContactListItem } from '../types';
+import { get, post } from '../api';
 import { humanizeMessageText } from '../messageText';
 import { countryClock } from '../timezone';
 import { contactTitle } from '../contact';
 import {
-  Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, listTime,
+  Avatar, Field, IconPin, IconPlus, IconRefresh, IconSearch, IconSettings, IconZap, listTime, Sheet,
 } from './ui';
 
 export interface SearchHit {
@@ -36,6 +37,8 @@ interface Props {
   syncing: boolean;
   canSimulate: boolean;
   timeColor: string;
+  /** After "new chat with a number", open + refresh the list. */
+  onCreatedConversation?: (conv: Conversation) => void;
 }
 
 type Filter = 'all' | 'unread' | 'groups';
@@ -44,7 +47,7 @@ export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
-    timeColor,
+    timeColor, onCreatedConversation,
   } = props;
 
   // Re-render every 30s so the country clocks in the list stay current.
@@ -65,6 +68,58 @@ export function ConversationList(props: Props) {
   const account = accounts.find((a) => a.id === activeAccount) ?? sole;
   const unreadCount = conversations.reduce((n, c) => n + c.unread, 0);
 
+  /* ------------------------------ 新对话：输入陌生号码直接发起（WhatsApp 风格） --- */
+  const openwaAccounts = accounts.filter((a) => a.provider === 'openwa');
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatAccount, setNewChatAccount] = useState('');
+  const [newChatNumber, setNewChatNumber] = useState('');
+  const [newChatBusy, setNewChatBusy] = useState(false);
+  const [newChatResult, setNewChatResult] = useState<any>(null);
+  const [newChatError, setNewChatError] = useState('');
+  const newChatAccountId = newChatAccount || openwaAccounts[0]?.id || '';
+
+  async function checkNewChatNumber() {
+    const number = newChatNumber.replace(/\D/g, '');
+    if (!newChatAccountId || !number) {
+      setNewChatError('请输入完整手机号（含国家码，例如 86155553478959）');
+      return;
+    }
+    setNewChatError('');
+    setNewChatResult(null);
+    setNewChatBusy(true);
+    try {
+      const res = await get<any>(
+        `/contacts/check?accountId=${encodeURIComponent(newChatAccountId)}&number=${encodeURIComponent(number)}`,
+      );
+      setNewChatResult(res);
+      if (!res?.onWhatsApp) setNewChatError('该号码没有注册 WhatsApp');
+    } catch (e: any) {
+      setNewChatError(e.message ?? '检查失败');
+    } finally {
+      setNewChatBusy(false);
+    }
+  }
+
+  async function startNewChat(res: any) {
+    if (!res?.onWhatsApp || !res.waId) return;
+    setNewChatBusy(true);
+    try {
+      const conv = await post<Conversation>('/conversations', {
+        accountId: newChatAccountId,
+        waId: res.waId,
+        name: res.name || res.verifiedName || res.number,
+      });
+      setNewChatOpen(false);
+      setNewChatResult(null);
+      setNewChatNumber('');
+      onCreatedConversation?.(conv);
+    } catch (e: any) {
+      setNewChatError(e.message ?? '发起对话失败');
+    } finally {
+      setNewChatBusy(false);
+    }
+  }
+
   return (
     <div className="list-wrap">
       <header className="list-head">
@@ -75,6 +130,20 @@ export function ConversationList(props: Props) {
           </span>
         </div>
         <div className="list-actions">
+          {openwaAccounts.length > 0 && (
+            <button
+              className="icon-btn"
+              title="给陌生号码发起新对话"
+              aria-label="新建对话"
+              onClick={() => {
+                setNewChatOpen(true);
+                setNewChatError('');
+                setNewChatResult(null);
+              }}
+            >
+              <IconPlus />
+            </button>
+          )}
           {accounts.some((a) => a.provider === 'openwa') && (
             <button
               className="icon-btn"
@@ -189,7 +258,7 @@ export function ConversationList(props: Props) {
               <div className="conv-main">
                 <div className="conv-row">
                   <span className="conv-name">
-                    {contactTitle(c.contact, c.isGroup)}
+                    <span className="conv-name-text">{contactTitle(c.contact, c.isGroup)}</span>
                     {c.isGroup && <span className="mini-tag">群</span>}
                     {c.muted && <span className="mini-tag">静音</span>}
                     {c.archived && <span className="mini-tag">归档</span>}
@@ -217,6 +286,57 @@ export function ConversationList(props: Props) {
           );
         })}
       </div>
+
+      <Sheet open={newChatOpen} title="新对话" onClose={() => setNewChatOpen(false)}>
+        <div className="form">
+          {openwaAccounts.length > 1 && (
+            <Field label="账号">
+              <select className="input" value={newChatAccountId} onChange={(e) => setNewChatAccount(e.target.value)}>
+                {openwaAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
+          <Field label="手机号（含国家码）" hint="输入对方号码，先检查是否开通 WhatsApp，再发起对话。">
+            <input
+              className="input"
+              inputMode="tel"
+              value={newChatNumber}
+              onChange={(e) => setNewChatNumber(e.target.value)}
+              placeholder="例如 86155553478959"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void checkNewChatNumber();
+              }}
+            />
+          </Field>
+          <button className="btn btn-ghost btn-block" disabled={newChatBusy} onClick={() => void checkNewChatNumber()}>
+            {newChatBusy ? '检查中…' : '检查号码'}
+          </button>
+          {newChatError && <p className="form-error">{newChatError}</p>}
+          {newChatResult?.onWhatsApp && (
+            <div className="new-chat-result">
+              <Avatar
+                name={newChatResult.name || newChatResult.number || '?'}
+                size={52}
+                src={newChatResult.avatar}
+              />
+              <div className="new-chat-info">
+                <strong>{newChatResult.name || newChatResult.verifiedName || '未保存的联系人'}</strong>
+                <span className="muted">
+                  +{newChatResult.number}
+                  {newChatResult.isBusiness ? ' · 商业账号' : ''}
+                </span>
+              </div>
+              <button className="btn btn-primary" disabled={newChatBusy} onClick={() => void startNewChat(newChatResult)}>
+                发消息
+              </button>
+            </div>
+          )}
+        </div>
+      </Sheet>
     </div>
   );
 }

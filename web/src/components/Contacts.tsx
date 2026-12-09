@@ -1,16 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
 import { get, post } from '../api';
-import type { Account, ContactListItem } from '../types';
+import type { Account, ContactListItem, Conversation } from '../types';
 import { contactTitle, formatPhone } from '../contact';
 import { Avatar, Field, IconPlus, IconRefresh, IconSearch, Sheet } from './ui';
 
 interface Props {
   accounts: Account[];
   onOpen: (contact: ContactListItem) => void;
+  /** From the "check number" sheet straight into the conversation. */
+  onOpenConversationFromCheck?: (conv: Conversation) => void;
 }
 
-export function Contacts({ accounts, onOpen }: Props) {
-  const [contacts, setContacts] = useState<ContactListItem[]>([]);
+/**
+ * 通讯录保存在模块级缓存里：切到联系人页直接上屏，60 秒内不重新请求；
+ * 手动点刷新按钮才强制从 OpenWA 拉取。打开页面不再"每次都要等"。
+ */
+let cachedContacts: ContactListItem[] | null = null;
+let contactsCachedAt = 0;
+const CONTACTS_TTL = 60_000;
+
+export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Props) {
+  const [contacts, setContacts] = useState<ContactListItem[]>(() => cachedContacts ?? []);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -19,6 +29,7 @@ export function Contacts({ accounts, onOpen }: Props) {
   const [checkOpen, setCheckOpen] = useState(false);
   const [checkInput, setCheckInput] = useState('');
   const [checkResult, setCheckResult] = useState<any>(null);
+  const [checkBusy, setCheckBusy] = useState(false);
   const [checkError, setCheckError] = useState('');
   const [joinOpen, setJoinOpen] = useState(false);
   const [joinCode, setJoinCode] = useState('');
@@ -78,20 +89,52 @@ export function Contacts({ accounts, onOpen }: Props) {
     }
     setCheckError('');
     setCheckResult(null);
+    setCheckBusy(true);
     try {
       const res = await get<any>(`/contacts/check?accountId=${encodeURIComponent(accountId)}&number=${encodeURIComponent(number)}`);
       setCheckResult(res);
     } catch (e: any) {
       setCheckError(e.message ?? '检查失败');
+    } finally {
+      setCheckBusy(false);
     }
   }
 
-  async function load(syncDirectory = false) {
+  /** From the check sheet straight into the conversation (new-contact flow). */
+  async function startChatWithResult(res: any) {
+    if (!res?.onWhatsApp || !res.waId) return;
+    try {
+      const conv = await post<Conversation>('/conversations', {
+        accountId: accounts.find((a) => a.provider === 'openwa')?.id || '',
+        waId: res.waId,
+        name: res.name || res.number,
+      });
+      setCheckOpen(false);
+      setCheckResult(null);
+      setCheckInput('');
+      onOpenConversationFromCheck?.(conv);
+    } catch (e: any) {
+      setCheckError(e.message ?? '发起对话失败');
+    }
+  }
+
+  async function load(syncDirectory = false, force = false) {
     setLoading(true);
     try {
-      const list = syncDirectory
-        ? await post<ContactListItem[]>('/contacts/sync')
-        : await get<ContactListItem[]>('/contacts');
+      let list: ContactListItem[];
+      if (syncDirectory) {
+        list = await post<ContactListItem[]>('/contacts/sync');
+      } else {
+        // Cache hit keeps the tab instant; the manual refresh button forces a
+        // gateway round-trip via the sync endpoint instead.
+        if (!force && cachedContacts && Date.now() - contactsCachedAt < CONTACTS_TTL) {
+          setContacts(cachedContacts);
+          return;
+        }
+        list = await get<ContactListItem[]>('/contacts');
+      }
+      cachedContacts = list;
+      contactsCachedAt = Date.now();
       setContacts(list);
     } catch {
       /* keep the old list */
@@ -101,7 +144,12 @@ export function Contacts({ accounts, onOpen }: Props) {
   }
 
   useEffect(() => {
+    if (cachedContacts && Date.now() - contactsCachedAt < CONTACTS_TTL) {
+      setContacts(cachedContacts);
+      return;
+    }
     void load(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const filtered = useMemo(() => {
@@ -160,53 +208,54 @@ export function Contacts({ accounts, onOpen }: Props) {
         <button className="btn-mini" onClick={openBlocked}>黑名单</button>
       </div>
 
-      {people.length > 0 && <h4 className="tpl-cat">个人</h4>}
-      {people.map((c) => (
-        <button key={c.id} className="conv" onClick={() => onOpen(c)}>
-          <Avatar name={contactTitle(c, c.isGroup)} size={44} src={c.avatar} />
-          <div className="conv-main">
-            <div className="conv-row">
-              <span className="conv-name">
-                {contactTitle(c, c.isGroup)}
-                {c.isBusiness && <span className="biz-badge">官方</span>}
-              </span>
-              {c.unread > 0 && <span className="badge">{c.unread}</span>}
+      <div className="tpl-list contacts-list">
+        {people.length > 0 && <h4 className="tpl-cat">个人</h4>}
+        {people.map((c) => (
+          <button key={c.id} className="conv" onClick={() => onOpen(c)}>
+            <Avatar name={contactTitle(c, c.isGroup)} size={44} src={c.avatar} />
+            <div className="conv-main">
+              <div className="conv-row">
+                <span className="conv-name">
+                  {contactTitle(c, c.isGroup)}
+                  {c.isBusiness && <span className="biz-badge">官方</span>}
+                </span>
+                {c.unread > 0 && <span className="badge">{c.unread}</span>}
+              </div>
+              <div className="conv-row">
+                <span className="conv-preview">
+                  {c.note ? `备注：${c.note}` : c.waId ? formatPhone(c.waId) : ''}
+                  {c.verifiedName ? ` · ${c.verifiedName}` : ''}
+                </span>
+              </div>
             </div>
-            <div className="conv-row">
-              <span className="conv-preview">
-                {c.note ? `备注：${c.note}` : c.waId ? formatPhone(c.waId) : ''}
-                {c.verifiedName ? ` · ${c.verifiedName}` : ''}
-              </span>
-            </div>
-          </div>
-        </button>
-      ))}
+          </button>
+        ))}
 
-      {groups.length > 0 && <h4 className="tpl-cat">群组</h4>}
-      {groups.map((c) => (
-        <button key={c.id} className="conv" onClick={() => onOpen(c)}>
-          <Avatar name={contactTitle(c, true)} size={44} src={c.avatar} />
-          <div className="conv-main">
-            <div className="conv-row">
-              <span className="conv-name">{contactTitle(c, true)}<span className="mini-tag">群</span></span>
-              {c.unread > 0 && <span className="badge">{c.unread}</span>}
+        {groups.length > 0 && <h4 className="tpl-cat">群组</h4>}
+        {groups.map((c) => (
+          <button key={c.id} className="conv" onClick={() => onOpen(c)}>
+            <Avatar name={contactTitle(c, true)} size={44} src={c.avatar} />
+            <div className="conv-main">
+              <div className="conv-row">
+                <span className="conv-name">{contactTitle(c, true)}<span className="mini-tag">群</span></span>
+                {c.unread > 0 && <span className="badge">{c.unread}</span>}
+              </div>
+              <div className="conv-row">
+                <span className="conv-preview">{c.note || c.waId}</span>
+              </div>
             </div>
-            <div className="conv-row">
-              <span className="conv-preview">{c.note || c.waId}</span>
-            </div>
-          </div>
-        </button>
-      ))}
+          </button>
+        ))}
 
-      {loading && <p className="muted center" style={{ padding: 16 }}>正在读取联系人…</p>}
-      {filtered.length === 0 && !loading && (
-        <div className="empty-list">
-          <p>还没有联系人</p>
-          <p className="muted">点右上角刷新按钮，从 OpenWA 拉取通讯录</p>
-          <button className="btn btn-ghost" onClick={() => load(true)}>刷新联系人</button>
-        </div>
-      )}
-      <div className="bottom-spacer" />
+        {loading && <p className="muted center" style={{ padding: 16 }}>正在读取联系人…</p>}
+        {filtered.length === 0 && !loading && (
+          <div className="empty-list">
+            <p>还没有联系人</p>
+            <p className="muted">点右上角刷新按钮，从 OpenWA 拉取通讯录</p>
+            <button className="btn btn-ghost" onClick={() => load(true)}>刷新联系人</button>
+          </div>
+        )}
+      </div>
       <Sheet open={createOpen} title="新建群组" onClose={() => setCreateOpen(false)}>
         <div className="form">
           <Field label="账号">
@@ -284,18 +333,27 @@ export function Contacts({ accounts, onOpen }: Props) {
               placeholder="例如 86155553478959"
             />
           </Field>
-          <button className="btn btn-primary btn-block" onClick={checkNumber}>检查是否注册 WhatsApp</button>
+          <button className="btn btn-primary btn-block" disabled={checkBusy} onClick={checkNumber}>
+            {checkBusy ? '检查中…' : '检查是否注册 WhatsApp'}
+          </button>
           {checkError && <p className="form-error">{checkError}</p>}
           {checkResult && (
-            <div className="settings-card">
+            <div className="settings-card check-result">
               <p>
-                {checkResult.exists || checkResult.registered || checkResult.isRegistered
-                  ? '✅ 该号码已注册 WhatsApp'
-                  : '❌ 该号码未注册 WhatsApp'}
+                {checkResult.onWhatsApp ? '✅ 该号码已注册 WhatsApp' : '❌ 该号码未注册 WhatsApp'}
               </p>
-              {checkResult.jid || checkResult.id ? (
-                <p className="muted">{String(checkResult.jid ?? checkResult.id)}</p>
-              ) : null}
+              {(checkResult.name || checkResult.verifiedName) && (
+                <p className="muted">{[checkResult.name, checkResult.verifiedName].filter(Boolean).join(' · ')}</p>
+              )}
+              {checkResult.waId && <p className="muted">{String(checkResult.waId)}</p>}
+              {checkResult.onWhatsApp && (
+                <button
+                  className="btn btn-primary btn-block"
+                  onClick={() => void startChatWithResult(checkResult)}
+                >
+                  发起对话
+                </button>
+              )}
             </div>
           )}
         </div>

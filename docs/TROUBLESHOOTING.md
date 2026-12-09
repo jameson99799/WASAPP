@@ -16,8 +16,9 @@
 6. [发送链路与竞态](#六发送链路与竞态)
 7. [安全与部署](#七安全与部署)
 8. [OpenWA 平台限制](#八openwa-平台限制)
-9. [测试与验证方法](#九测试与验证方法)
-10. [总原则](#十总原则)
+9. [移动端 / 手机 UI](#九移动端--手机-ui-v0912-补充)
+10. [测试与验证方法](#十测试与验证方法)
+11. [总原则](#十一总原则每条都对应上面至少一个真实事故)
 
 ---
 
@@ -185,7 +186,28 @@
 
 ---
 
-## 九、测试与验证方法
+## 九、移动端 / 手机 UI（v0.9.12 补充）
+
+1. **会话列表长备注顶掉时间/国家时钟**：`.conv-name` 里名字文本要包一层 `.conv-name-text`
+   单独截断（`flex: 0 1 auto; text-overflow: ellipsis`），标签、国家时钟、消息时间全部
+   `flex: none`。不要在 `.conv-name` 上直接 `white-space: nowrap` 把整行剪掉。
+2. **底部导航消失**：`.bottom-nav` 曾经放在 `aside.list-pane` 内部，而手机上打开会话/
+   功能页会 `display:none` 隐藏 list-pane，导航跟着消失。**规则：底部导航必须挂在
+   `.app` 根部（shell 之外）**；`chat-open`（打开会话）才隐藏导航，`feature-open`
+   只隐藏 list-pane，不隐藏导航。
+3. **联系人/功能页打开慢、每次都重新请求**：会请求 OpenWA 的页面（动态/频道/商品）
+   必须用 stale-while-revalidate 缓存（60s TTL），先上屏旧数据再后台刷新；通讯录
+   `cachedContacts` 同理。手动"刷新"按钮才强制拉取。
+4. **联系人列表无法滚轮滚动**：列表内容必须包在 `overflow-y: auto` 的容器里
+   （`.tpl-list.contacts-list`），不能直接铺在 flex 面板上。
+5. **手机设置页 UI 超出**：`card-head` 要 `flex-wrap`（标题 + 多按钮换行）、`kv` 行要
+   `flex-wrap`（输入框换行占满整行）、`btn-mini` 保持 `nowrap` 但容器换行。
+6. 测试手机端用 puppeteer `isMobile:true, 390x844`；**脚本里同样不能出现中文字面量**
+   （aria-label/title 含中文时用索引或 `\uXXXX` 选择）。
+
+---
+
+## 十、测试与验证方法
 
 1. **本地测试服务器**（Windows）：
    ```powershell
@@ -208,7 +230,7 @@
 
 ---
 
-## 十、总原则（每条都对应上面至少一个真实事故）
+## 十一、总原则（每条都对应上面至少一个真实事故）
 
 1. **不信任网关元数据**：OpenWA 的 `type`、`mimetype`、`content-type` 都可能错；文件名 > 正文文件名 > MIME > magic bytes > 网关类型。
 2. **同一判断要在所有层级生效**（接收、同步、DTO、前端渲染、启动修复），只修一层必然复发。

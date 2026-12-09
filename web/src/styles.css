@@ -499,8 +499,19 @@ ul { margin: 0; padding: 0; list-style: none; }
   font-weight: 400;
   color: var(--wa-text);
   overflow: hidden;
+}
+/* 名字文本单独截断，标签/国家时间保持完整可见（备注太长不再顶掉时间）。 */
+.conv-name-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.conv-name > .mini-tag,
+.conv-name > .country-clock,
+.conv-name > .pin {
+  flex: none;
 }
 .conv-time {
   flex: none;
@@ -546,7 +557,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   line-height: 15px;
   letter-spacing: 0.02em;
 }
-.country-clock { font-size: 10.5px; color: var(--wa-text-3); font-variant-numeric: tabular-nums; }
+.country-clock { font-size: 10.5px; color: var(--wa-text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pin { color: var(--wa-text-3); flex: none; }
 .search-hit { border-bottom: 1px solid var(--wa-border); }
 .empty-list { padding: 48px 24px; text-align: center; color: var(--wa-text-2); }
@@ -565,12 +576,14 @@ ul { margin: 0; padding: 0; list-style: none; }
 @media (max-width: 899px) { .pane-resizer { display: none; } }
 
 /* ------------------------------------------------------------- 底部导航 --- */
+/* 挂在 .app 根部（shell 之下），手机上任何页面都可见。 */
 .bottom-nav {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   border-top: 1px solid var(--wa-border);
   background: var(--wa-panel);
   padding-bottom: var(--safe-b);
+  flex: none;
 }
 .bottom-nav button {
   position: relative;
@@ -613,10 +626,18 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .app.chat-open .list-pane { display: none; }
 .app.chat-open .chat-pane { display: flex; }
+/* 手机上打开功能页：主区显示功能，会话列表让位，但底部导航仍可见。 */
+.app.feature-open .chat-pane { display: flex; }
+@media (max-width: 899px) {
+  .app.feature-open .list-pane { display: none; }
+  /* 正在聊天的会话占满全屏（WhatsApp 手机行为），底部导航让位。 */
+  .app.chat-open:not(.feature-open) .bottom-nav { display: none; }
+}
 @media (min-width: 900px) {
   .app.chat-open .list-pane { display: flex; }
   .chat-pane { display: flex; }
   .app:not(.chat-open) .chat-pane { display: flex; }
+  .app.feature-open .chat-pane { display: flex; }
 }
 
 /* WhatsApp 的聊天壁纸：浅米色 + 极淡点阵 */
@@ -847,6 +868,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   font-family: var(--mono);
   font-size: 13px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 @media (prefers-color-scheme: dark) { .wrap-code { background: rgba(233, 237, 239, 0.08); } }
 
@@ -1539,6 +1561,10 @@ select.input {
   align-items: center;
   gap: 10px;
 }
+/* 手机上标题 + 多个按钮会挤爆卡片：允许换行，按钮自身不缩水。 */
+.card-head { flex-wrap: wrap; }
+.card-head > .card-title { flex: 1 1 auto; min-width: 0; }
+.card-head > .card-actions { flex: none; flex-wrap: wrap; row-gap: 6px; justify-content: flex-end; }
 .card-title,
 .tpl-cat,
 .section-head { font-size: 13px; font-weight: 600; color: var(--wa-green-dark); }
@@ -1776,6 +1802,23 @@ select.input {
 .media-view img,
 .media-view video { flex: 1; min-height: 0; object-fit: contain; width: 100%; }
 .contact-tools { display: flex; gap: 6px; }
+
+/* 通讯录列表现在包在可滚动容器里（.tpl-list），避免长列表把面板顶爆 */
+.contacts-list { padding-top: 4px; }
+
+/* 新对话（输入号码 → 检查 → 发消息）的结果行 */
+.new-chat-result {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--wa-panel-alt);
+}
+.new-chat-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.new-chat-info strong { font-size: 14.5px; color: var(--wa-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.new-chat-info .muted { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check-result { gap: 8px; }
 
 @media (prefers-color-scheme: dark) {
   .list-pane { background: var(--wa-panel); }
@@ -2233,7 +2276,7 @@ select.input {
 /* Settings forms: the key/value rows used to squeeze the label into a 2px-wide
  * column ("使用接\n口") and the 拉取模型 button wrapped onto two lines. Keep the
  * label on one line and let the control take the remaining width. */
-.kv { align-items: center; }
+.kv { align-items: center; flex-wrap: wrap; row-gap: 6px; }
 .kv > span:first-child {
   flex: none;
   white-space: nowrap;
@@ -2241,6 +2284,9 @@ select.input {
 }
 .kv > .input-inline,
 .kv > select.input { flex: 1; min-width: 0; }
+/* 手机上"标签 + 输入框 + 按钮"放不下时，输入框换行占满整行。 */
+.kv > input.input { flex: 1 1 170px; min-width: 150px; max-width: 100%; }
+.kv > .btn-mini, .kv > .icon-btn { flex: none; }
 .kv .input-inline { align-items: center; }
 .kv .input-inline .input { flex: 1; min-width: 0; }
 select.input-inline { display: block; }

@@ -2252,13 +2252,46 @@ export async function blockContact(conversationId: string, blocked: boolean) {
   return { ok: true };
 }
 
+/**
+ * Checks whether a phone number is registered on WhatsApp ("new chat" flow).
+ * Returns the resolved JID (may be @lid), display name and avatar so the client
+ * can start a conversation with one click.
+ */
 export async function checkNumber(accountId: string, number: string) {
   const account = accountRow(accountId);
   if (!account) throw new Error('账号不存在');
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
   if (!provider.checkNumber) throw new Error('该账号不支持号码检查');
-  return provider.checkNumber(pa, number);
+  const digits = String(number).replace(/\D/g, '');
+  if (!/^\d{7,15}$/.test(digits)) throw new Error('号码格式不对，需要完整手机号（含国家码）');
+  let raw: any = null;
+  try {
+    raw = await provider.checkNumber(pa, digits);
+  } catch (e: any) {
+    // The gateway answers 404 for a number that is not on WhatsApp.
+    if (/404|not.?found/i.test(String(e?.message ?? ''))) raw = { numberExists: false };
+    else throw e;
+  }
+  const details = raw?.numberDetails ?? raw?.details ?? null;
+  const jid = String(details?.id ?? details?.wid ?? details?.jid ?? raw?.jid ?? '').trim();
+  const exists = raw?.numberExists ?? raw?.exists ?? (jid ? true : raw == null ? true : false);
+  // The gateway may resolve the number to a @lid JID; prefer it over @c.us so
+  // messages actually reach the contact on multi-device accounts.
+  const waId = jid || (exists ? `${digits}@c.us` : '');
+  const avatar = exists && waId ? await getContactAvatar(accountId, waId).catch(() => null) : null;
+  const name = String(
+    details?.name ?? details?.pushname ?? details?.notify ?? details?.verifiedName ?? raw?.name ?? '',
+  ).trim();
+  return {
+    onWhatsApp: Boolean(exists),
+    number: digits,
+    waId,
+    name,
+    verifiedName: String(details?.verifiedName ?? details?.businessName ?? '').trim(),
+    isBusiness: Boolean(details?.isBusiness ?? details?.is_business),
+    avatar: avatar ?? null,
+  };
 }
 
 export async function getChannels(accountId: string) {

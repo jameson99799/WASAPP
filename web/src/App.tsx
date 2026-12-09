@@ -677,7 +677,15 @@ export default function App() {
   }
 
   return (
-    <div className={`app ${activeConv || tab === 'features' ? 'chat-open' : ''}`}>
+    <div
+      className={[
+        'app',
+        activeConv ? 'chat-open' : '',
+        tab === 'features' ? 'feature-open' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
       <div className="shell" style={{ '--list-width': `${listWidth}px` } as CSSProperties}>
         <nav className="rail" aria-label="主功能">
           <button className="rail-btn" title="设置" aria-label="设置" onClick={() => setSettingsOpen(true)}>
@@ -755,11 +763,22 @@ export default function App() {
               syncing={syncing}
               canSimulate={canSimulate}
               timeColor={settings.timeColor}
+              onCreatedConversation={async (conv) => {
+                await refreshConversations();
+                await openConversation(conv);
+              }}
             />
           ) : tab === 'templates' ? (
             <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} />
           ) : tab === 'contacts' ? (
-            <Contacts accounts={accounts} onOpen={openContactItem} />
+            <Contacts
+              accounts={accounts}
+              onOpen={openContactItem}
+              onOpenConversationFromCheck={async (conv) => {
+                await refreshConversations();
+                await openConversation(conv);
+              }}
+            />
           ) : (
             <ConversationList
               conversations={conversations}
@@ -778,36 +797,15 @@ export default function App() {
               syncing={syncing}
               canSimulate={canSimulate}
               timeColor={settings.timeColor}
+              onCreatedConversation={async (conv) => {
+                await refreshConversations();
+                await openConversation(conv);
+              }}
             />
           )}
 
-          <nav className="bottom-nav">
-            <button className={tab === 'chats' ? 'on' : ''} onClick={() => setTab('chats')}>
-              <IconChat size={20} />
-              <span>会话</span>
-              {unreadTotal > 0 && <i className="nav-badge">{unreadTotal > 99 ? '99+' : unreadTotal}</i>}
-            </button>
-            <button className={tab === 'templates' ? 'on' : ''} onClick={() => setTab('templates')}>
-              <IconBook size={20} />
-              <span>话术</span>
-            </button>
-            <button className={tab === 'contacts' ? 'on' : ''} onClick={() => setTab('contacts')}>
-              <IconContact size={20} />
-              <span>联系人</span>
-            </button>
-            <button className={tab === 'features' ? 'on' : ''} onClick={() => setTab('features')}>
-              <IconSpark size={20} />
-              <span>功能</span>
-            </button>
-            <button onClick={() => setSettingsOpen(true)}>
-              <IconSettings size={20} />
-              <span>设置</span>
-            </button>
-          </nav>
           <div className="pane-resizer" onPointerDown={startResize} title="拖动调整会话栏宽度" />
-        </aside>
-
-        <main className="chat-pane">
+        </aside>        <main className="chat-pane">
           {tab === 'features' ? (
             <Features
               accounts={accounts}
@@ -865,6 +863,32 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* 底部导航放在 shell 外层：手机上进入会话/功能页时 list-pane 会被隐藏，
+          放在里面的导航会一起消失。挂在 .app 根部保证任何页面都看得到。 */}
+      <nav className="bottom-nav" aria-label="底部导航">
+        <button className={tab === 'chats' ? 'on' : ''} onClick={() => setTab('chats')}>
+          <IconChat size={20} />
+          <span>会话</span>
+          {unreadTotal > 0 && <i className="nav-badge">{unreadTotal > 99 ? '99+' : unreadTotal}</i>}
+        </button>
+        <button className={tab === 'templates' ? 'on' : ''} onClick={() => setTab('templates')}>
+          <IconBook size={20} />
+          <span>话术</span>
+        </button>
+        <button className={tab === 'contacts' ? 'on' : ''} onClick={() => setTab('contacts')}>
+          <IconContact size={20} />
+          <span>联系人</span>
+        </button>
+        <button className={tab === 'features' ? 'on' : ''} onClick={() => setTab('features')}>
+          <IconSpark size={20} />
+          <span>功能</span>
+        </button>
+        <button onClick={() => setSettingsOpen(true)}>
+          <IconSettings size={20} />
+          <span>设置</span>
+        </button>
+      </nav>
 
       {settingsOpen && (
         <Settings
