@@ -598,6 +598,15 @@ export function ingest(
       if (at && Math.abs(dup.created_at - at) > 60_000) {
         db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(at, dup.id);
       }
+      // Re-sync can reveal the forwarded flag for history rows stored by an
+      // older build that did not persist it.
+      if (event.forwarded) {
+        const changed = db.prepare('UPDATE messages SET forwarded = 1 WHERE id = ? AND forwarded = 0').run(dup.id);
+        if (Number(changed.changes) > 0) {
+          const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(dup.id) as unknown as MessageRow;
+          broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
+        }
+      }
       return null;
     }
   }
