@@ -60,7 +60,8 @@ export function ConversationList(props: Props) {
     return conversations;
   }, [conversations, filter]);
 
-  const account = accounts.find((a) => a.id === activeAccount);
+  const sole = accounts.length === 1 ? accounts[0] : undefined;
+  const account = accounts.find((a) => a.id === activeAccount) ?? sole;
   const unreadCount = conversations.reduce((n, c) => n + c.unread, 0);
 
   return (
@@ -95,7 +96,7 @@ export function ConversationList(props: Props) {
         </div>
       </header>
 
-      {accounts.length > 0 && (
+      {accounts.length > 1 && (
         <div className="chips">
           <button className={`chip ${activeAccount === '' ? 'on' : ''}`} onClick={() => onAccountChange('')}>
             全部

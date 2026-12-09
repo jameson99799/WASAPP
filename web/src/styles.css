@@ -1896,3 +1896,95 @@ select.input {
   content-visibility: auto;
   contain-intrinsic-size: auto 44px;
 }
+
+/* ===================================================== 尺寸统一 / 移动端精简 ==== */
+/* The composer's send button used to sit 4px lower than the capsule because the
+ * row was bottom-aligned. WhatsApp centres both. */
+.composer-row { align-items: center; }
+
+/* Chips/tabs/pills were 30/26/18px tall respectively; unify the two list
+ * controls and give the header language pill a matching visual weight. */
+.chip,
+.filter-tab {
+  height: 28px;
+  border-radius: 14px;
+  font-size: 12.5px;
+}
+.pill {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 10px;
+  font-size: 10.5px;
+}
+.pill-lang {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  font-size: 11px;
+}
+
+/* Keep the header readable on phones: the contact name had ~120px because five
+ * controls fought for space. History sync and chat-pin also live in the ⋮ menu,
+ * so they can leave the header on narrow screens. */
+@media (max-width: 540px) {
+  .chat-head { gap: 8px; padding: 6px 6px 6px 8px; }
+  .chat-head .sync-btn,
+  .chat-head .pin-toggle { display: none; }
+  .chat-head .wa-actions .icon-btn { width: 36px; height: 36px; }
+  .chat-head .chat-title strong { font-size: 15.5px; }
+  .list-title h1 { font-size: 20px; }
+}
+
+/* Language select was stealing input width on a phone; the draft language is
+ * still settable from the desktop toolbar and auto-translate keeps working. */
+@media (max-width: 440px) {
+  .composer-input .lang-select { display: none; }
+}
+
+/* The old always-visible "查看更早的消息" pill cluttered every chat. The list
+ * now loads earlier pages on scroll and only shows this while a page is in
+ * flight. */
+.load-earlier.done {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: center;
+  margin: 4px 0 8px;
+  padding: 2px 10px;
+  background: transparent;
+  color: var(--wa-text-3);
+  font-size: 12px;
+}
+
+/* Settings already has a permanent entry in the rail/bottom bar. The extra gear
+ * in the list header was a duplicate and made the header look busier than
+ * WhatsApp. */
+.list-actions .icon-btn[title="设置"] { display: none; }
+
+/* An active chat pin only needs a green icon, not a filled green circle among
+ * the otherwise flat header actions. */
+.chat-head .pin-toggle.on { background: transparent; color: var(--wa-green-dark); }
+
+/* Settings forms: the key/value rows used to squeeze the label into a 2px-wide
+ * column ("使用接\n口") and the 拉取模型 button wrapped onto two lines. Keep the
+ * label on one line and let the control take the remaining width. */
+.kv { align-items: center; }
+.kv > span:first-child {
+  flex: none;
+  white-space: nowrap;
+  color: var(--wa-text-2);
+}
+.kv > .input-inline,
+.kv > select.input { flex: 1; min-width: 0; }
+.kv .input-inline { align-items: center; }
+.kv .input-inline .input { flex: 1; min-width: 0; }
+select.input-inline { display: block; }
+.btn-mini { white-space: nowrap; flex: none; }
+
+/* Dim the app behind the desktop settings dialog so the list does not show
+ * through and compete with the form. */
+@media (min-width: 900px) {
+  .settings-page {
+    box-shadow: 0 12px 48px rgba(11, 20, 26, 0.28), 0 0 0 100vmax rgba(11, 20, 26, 0.28);
+  }
+}

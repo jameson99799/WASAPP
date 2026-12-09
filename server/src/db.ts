@@ -192,18 +192,46 @@ function migrate(db: DatabaseSync): void {
     /* index creation is best effort */
   }
 
-  // Full-text index: built over the final columns, and backfilled once for rows
-  // that predate it. A failure here leaves `hasFts()` false and search falls
-  // back to LIKE.
+  // Full-text index: built over the final columns, and repaired on every boot
+  // if its index is missing or out of sync.
+  //
+  // IMPORTANT: on an external-content FTS5 table, `SELECT COUNT(*) FROM
+  // messages_fts` reads the *content* table, so it reports the message count
+  // even when the index itself is empty. The old code used it as the backfill
+  // signal, skipped the rebuild, and then the first `UPDATE messages SET
+  // translation = ...` made the update trigger ask FTS5 to delete a row that
+  // was never indexed — SQLite answered `database disk image is malformed`.
+  // The docsize shadow table is index-side and tells the truth.
   try {
     db.exec(FTS_SCHEMA);
-    const indexed = (db.prepare('SELECT COUNT(*) AS n FROM messages_fts').get() as { n: number }).n;
     const total = (db.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number }).n;
-    if (indexed === 0 && total > 0) {
-      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
+    let indexed = -1;
+    try {
+      indexed = (db.prepare('SELECT COUNT(*) AS n FROM messages_fts_docsize').get() as { n: number }).n;
+    } catch {
+      indexed = -1;
     }
+    let needRebuild = indexed !== total;
+    if (!needRebuild && total > 0) {
+      // Detect a populated-but-corrupt index (e.g. the failure mode above).
+      try {
+        db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')");
+      } catch {
+        needRebuild = true;
+      }
+    }
+    if (needRebuild) db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
     ftsReady = true;
   } catch {
+    // Never leave the update/delete triggers pointing at a broken index: they
+    // would fail every translation or edit. Drop them so LIKE search is used.
+    try {
+      db.exec('DROP TRIGGER IF EXISTS messages_fts_ai');
+      db.exec('DROP TRIGGER IF EXISTS messages_fts_ad');
+      db.exec('DROP TRIGGER IF EXISTS messages_fts_au');
+    } catch {
+      /* best effort */
+    }
     ftsReady = false;
   }
 }

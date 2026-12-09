@@ -1415,7 +1415,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </button>
         <div className="wa-actions">
           <LangPill code={conversation.contact.language} />
-          <button className="icon-btn" title="同步全部历史消息" aria-label="同步历史" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
+          <button className="icon-btn sync-btn" title="同步全部历史消息" aria-label="同步历史" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
             {syncJob?.status === 'running' ? <span className="spinner" /> : <IconRefresh />}
           </button>
           <button className="icon-btn accent" title="翻译本会话" aria-label="翻译整段会话" disabled={action !== null} onClick={translateAll}>
@@ -1477,12 +1477,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
       )}
 
       <div className="messages" ref={scrollRef} onScroll={onMessagesScroll}>
-        {(loadingEarlier || (hasMoreEarlier && messages.length > 0)) && (
-          <button className="load-earlier" disabled={loadingEarlier} onClick={() => void loadEarlier()}>
-            {loadingEarlier ? '正在加载更早消息…' : '查看更早的消息'}
-          </button>
+        {loadingEarlier && (
+          <div className="load-earlier done">
+            <span className="spinner" /> 正在加载更早消息…
+          </div>
         )}
-        {!hasMoreEarlier && messages.length > 0 && <div className="load-earlier done">已经是最早的消息了</div>}
         <MessageList
           messages={messages}
           isGroup={conversation.isGroup}
@@ -2314,6 +2313,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
             {conversation.archived ? '取消归档' : '归档'}
           </button>
           <button onClick={() => applyFlag({ unread: true })}>标为未读</button>
+          <button onClick={() => { setHeaderMenu(false); void syncHistory(); }}>
+            同步全部历史消息
+          </button>
           <button onClick={() => { setHeaderMenu(false); onPinToggle(); }}>
             {conversation.pinned ? '取消置顶' : '置顶会话'}
           </button>
