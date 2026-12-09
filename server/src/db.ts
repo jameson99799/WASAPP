@@ -88,6 +88,21 @@ CREATE TABLE IF NOT EXISTS sync_jobs (
   payload TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS local_labels (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  color INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversation_local_labels (
+  conversation_id TEXT NOT NULL,
+  label_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(conversation_id, label_id)
+);
+CREATE INDEX IF NOT EXISTS idx_local_labels_account ON local_labels(account_id);
+CREATE INDEX IF NOT EXISTS idx_conv_local_labels_label ON conversation_local_labels(label_id);
 `;
 
 /**

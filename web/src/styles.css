@@ -177,6 +177,12 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .switch:checked { background: var(--wa-green); }
 .switch:checked::after { transform: translateX(18px); }
+/* The settings toggles are <button class="switch on">, not checkboxes, so the
+ * :checked rules above never matched and the control looked dead. */
+.switch.on { background: var(--wa-green); }
+.switch.on::after { transform: translateX(18px); }
+.switch > span { display: none; }
+.switch:focus-visible { outline: 2px solid var(--wa-green); outline-offset: 2px; }
 
 /* 模型 / 标签 chip */
 .model-chip,
@@ -1987,4 +1993,189 @@ select.input-inline { display: block; }
   .settings-page {
     box-shadow: 0 12px 48px rgba(11, 20, 26, 0.28), 0 0 0 100vmax rgba(11, 20, 26, 0.28);
   }
+}
+
+/* ===================================================== WhatsApp 功能页 ==== */
+/* Rendered in the main pane (not the 383px list column) so the forms have room. */
+.features-page {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--wa-panel);
+}
+.features-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 59px;
+  padding: 6px 12px;
+  background: var(--wa-panel-alt);
+  border-bottom: 1px solid var(--wa-border);
+  flex: none;
+}
+.features-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
+.features-title h1 { font-size: 20px; font-weight: 700; color: var(--wa-text); }
+.features-account { width: 160px; flex: none; }
+.features-tabs { flex: none; }
+.features-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 1000px;
+  margin: 0 auto;
+}
+.feature-grid.two {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+/* A disabled primary button used to look enabled (full green). */
+.btn:disabled,
+.btn-mini:disabled { opacity: 0.5; cursor: default; }
+.feature-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.feature-action-row .input { flex: 1; min-width: 150px; }
+.feature-section-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wa-green-dark);
+}
+.feature-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 32px 16px;
+  border-radius: 10px;
+  background: var(--wa-panel);
+  text-align: center;
+  color: var(--wa-text-2);
+  font-size: 14px;
+}
+.feature-empty .muted { font-size: 12.5px; }
+.feature-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.feature-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+}
+.feature-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+.feature-main p { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--wa-panel-alt);
+  gap: 2px;
+}
+.segmented button {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wa-text-2);
+  font-size: 12.5px;
+}
+.segmented button.on { background: var(--wa-panel); color: var(--wa-green-dark); font-weight: 600; }
+.status-media img,
+.status-media video {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  border-radius: 8px;
+  background: var(--wa-panel-alt);
+}
+.status-media audio { width: 100%; }
+.product-thumb {
+  width: 54px;
+  height: 54px;
+  flex: none;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--wa-panel-alt);
+  display: grid;
+  place-items: center;
+  font-size: 22px;
+}
+.product-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.product-main strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.product-main p { margin: 0; }
+.label-form-row { display: flex; gap: 8px; align-items: center; }
+.label-form-row .input { flex: 1; min-width: 0; }
+.label-colors { display: flex; gap: 7px; flex-wrap: wrap; }
+.label-color {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.label-color.on { border-color: var(--wa-text); box-shadow: 0 0 0 2px var(--wa-panel) inset; }
+.label-chip {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 9px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff;
+}
+.assign-list { max-height: 52vh; }
+.bulk-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--wa-panel-alt);
+  font-size: 12.5px;
+}
+.bulk-result code { color: var(--wa-text-2); }
+
+@media (max-width: 720px) {
+  .feature-grid.two { grid-template-columns: minmax(0, 1fr); }
+  .features-head { padding: 6px 8px; }
+  .features-body { padding: 12px; }
+  .features-account { width: 120px; }
+  .features-title h1 { font-size: 18px; }
+  .features-tabs button { padding: 0 12px; font-size: 13px; }
 }

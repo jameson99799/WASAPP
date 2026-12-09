@@ -94,6 +94,10 @@ export function deleteAccount(id: string) {
   db.exec('BEGIN');
   try {
     db.prepare('DELETE FROM messages WHERE account_id = ?').run(id);
+    db.prepare(
+      'DELETE FROM conversation_local_labels WHERE conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)',
+    ).run(id);
+    db.prepare('DELETE FROM local_labels WHERE account_id = ?').run(id);
     db.prepare('DELETE FROM conversations WHERE account_id = ?').run(id);
     db.prepare('DELETE FROM contacts WHERE account_id = ?').run(id);
     db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
@@ -1852,9 +1856,114 @@ export async function deleteConversationChat(conversationId: string) {
   const { db, conv, provider, pa } = await providerContext(conversationId);
   await provider.deleteChat?.(pa, conv.wa_chat_id).catch(() => {});
   db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
+  db.prepare('DELETE FROM conversation_local_labels WHERE conversation_id = ?').run(conversationId);
   db.prepare('DELETE FROM conversations WHERE id = ?').run(conversationId);
   broadcast({ type: 'conversation.deleted', conversationId });
   return { ok: true };
+}
+
+/**
+ * CRM-side labels. The gateway's own label routes are unavailable on the
+ * Baileys engine (reads answer 501), so these live entirely in our database and
+ * work for every account type.
+ */
+export function listLocalLabels(accountId: string) {
+  if (!accountId) return [];
+  return getDb()
+    .prepare(
+      `SELECT l.id, l.name, l.color, l.created_at AS createdAt,
+        (SELECT COUNT(*) FROM conversation_local_labels cl
+          JOIN conversations c ON c.id = cl.conversation_id
+         WHERE cl.label_id = l.id AND c.account_id = l.account_id) AS count
+       FROM local_labels l WHERE l.account_id = ? ORDER BY l.created_at ASC`,
+    )
+    .all(accountId)
+    .map((row: any) => ({ ...row, color: Number(row.color) || 0, count: Number(row.count) || 0 }));
+}
+
+export function createLocalLabel(accountId: string, name: string, color = 0) {
+  if (!accountRow(accountId)) throw new Error('账号不存在');
+  const clean = String(name ?? '').trim().slice(0, 40);
+  if (!clean) throw Object.assign(new Error('标签名称不能为空'), { code: 'EMPTY_TEXT' });
+  const id = uid('lab');
+  getDb()
+    .prepare('INSERT INTO local_labels (id, account_id, name, color, created_at) VALUES (?,?,?,?,?)')
+    .run(id, accountId, clean, Math.max(0, Math.min(19, Math.trunc(Number(color) || 0))), Date.now());
+  return { id, name: clean, color: Number(color) || 0, count: 0 };
+}
+
+export function updateLocalLabel(accountId: string, id: string, input: { name?: string; color?: number }) {
+  const row = getDb()
+    .prepare('SELECT * FROM local_labels WHERE id = ? AND account_id = ?')
+    .get(id, accountId) as { id: string; name: string; color: number } | undefined;
+  if (!row) throw new Error('标签不存在');
+  const name = typeof input.name === 'string' ? input.name.trim().slice(0, 40) : '';
+  if (typeof input.name === 'string' && !name) {
+    throw Object.assign(new Error('标签名称不能为空'), { code: 'EMPTY_TEXT' });
+  }
+  const color =
+    typeof input.color === 'number' ? Math.max(0, Math.min(19, Math.trunc(input.color))) : Number(row.color);
+  getDb()
+    .prepare('UPDATE local_labels SET name = ?, color = ? WHERE id = ?')
+    .run(name || row.name, color, id);
+  return { id, name: name || row.name, color };
+}
+
+export function deleteLocalLabel(accountId: string, id: string) {
+  const db = getDb();
+  const row = db.prepare('SELECT id FROM local_labels WHERE id = ? AND account_id = ?').get(id, accountId);
+  if (!row) throw new Error('标签不存在');
+  db.prepare('DELETE FROM conversation_local_labels WHERE label_id = ?').run(id);
+  db.prepare('DELETE FROM local_labels WHERE id = ?').run(id);
+  return { ok: true };
+}
+
+export function getConversationLocalLabels(conversationId: string) {
+  return getDb()
+    .prepare(
+      `SELECT l.id, l.name, l.color FROM conversation_local_labels cl
+        JOIN local_labels l ON l.id = cl.label_id
+       WHERE cl.conversation_id = ? ORDER BY l.created_at ASC`,
+    )
+    .all(conversationId)
+    .map((row: any) => ({ ...row, color: Number(row.color) || 0 }));
+}
+
+export function addConversationLocalLabel(conversationId: string, labelId: string) {
+  const db = getDb();
+  const conv = db.prepare('SELECT account_id FROM conversations WHERE id = ?').get(conversationId) as
+    | { account_id: string }
+    | undefined;
+  if (!conv) throw new Error('会话不存在');
+  const label = db
+    .prepare('SELECT account_id FROM local_labels WHERE id = ?')
+    .get(labelId) as { account_id: string } | undefined;
+  if (!label || label.account_id !== conv.account_id) throw new Error('标签不存在');
+  db.prepare('INSERT OR IGNORE INTO conversation_local_labels (conversation_id, label_id, created_at) VALUES (?,?,?)').run(
+    conversationId,
+    labelId,
+    Date.now(),
+  );
+  return getConversationLocalLabels(conversationId);
+}
+
+export function removeConversationLocalLabel(conversationId: string, labelId: string) {
+  getDb()
+    .prepare('DELETE FROM conversation_local_labels WHERE conversation_id = ? AND label_id = ?')
+    .run(conversationId, labelId);
+  return getConversationLocalLabels(conversationId);
+}
+
+/** Conversation ids carrying one label (used by the assign-chats sheet). */
+export function listLocalLabelConversations(accountId: string, labelId: string) {
+  return getDb()
+    .prepare(
+      `SELECT cl.conversation_id AS conversationId FROM conversation_local_labels cl
+        JOIN conversations c ON c.id = cl.conversation_id
+       WHERE cl.label_id = ? AND c.account_id = ?`,
+    )
+    .all(labelId, accountId)
+    .map((row: any) => String(row.conversationId));
 }
 
 export async function listLabels(accountId: string) {

@@ -93,6 +93,14 @@ import {
   listContacts,
   listConversations,
   listLabels,
+  listLocalLabels,
+  listLocalLabelConversations,
+  createLocalLabel,
+  updateLocalLabel,
+  deleteLocalLabel,
+  getConversationLocalLabels,
+  addConversationLocalLabel,
+  removeConversationLocalLabel,
   listMessages,
   listSyncJobs,
   manageGroupParticipants,
@@ -1842,6 +1850,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  /** Unsubscribe from someone else's channel (DELETE, not the owned-channel delete). */
+  app.delete('/api/channels/:channelId/unsubscribe', async (req, reply) => {
+    try {
+      return await deleteChannelById(String((req.query as any).accountId ?? ''), String((req.params as any).channelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   // ---------- labels CRUD ----------
   app.get('/api/labels/:labelId', async (req, reply) => {
     try {
@@ -1870,6 +1887,68 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/labels/:labelId', async (req, reply) => {
     try {
       return await deleteLabel(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- CRM-side labels (work on every engine) ----------
+  app.get('/api/local-labels', async (req) => listLocalLabels(String((req.query as any).accountId ?? '')));
+
+  app.post('/api/local-labels', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return createLocalLabel(String(b.accountId ?? ''), String(b.name ?? ''), Number(b.color) || 0);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.put('/api/local-labels/:id', async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      return updateLocalLabel(String(b.accountId ?? ''), String((req.params as any).id), {
+        ...(typeof b.name === 'string' ? { name: b.name } : {}),
+        ...(b.color !== undefined ? { color: Number(b.color) } : {}),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/local-labels/:id', async (req, reply) => {
+    try {
+      return deleteLocalLabel(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/local-labels/:id/conversations', async (req) =>
+    listLocalLabelConversations(String((req.query as any).accountId ?? ''), String((req.params as any).id)),
+  );
+
+  app.get('/api/conversations/:id/local-labels', async (req) =>
+    getConversationLocalLabels(String((req.params as any).id)),
+  );
+
+  app.post('/api/conversations/:id/local-labels', async (req, reply) => {
+    try {
+      return addConversationLocalLabel(
+        String((req.params as any).id),
+        String((req.body as any)?.labelId ?? ''),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/conversations/:id/local-labels/:labelId', async (req, reply) => {
+    try {
+      return removeConversationLocalLabel(
+        String((req.params as any).id),
+        String((req.params as any).labelId),
+      );
     } catch (e) {
       return fail(reply, e);
     }
@@ -2006,7 +2085,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.2',
+    version: '0.9.3',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

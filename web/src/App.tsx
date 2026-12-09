@@ -676,7 +676,7 @@ export default function App() {
   }
 
   return (
-    <div className={`app ${activeConv ? 'chat-open' : ''}`}>
+    <div className={`app ${activeConv || tab === 'features' ? 'chat-open' : ''}`}>
       <div className="shell" style={{ '--list-width': `${listWidth}px` } as CSSProperties}>
         <nav className="rail" aria-label="主功能">
           <button className="rail-btn" title="设置" aria-label="设置" onClick={() => setSettingsOpen(true)}>
@@ -760,7 +760,24 @@ export default function App() {
           ) : tab === 'contacts' ? (
             <Contacts accounts={accounts} onOpen={openContactItem} />
           ) : (
-            <Features accounts={accounts} conversations={conversations} activeAccount={activeAccount} onToast={showToast} />
+            <ConversationList
+              conversations={conversations}
+              accounts={accounts}
+              activeAccount={activeAccount}
+              activeId={activeConv?.id ?? null}
+              query={query}
+              searchResults={searchResults}
+              onAccountChange={setActiveAccount}
+              onQuery={setQuery}
+              onSelect={openConversation}
+              onOpenHit={openSearchHit}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onSimulate={simulate}
+              onSyncAll={syncAll}
+              syncing={syncing}
+              canSimulate={canSimulate}
+              timeColor={settings.timeColor}
+            />
           )}
 
           <nav className="bottom-nav">
@@ -790,7 +807,16 @@ export default function App() {
         </aside>
 
         <main className="chat-pane">
-          {activeConv ? (
+          {tab === 'features' ? (
+            <Features
+              accounts={accounts}
+              conversations={conversations}
+              activeAccount={activeAccount}
+              onAccountChange={setActiveAccount}
+              onClose={() => setTab('chats')}
+              onToast={showToast}
+            />
+          ) : activeConv ? (
             <Chat
               conversation={activeConv}
               messages={messages}

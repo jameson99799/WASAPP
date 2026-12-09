@@ -849,6 +849,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div className="kv"><span>收到消息自动翻译</span>
                 <button
                   className={`switch ${settings.autoTranslateInbound ? 'on' : ''}`}
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.autoTranslateInbound}
                   onClick={() => updatePrefs({ autoTranslateInbound: !settings.autoTranslateInbound })}
                 >
                   <span />
@@ -960,6 +963,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div className="kv"><span>自动显示图片</span>
                 <button
                   className={`switch ${settings.autoLoadImages ? 'on' : ''}`}
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.autoLoadImages}
                   onClick={() => updatePrefs({ autoLoadImages: !settings.autoLoadImages })}
                 >
                   <span />
@@ -968,6 +974,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div className="kv"><span>自动显示视频</span>
                 <button
                   className={`switch ${settings.autoLoadVideos ? 'on' : ''}`}
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.autoLoadVideos}
                   onClick={() => updatePrefs({ autoLoadVideos: !settings.autoLoadVideos })}
                 >
                   <span />
@@ -976,6 +985,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div className="kv"><span>自动加载语音</span>
                 <button
                   className={`switch ${settings.autoLoadAudio ? 'on' : ''}`}
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.autoLoadAudio}
                   onClick={() => updatePrefs({ autoLoadAudio: !settings.autoLoadAudio })}
                 >
                   <span />
