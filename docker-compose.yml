@@ -16,8 +16,17 @@ services:
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       DATA_DIR: /data
+      # server/.env 不再打进镜像（.dockerignore 排除了 .env），
+      # 容器里的配置一律走这里或项目根目录的 .env。
+      SEED_DEMO: ${SEED_DEMO:-0}
+      AI_CONCURRENCY: ${AI_CONCURRENCY:-4}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # 想启用「从 OpenWA 本地 SQLite 补救历史媒体」时打开下面两行
+      # （需要同时把 OpenWA 的 data 目录只读挂进来）
+      # OPENWA_DB_PATH: /openwa-data/openwa.sqlite
     volumes:
       - ./server/data:/data
+      # - ./OpenWA/data:/openwa-data:ro
     mem_limit: 512m
     restart: unless-stopped
 

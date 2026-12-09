@@ -215,6 +215,11 @@ npm start          # 自动托管 ../web/dist，同源无 CORS
 
 建议用 Caddy/Nginx 反代 8787 并启用 HTTPS（PWA、剪贴板、摄像头都要求安全上下文）。
 
+## 升级到 v0.9.0
+
+从旧版本升级（含数据库自动迁移、Docker 属主变更、手机端重打包）见
+**[`deploy/UPDATE-0.9.0.md`](deploy/UPDATE-0.9.0.md)**。
+
 ## 安全 / 运维说明
 
 - **访问密钥只用于登录**；WebSocket 握手改用一次性 ticket（`POST /api/ws-ticket`，60 秒有效、用后即焚），
