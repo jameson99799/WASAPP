@@ -108,8 +108,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [searchHits, setSearchHits] = useState<Message[]>([]);
   const [searchBusy, setSearchBusy] = useState(false);
   const [highlightId, setHighlightId] = useState<string | null>(null);
-  const [mention, setMention] = useState<{ digits: string } | null>(null);
+  const [mention, setMention] = useState<{ digits: string; start: number } | null>(null);
   const highlightTimer = useRef<number | null>(null);
+  const searchTimer = useRef<number | null>(null);
   const groupPicRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -346,6 +347,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }, [conversation.id, conversation.unread, messages, unreadAnchorId]);
 
   // Pinned message banner (WhatsApp shows the newest pinned message under the header).
+  const pinnedSignature = messages
+    .filter((m) => m.pinned)
+    .map((m) => m.id)
+    .sort()
+    .join(',');
   useEffect(() => {
     let cancelled = false;
     void get<Message[]>(`/conversations/${conversation.id}/pinned`)
@@ -358,11 +364,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
     return () => {
       cancelled = true;
     };
-  }, [conversation.id, messages.length]);
+  }, [conversation.id, messages.length, pinnedSignature]);
 
   useEffect(() => {
     return () => {
       if (highlightTimer.current) window.clearTimeout(highlightTimer.current);
+      if (searchTimer.current) window.clearTimeout(searchTimer.current);
     };
   }, []);
 
@@ -382,11 +389,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
   /** Loads one older page when the list is scrolled to the top. */
   async function loadEarlier() {
     if (!onLoadEarlier || loadingEarlier || !hasMoreEarlier) return;
+    const convId = conversation.id;
     const el = scrollRef.current;
     const before = el ? { height: el.scrollHeight, top: el.scrollTop } : null;
     setLoadingEarlier(true);
     try {
       const res = await onLoadEarlier();
+      // Switched chats while the page was loading: do not touch the new chat.
+      if (activeConvIdRef.current !== convId) return;
       setHasMoreEarlier(res.hasMore && res.added > 0);
       // Keep the reader anchored to the message they were looking at.
       if (el && before) {
@@ -395,7 +405,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         });
       }
     } catch {
-      setHasMoreEarlier(false);
+      if (activeConvIdRef.current === convId) setHasMoreEarlier(false);
     } finally {
       setLoadingEarlier(false);
     }
@@ -415,17 +425,31 @@ export function Chat({ conversation, messages, templates, conversations, setting
       setSearchHits([]);
       return;
     }
+    const convId = conversation.id;
     setSearchBusy(true);
     try {
       const hits = await get<Message[]>(
-        `/conversations/${conversation.id}/search?q=${encodeURIComponent(q)}`,
+        `/conversations/${convId}/search?q=${encodeURIComponent(q)}`,
       );
+      // A slow response from the previous chat must not fill this chat's panel.
+      if (activeConvIdRef.current !== convId) return;
       setSearchHits(Array.isArray(hits) ? hits : []);
     } catch {
-      setSearchHits([]);
+      if (activeConvIdRef.current === convId) setSearchHits([]);
     } finally {
       setSearchBusy(false);
     }
+  }
+
+  /** Debounce typing in the in-chat search box (one short query hits SQLite). */
+  function scheduleChatSearch(value: string) {
+    if (searchTimer.current) window.clearTimeout(searchTimer.current);
+    if (!value.trim()) {
+      setSearchHits([]);
+      setSearchBusy(false);
+      return;
+    }
+    searchTimer.current = window.setTimeout(() => void runChatSearch(value), 300);
   }
 
   /** Tracks a trailing `@digits` so we can suggest group members. */
@@ -433,11 +457,17 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!conversation.isGroup) return;
     const upto = value.slice(0, caret ?? value.length);
     const match = upto.match(/@(\d{0,16})$/);
-    setMention(match ? { digits: match[1] } : null);
+    setMention(match ? { digits: match[1], start: upto.length - match[0].length } : null);
   }
 
   function pickMention(phone: string) {
-    setText((prev) => prev.replace(/@\d*$/, `@${phone} `));
+    setText((prev) => {
+      // Insert at the caret where the @ was typed, not at the end of the text.
+      const start = mention?.start ?? prev.length;
+      const rest = prev.slice(start);
+      const consumed = rest.match(/^@\d*/)?.[0].length ?? 0;
+      return `${prev.slice(0, start)}@${phone} ${rest.slice(consumed)}`;
+    });
     setMention(null);
     requestAnimationFrame(() => taRef.current?.focus());
   }
@@ -881,6 +911,25 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (hotkey && e.key.toUpperCase() === hotkey && /^F\d/.test(e.key.toUpperCase())) {
       e.preventDefault();
       void hotkeyTranslate();
+      return;
+    }
+    if (mention && (e.key === 'Enter' || e.key === 'Tab')) {
+      // Enter with the @-suggestion open picks the first match; otherwise it
+      // would send the half-typed `@123…` and lose the mention.
+      const first = (details?.participants ?? []).find((p) => {
+        const digits = digitsOf(p.number ?? '') || digitsOf(p.waId);
+        if (!digits) return false;
+        return mention.digits ? digits.includes(mention.digits) || p.name.toLowerCase().includes(mention.digits) : true;
+      });
+      if (first) {
+        e.preventDefault();
+        pickMention(digitsOf(first.number ?? '') || digitsOf(first.waId));
+        return;
+      }
+    }
+    if (e.key === 'Escape' && mention) {
+      e.preventDefault();
+      setMention(null);
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -2229,7 +2278,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
             value={searchQuery}
             onChange={(e) => {
               setSearchQuery(e.target.value);
-              void runChatSearch(e.target.value);
+              scheduleChatSearch(e.target.value);
             }}
           />
           {searchBusy && <p className="muted small">搜索中…</p>}

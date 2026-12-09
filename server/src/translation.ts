@@ -543,15 +543,17 @@ export async function transcribeAudio(input: {
       form.append('file', new Blob([new Uint8Array(input.buffer)], { type: input.mimetype || 'audio/ogg' }), input.filename || 'voice.ogg');
       form.append('model', usedModel);
       form.append('response_format', 'json');
-      const res = await withAiSlot(() =>
-        fetch(transcriptionUrl(cfg.url), {
+      const { res, raw } = await withAiSlot(async () => {
+        const response = await fetch(transcriptionUrl(cfg.url), {
           method: 'POST',
           headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
           body: form,
           signal: AbortSignal.timeout(120_000),
-        }),
-      );
-      const raw = await res.text();
+        });
+        // Read the body inside the slot too: a slow upload/download is still an
+        // in-flight request and counts against the provider's concurrency.
+        return { res: response, raw: await response.text() };
+      });
       if (!res.ok) {
         let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
         if (res.status === 404) message = '该接口没有 /audio/transcriptions（不支持 Whisper 语音转文字）';

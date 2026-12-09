@@ -1335,11 +1335,18 @@ export async function sendMediaMessage(
   } catch {
     /* cache is best effort */
   }
-  db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, conv.id);
-  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
-  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
+  db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
+  // The send webhook may have stored the row first (INSERT OR IGNORE then did
+  // nothing). Return that row instead of a null one — the old code crashed with
+  // a 500 on a message that had actually been delivered.
+  const stored = sent.id ? findMessageRow(accountId, sent.id) : undefined;
+  const row = (stored
+    ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
+    : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
+  const finalRow = row ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
+  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(finalRow) });
   broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
-  return messageDto(row);
+  return messageDto(finalRow);
 }
 
 /** Adds/removes a reaction on one message. */
@@ -2473,17 +2480,36 @@ export function searchInConversation(conversationId: string, query: string, limi
 }
 
 /** One page of history before `beforeCreatedAt`, for "load earlier messages". */
-export function listMessagesBefore(conversationId: string, beforeCreatedAt: number, limit = 60) {
+export function listMessagesBefore(conversationId: string, beforeCreatedAt: number, limit = 60, beforeId = '') {
   const db = getDb();
   const cap = Math.min(Math.max(Math.trunc(limit) || 60, 1), 300);
   const before = Number.isFinite(beforeCreatedAt) && beforeCreatedAt > 0 ? beforeCreatedAt : Date.now() + 1;
-  const rows = db
-    .prepare(
-      'SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
-    )
-    .all(conversationId, before, cap) as unknown as MessageRow[];
-  const oldest = rows.length > 0 ? rows[0].created_at : null;
-  return { messages: rows.map(messageDto), hasMore: rows.length === cap, oldestAt: oldest };
+  // `created_at` alone is not unique (several messages can share a millisecond),
+  // so use (created_at, id) as the cursor; otherwise the next page silently
+  // skips every message that shares the boundary timestamp.
+  const sql = beforeId
+    ? `SELECT * FROM (
+         SELECT * FROM messages
+          WHERE conversation_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
+          ORDER BY created_at DESC, id DESC LIMIT ?
+       ) ORDER BY created_at ASC, id ASC`
+    : `SELECT * FROM (
+         SELECT * FROM messages
+          WHERE conversation_id = ? AND created_at < ?
+          ORDER BY created_at DESC, id DESC LIMIT ?
+       ) ORDER BY created_at ASC, id ASC`;
+  const rows = (
+    beforeId
+      ? db.prepare(sql).all(conversationId, before, before, beforeId, cap)
+      : db.prepare(sql).all(conversationId, before, cap)
+  ) as unknown as MessageRow[];
+  const oldest = rows.length > 0 ? rows[0] : null;
+  return {
+    messages: rows.map(messageDto),
+    hasMore: rows.length === cap,
+    oldestAt: oldest?.created_at ?? null,
+    oldestId: oldest?.id ?? null,
+  };
 }
 
 /** Messages flagged as pinned in this conversation (newest first). */
@@ -3157,6 +3183,14 @@ export function resetAllSyncStatuses(): number {
       `UPDATE conversations SET sync_status = NULL, sync_total = 0, sync_fetched = 0, last_synced_at = NULL`,
     )
     .run();
+  // Drop both the in-memory and persisted per-chat jobs, otherwise the UI keeps
+  // showing an old "synced" badge from before the reset.
+  syncJobs.clear();
+  try {
+    db.prepare('DELETE FROM sync_jobs').run();
+  } catch {
+    /* best effort */
+  }
   return Number(result.changes ?? 0);
 }
 
@@ -3515,8 +3549,9 @@ export async function translateConversationMessages(conversationId: string, limi
     .prepare(
       // Only real text. Media rows hold a placeholder like `[图片]`, which is
       // not something to spend tokens on (and comes back as a nonsense
-      // "translation" bubble).
-      "SELECT * FROM messages WHERE conversation_id = ? AND type = 'text' AND text NOT GLOB '\\[*\\]' AND (translation IS NULL OR translation = '') ORDER BY created_at DESC LIMIT ?",
+      // "translation" bubble). LIKE treats brackets literally; the previous
+      // GLOB pattern needed escaping and matched everything.
+      "SELECT * FROM messages WHERE conversation_id = ? AND type = 'text' AND text NOT LIKE '[%]' AND (translation IS NULL OR translation = '') ORDER BY created_at DESC LIMIT ?",
     )
     .all(conversationId, Math.min(Math.max(limit, 1), 500)) as unknown as MessageRow[];
 
@@ -3642,15 +3677,14 @@ export async function sendMessage(
   db.prepare(
     'INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)',
   ).run(id, conv.id, accountId, sent.id ?? null, 'out', 'text', sentText, original, translatedLang, 'sent', at);
-  const stored = sent.id
-    ? (db
-        .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
-        .get(accountId, sent.id) as unknown as MessageRow | undefined)
-    : undefined;
-  const row = stored ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
+  const stored = sent.id ? findMessageRow(accountId, sent.id) : undefined;
+  const row = (stored
+    ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
+    : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
+  const finalRow = row ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
   db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
 
-  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
+  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(finalRow) });
   broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
-  return messageDto(row);
+  return messageDto(finalRow);
 }

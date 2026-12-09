@@ -184,7 +184,19 @@ export async function registerWebhook(
       if (listRes.ok) {
         const data = await readJson(listRes);
         const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.webhooks) ? data.webhooks : [];
-        const found = list.find((item) => String(item?.url ?? '') === url);
+        // Compare origin+path only: our URL carries the (rotating) secret in the
+        // query string, and a strict match would register a second webhook —
+        // i.e. every message delivered twice — whenever the secret changes.
+        const samePath = (a: string, b: string): boolean => {
+          try {
+            const ua = new URL(a);
+            const ub = new URL(b);
+            return `${ua.origin}${ua.pathname}` === `${ub.origin}${ub.pathname}`;
+          } catch {
+            return a === b;
+          }
+        };
+        const found = list.find((item) => samePath(String(item?.url ?? ''), url));
         existingId = String(found?.id ?? '');
       }
     } catch {
@@ -272,7 +284,7 @@ export async function logoutSession(account: ProviderAccount, sessionId: string)
       headers: headers(account),
       signal: AbortSignal.timeout(25_000),
     });
-    if (res.ok || res.status === 404) return;
+    if (res.ok) return;
     await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/stop`, {
       method: 'POST',
       headers: headers(account),
@@ -420,6 +432,23 @@ async function statusRecipients(account: ProviderAccount, sessionId: string): Pr
       .slice(0, 256);
   } catch {
     ids = [];
+  }
+  if (ids.length === 0) {
+    // Some Baileys accounts return an empty address book (contacts sync is
+    // opt-in). Fall back to the chat list, which the engine always holds, or
+    // the status post would fail with "recipients is required".
+    try {
+      const chats = await listChats(account, sessionId, 500);
+      ids = Array.from(
+        new Set(
+          chats
+            .map((chat) => normalizeChatId(String(chat?.id ?? '')))
+            .filter((id) => STATUS_RECIPIENT_RE.test(id)),
+        ),
+      ).slice(0, 256);
+    } catch {
+      /* leave empty and let the gateway answer */
+    }
   }
   if (ids.length > 0) statusRecipientCache.set(sessionId, { at: Date.now(), ids });
   return ids;

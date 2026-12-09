@@ -160,6 +160,7 @@ export function lookupStoredMessageId(sessionId: string, messageId: string): str
     }
     return null;
   } catch {
+    resetDb();
     return null;
   } finally {
     /* the handle is shared and stays open (see resetDb) */
@@ -281,6 +282,7 @@ export function lookupStoredSenders(
     }
     return result;
   } catch {
+    resetDb();
     return result;
   } finally {
     /* the handle is shared and stays open (see resetDb) */
@@ -304,6 +306,7 @@ export function lookupLidPhone(lid: string): string | null {
     lidPhoneCache.set(digits, { value, at: Date.now() });
     return value;
   } catch {
+    resetDb();
     return null;
   } finally {
     /* the handle is shared and stays open (see resetDb) */
@@ -346,6 +349,7 @@ function loadStoredMessage(sessionId: string, messageIds: string[], shortIds: st
     }
     return null;
   } catch {
+    resetDb();
     return null;
   } finally {
     /* the handle is shared and stays open (see resetDb) */

@@ -543,7 +543,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.post('/api/conversations/:id/media', async (req, reply) => {
+  app.post('/api/conversations/:id/media', { bodyLimit: 40 * 1024 * 1024 }, async (req, reply) => {
     try {
       const { id } = req.params as any;
       const dto = conversationDto(id);
@@ -643,8 +643,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   /** One page of older messages, for infinite scroll-up. */
   app.get('/api/conversations/:id/messages/page', async (req) => {
-    const { before, limit } = req.query as any;
-    return listMessagesBefore(String((req.params as any).id), Number(before) || 0, Number(limit) || 60);
+    const { before, beforeId, limit } = req.query as any;
+    return listMessagesBefore(
+      String((req.params as any).id),
+      Number(before) || 0,
+      Number(limit) || 60,
+      String(beforeId ?? ''),
+    );
   });
 
   app.get('/api/conversations/:id/pinned', async (req) =>
@@ -1164,9 +1169,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   }
 
   app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
-    const { accountId } = req.params as any;
+    const { provider: providerName, accountId } = req.params as any;
     const account = accountRow(accountId);
     if (!account) return reply.code(404).send({ error: 'account not found' });
+    // The path names the provider; an account of another type must not accept
+    // deliveries for it (the old code ignored the parameter entirely).
+    if (String(account.provider) !== String(providerName)) {
+      return reply.code(404).send({ error: 'account not found' });
+    }
     // Fail closed: an unauthenticated webhook would let anyone inject messages
     // or rewrite read receipts, so no secret configured = reject everything.
     const expectedSecret = webhookSecret();
@@ -1520,7 +1530,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.post('/api/status/media', async (req, reply) => {
+  app.post('/api/status/media', { bodyLimit: 40 * 1024 * 1024 }, async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
       return await sendStatusMedia(String(b.accountId ?? ''), b.kind === 'video' ? 'video' : b.kind === 'voice' ? 'voice' : 'image', {
@@ -1957,12 +1967,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const accounts = listAccounts();
     // Only available while the demo (mock) account exists. It writes a fake
     // message into the real database, so a production install running with
-    // SEED_DEMO=0 must not expose it.
-    if (!accounts.some((a) => a.provider === 'mock')) {
+    // SEED_DEMO=0 must not expose it — and it may only target the mock account.
+    const mock = accounts.find((a) => a.provider === 'mock');
+    if (!mock) {
       return reply.code(403).send({ error: '演示模式未启用' });
     }
-    const accountId = body.accountId || accounts.find((a) => a.provider === 'mock')?.id || accounts[0]?.id;
-    if (!accountId) return reply.code(400).send({ error: '没有可用账号' });
+    const accountId = mock.id;
     const message = ingest(accountId, {
       waMessageId: `sim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       waChatId: String(body.waChatId ?? '5511987654321@c.us'),
@@ -1996,7 +2006,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.0',
+    version: '0.9.1',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

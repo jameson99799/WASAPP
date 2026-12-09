@@ -108,9 +108,11 @@ export function Login({ onLogin }: { onLogin: () => void }) {
               onChange={(e) => setServer(e.target.value)}
             />
             <span className="field-hint">留空 = 与当前页面同源；填服务器地址后保存在本机</span>
-            <button type="button" className="link-btn" onClick={useDefaultServer}>
-              使用后台默认地址
-            </button>
+            {FALLBACK_SERVER && (
+              <button type="button" className="link-btn" onClick={useDefaultServer}>
+                使用后台默认地址
+              </button>
+            )}
           </label>
         )}
         {error && <div className="form-error">{error}</div>}

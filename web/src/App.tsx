@@ -289,14 +289,7 @@ export default function App() {
     let retry: number | null = null;
     let backoff = 3000;
 
-    const connect = () => {
-      if (closed) return;
-      void wsUrl(token).then((url) => {
-        if (closed) return;
-        socket = new WebSocket(url);
-        attach(socket);
-      });
-      const attach = (socket: WebSocket) => {
+    const attach = (socket: WebSocket) => {
       socket.onopen = () => {
         backoff = 3000;
         // Catch up on everything missed while the socket was down.
@@ -367,6 +360,12 @@ export default function App() {
               );
             }, 4000);
           }
+        } else if (evt.type === 'account.updated') {
+          // session.status / session.disconnected webhooks: keep the account chip
+          // honest without waiting for a full reload.
+          setAccounts((prev) =>
+            prev.map((a) => (a.id === evt.accountId ? { ...a, status: String(evt.status ?? a.status) } : a)),
+          );
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
         }
@@ -377,7 +376,22 @@ export default function App() {
         retry = window.setTimeout(connect, backoff);
         backoff = Math.min(Math.ceil(backoff * 1.6), 30_000);
       };
-      };
+    };
+
+    const connect = () => {
+      if (closed) return;
+      void wsUrl(token)
+        .then((url) => {
+          if (closed) return;
+          socket = new WebSocket(url);
+          attach(socket);
+        })
+        .catch(() => {
+          // A failed ticket request must not stop reconnection entirely.
+          if (closed) return;
+          retry = window.setTimeout(connect, backoff);
+          backoff = Math.min(Math.ceil(backoff * 1.6), 30_000);
+        });
     };
 
     // Keep NAT/proxy timeouts from silently dropping the idle socket.
@@ -502,7 +516,7 @@ export default function App() {
     const first = messagesRef.current[0];
     if (!conv || !first) return { added: 0, hasMore: false };
     const res = await get<{ messages: Message[]; hasMore: boolean }>(
-      `/conversations/${conv.id}/messages/page?before=${first.createdAt}&limit=60`,
+      `/conversations/${conv.id}/messages/page?before=${first.createdAt}&beforeId=${encodeURIComponent(first.id)}&limit=60`,
     );
     if (!res.messages || res.messages.length === 0) return { added: 0, hasMore: false };
     setMessages((prev) => {
@@ -510,6 +524,12 @@ export default function App() {
       for (const m of res.messages) map.set(m.id, m);
       for (const m of prev) map.set(m.id, m);
       const merged = Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      // The operator may have switched chats while this page was in flight;
+      // merging it into the new chat would show chat A's history in chat B.
+      if (activeRef.current?.id !== conv.id) {
+        cacheMessages(conv.id, merged);
+        return prev;
+      }
       cacheMessages(conv.id, merged);
       return merged;
     });

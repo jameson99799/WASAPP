@@ -66,6 +66,7 @@ export interface Message {
   transcript: string | null;
   transcriptTranslation: string | null;
   starred: boolean;
+  pinned?: boolean;
   status: string;
   createdAt: number;
 }
