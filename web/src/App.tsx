@@ -57,6 +57,12 @@ export default function App() {
   });
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  /** Bottom-nav page switch: also closes the full-screen settings overlay. */
+  function switchTab(next: Tab) {
+    setTab(next);
+    setSettingsOpen(false);
+  }
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
@@ -868,26 +874,27 @@ export default function App() {
       </div>
 
       {/* 底部导航放在 shell 外层：手机上进入会话/功能页时 list-pane 会被隐藏，
-          放在里面的导航会一起消失。挂在 .app 根部保证任何页面都看得到。 */}
+          放在里面的导航会一起消失。挂在 .app 根部保证任何页面都看得到，
+          并浮在设置全屏页之上；切换页签时顺带关掉设置页。 */}
       <nav className="bottom-nav" aria-label="底部导航">
-        <button className={tab === 'chats' ? 'on' : ''} onClick={() => setTab('chats')}>
+        <button className={tab === 'chats' && !settingsOpen ? 'on' : ''} onClick={() => switchTab('chats')}>
           <IconChat size={20} />
           <span>会话</span>
           {unreadTotal > 0 && <i className="nav-badge">{unreadTotal > 99 ? '99+' : unreadTotal}</i>}
         </button>
-        <button className={tab === 'templates' ? 'on' : ''} onClick={() => setTab('templates')}>
+        <button className={tab === 'templates' && !settingsOpen ? 'on' : ''} onClick={() => switchTab('templates')}>
           <IconBook size={20} />
           <span>话术</span>
         </button>
-        <button className={tab === 'contacts' ? 'on' : ''} onClick={() => setTab('contacts')}>
+        <button className={tab === 'contacts' && !settingsOpen ? 'on' : ''} onClick={() => switchTab('contacts')}>
           <IconContact size={20} />
           <span>联系人</span>
         </button>
-        <button className={tab === 'features' ? 'on' : ''} onClick={() => setTab('features')}>
+        <button className={tab === 'features' && !settingsOpen ? 'on' : ''} onClick={() => switchTab('features')}>
           <IconSpark size={20} />
           <span>功能</span>
         </button>
-        <button onClick={() => setSettingsOpen(true)}>
+        <button className={settingsOpen ? 'on' : ''} onClick={() => setSettingsOpen((open) => !open)}>
           <IconSettings size={20} />
           <span>设置</span>
         </button>

@@ -576,8 +576,10 @@ ul { margin: 0; padding: 0; list-style: none; }
 @media (max-width: 899px) { .pane-resizer { display: none; } }
 
 /* ------------------------------------------------------------- 底部导航 --- */
-/* 挂在 .app 根部（shell 之下），手机上任何页面都可见。 */
+/* 挂在 .app 根部（shell 之下），手机上任何页面都可见——包括设置全屏页（z 60）之上。 */
 .bottom-nav {
+  position: relative;
+  z-index: 70;
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   border-top: 1px solid var(--wa-border);
@@ -1642,6 +1644,10 @@ select.input {
   flex-direction: column;
   gap: 14px;
 }
+/* 手机上底部导航悬浮在设置页之上，滚动内容要给它留出空间。 */
+@media (max-width: 899px) {
+  .settings-body { padding-bottom: calc(58px + var(--safe-b) + 16px); }
+}
 .settings-card {
   padding: 14px;
   border-radius: 10px;
@@ -1719,6 +1725,32 @@ select.input {
 }
 .sync-bar { flex: 1; height: 4px; border-radius: 2px; background: rgba(134, 150, 160, 0.25); overflow: hidden; }
 .sync-bar > i { display: block; height: 100%; background: var(--wa-green); transition: width 0.3s; }
+
+/* ------------------------------------------------ 同步页（设置 → 同步） --- */
+/* 全局卡片：进度条 + 百分比，操作按钮排成响应式网格，窄屏不再挤成一行。 */
+.sync-progress-row { display: flex; align-items: center; gap: 10px; }
+.sync-progress-pct { flex: none; min-width: 38px; text-align: right; font-size: 12px; color: var(--wa-text-2); font-variant-numeric: tabular-nums; }
+.sync-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.sync-actions .btn-mini { height: 34px; padding: 0 10px; font-size: 13px; white-space: nowrap; }
+/* 单个会话进度：紧凑列表行（头像 + 名字 + 状态 + 按钮 + 细进度条）。 */
+.sync-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--wa-panel);
+  box-shadow: 0 1px 2px rgba(11, 20, 26, 0.06);
+}
+.sync-item-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.sync-item-head .avatar { flex: none; }
+.sync-item-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sync-item-name { font-weight: 600; font-size: 13.5px; color: var(--wa-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge-soft.ok { background: var(--wa-green-soft); color: var(--wa-green-dark); }
 .notice {
   padding: 10px 12px;
   border-radius: 8px;

@@ -750,21 +750,35 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                     {globalSync?.running ? `${globalSync.completed ?? 0}/${globalSync.total ?? '…'}` : '空闲'}
                   </span>
                 </div>
-                <div className="card-actions">
-                  <button className="btn-mini" disabled={globalSync?.running} onClick={startGlobalSync}>
-                    同步全部未完成
-                  </button>
-                  <button className="btn-mini" disabled={globalSync?.running} onClick={resetAndResync}>
-                    重置并全部重同步
-                  </button>
-                  <button className="btn-mini" onClick={dedupeNow}>
-                    合并重复会话
-                  </button>
+              </div>
+              <div className="sync-progress-row">
+                <div className="sync-bar">
+                  <i
+                    style={{
+                      width: `${globalSync?.total ? Math.min(100, Math.round(((globalSync.completed ?? 0) / globalSync.total) * 100)) : globalSync?.running ? 5 : 100}%`,
+                    }}
+                  />
                 </div>
+                <span className="sync-progress-pct">
+                  {globalSync?.running
+                    ? `${Math.min(100, Math.round(((globalSync.completed ?? 0) / (globalSync.total || 1)) * 100))}%`
+                    : '100%'}
+                </span>
               </div>
               {globalSync?.running && (
-                <div className="kv"><span>当前</span><code>{globalSync.currentName ?? '准备中…'}</code></div>
+                <p className="field-hint">正在同步：{globalSync.currentName ?? '准备中…'}</p>
               )}
+              <div className="sync-actions">
+                <button className="btn-mini" disabled={globalSync?.running} onClick={startGlobalSync}>
+                  同步全部未完成
+                </button>
+                <button className="btn-mini" disabled={globalSync?.running} onClick={resetAndResync}>
+                  重置并全部重同步
+                </button>
+                <button className="btn-mini" onClick={dedupeNow}>
+                  合并重复会话
+                </button>
+              </div>
               <div className="kv">
                 <span>获取对话数量</span>
                 <input
@@ -776,21 +790,14 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   onChange={(e) => updatePrefs({ chatSyncLimit: Number(e.target.value) || 500 })}
                 />
               </div>
-              <p className="field-hint">WhatsApp 有几百个对话时调到 1000，然后点「重置并全部重同步」。</p>
-              <div className="sync-bar">
-                <i
-                  style={{
-                    width: `${globalSync?.total ? Math.min(100, Math.round(((globalSync.completed ?? 0) / globalSync.total) * 100)) : globalSync?.running ? 5 : 100}%`,
-                  }}
-                />
-              </div>
-              <p className="field-hint">已完成的会话会自动跳过；新会话收到消息后自动同步。</p>
+              <p className="field-hint">WhatsApp 有几百个对话时调到 1000，然后点「重置并全部重同步」。已完成的会话会自动跳过；新会话收到消息后自动同步。</p>
             </div>
 
             <div className="section-head">
               <h4>单个会话进度</h4>
+              <span className="badge-soft">{syncItems.length}</span>
             </div>
-            <p className="muted">
+            <p className="field-hint">
               每个会话点「同步全部」会分页拉取全部历史消息，遇到 OpenWA 限流会自动放慢；完成后显示「已完成」。
             </p>
             {syncItems.length === 0 && <p className="muted">还没有会话</p>}
@@ -810,13 +817,13 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                       ? '同步失败'
                       : '未同步';
               return (
-                <div className="settings-card" key={c.id}>
-                  <div className="card-head">
-                    <div className="card-title">
-                      <Avatar name={c.contact.name} size={28} src={c.contact.avatar} />
-                      <strong>{c.contact.name}</strong>
-                      <span className="badge-soft">{text}</span>
-                    </div>
+                <div className="sync-item" key={c.id}>
+                  <div className="sync-item-head">
+                    <Avatar name={c.contact.name} size={34} src={c.contact.avatar} />
+                    <span className="sync-item-main">
+                      <span className="sync-item-name">{c.contact.name}</span>
+                      <span className={`badge-soft ${c.syncStatus === 'complete' ? 'ok' : ''}`}>{text}</span>
+                    </span>
                     <button
                       className="btn-mini"
                       disabled={c.syncStatus === 'running' || syncBusy === c.id}
