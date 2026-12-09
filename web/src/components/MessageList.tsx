@@ -1,6 +1,7 @@
-import { Fragment, memo } from 'react';
+import { Fragment, memo, useEffect, useState } from 'react';
 import type { Message, GroupParticipant } from '../types';
 import { digitsOf, formatMentions, senderTitle } from '../contact';
+import { get } from '../api';
 import { WhatsAppText } from './format';
 import { Avatar, IconCheck, IconChecks, timeOf } from './ui';
 import { MediaInline } from './MediaInline';
@@ -36,20 +37,48 @@ function parseContactCard(text: string): { name: string; phone: string } {
   };
 }
 
+const contactAvatarCache = new Map<string, string | null>();
+
 function ContactCard({
   text,
+  accountId,
   onStart,
   onSave,
 }: {
   text: string;
+  accountId: string;
   onStart: (name: string, phone: string) => void;
   onSave: (name: string, phone: string) => void;
 }) {
   const { name, phone } = parseContactCard(text);
+  const digits = phone.replace(/\D/g, '');
+  const jid = digits ? `${digits}@c.us` : '';
+  const [avatar, setAvatar] = useState<string | null>(contactAvatarCache.get(jid) ?? null);
+  useEffect(() => {
+    if (!jid || !accountId || contactAvatarCache.has(jid)) {
+      setAvatar(contactAvatarCache.get(jid) ?? null);
+      return;
+    }
+    let cancelled = false;
+    void get<{ url: string | null }>(
+      `/contacts/avatar?accountId=${encodeURIComponent(accountId)}&jid=${encodeURIComponent(jid)}`,
+    )
+      .then((res) => {
+        contactAvatarCache.set(jid, res?.url ?? null);
+        if (!cancelled) setAvatar(res?.url ?? null);
+      })
+      .catch(() => {
+        contactAvatarCache.set(jid, null);
+        if (!cancelled) setAvatar(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId, jid]);
   return (
     <div className="contact-card">
       <div className="contact-card-main">
-        <span className="contact-card-avatar" aria-hidden="true">👤</span>
+        <Avatar name={name} size={42} src={avatar} />
         <span className="contact-card-info">
           <strong>{name}</strong>
           <span>{phone || '无号码'}</span>
@@ -106,6 +135,7 @@ function Ticks({ status, onClick }: { status: string; onClick?: () => void }) {
 
 interface Props {
   messages: Message[];
+  accountId: string;
   isGroup: boolean;
   participants: GroupParticipant[];
   senderPhones: Record<string, string>;
@@ -137,6 +167,7 @@ const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
 interface RowProps {
   message: Message;
+  accountId: string;
   previous: Message | undefined;
   /** Same sender and direction as the message above: WhatsApp drops the tail
    *  and tightens the gap instead of repeating the bubble pointer. */
@@ -169,6 +200,7 @@ interface RowProps {
  */
 const MessageRow = memo(function MessageRow({
   message: m,
+  accountId,
   previous,
   grouped,
   isGroup,
@@ -264,7 +296,7 @@ const MessageRow = memo(function MessageRow({
             <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
           )}
           {m.type === 'contact' ? (
-            <ContactCard text={m.text} onStart={onStartChat} onSave={onSaveContact} />
+            <ContactCard text={m.text} accountId={accountId} onStart={onStartChat} onSave={onSaveContact} />
           ) : (
             showText && (
               <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
@@ -366,6 +398,7 @@ const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'voice', 'ptt', 'sticker
 
 function MessageListImpl({
   messages,
+  accountId,
   isGroup,
   participants,
   senderPhones,
@@ -414,6 +447,7 @@ function MessageListImpl({
             <MessageRow
               key={m.id}
               message={m}
+              accountId={accountId}
               previous={previous}
               grouped={grouped}
               highlighted={highlightId === m.id}

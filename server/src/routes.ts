@@ -62,6 +62,7 @@ import {
   forwardMessageById,
   getConversationDetails,
   getConversationLabels,
+  getContactAvatar,
   getConversationPresence,
   getChannels,
   getChannelMessages,
@@ -1585,6 +1586,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.get('/api/contacts/avatar', async (req, reply) => {
+    try {
+      const url = await getContactAvatar(
+        String((req.query as any).accountId ?? ''),
+        String((req.query as any).jid ?? ''),
+      );
+      return { url: url ?? null };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.get('/api/channels', async (req) => getChannels(String((req.query as any).accountId ?? '')));
   app.post('/api/channels', async (req, reply) => {
     try {
@@ -2085,7 +2098,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.8',
+    version: '0.9.9',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

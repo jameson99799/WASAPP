@@ -114,6 +114,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [mention, setMention] = useState<{ digits: string; start: number } | null>(null);
   const highlightTimer = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
+  /** Draft text + translated preview survives switching chats (and reloads). */
+  const draftConvRef = useRef(conversation.id);
+  const draftLoadedRef = useRef(false);
   const groupPicRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -212,11 +215,33 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }, [conversation.id]);
 
   useEffect(() => {
+    if (!draftLoadedRef.current) return;
+    const key = `wa_draft:${draftConvRef.current}`;
+    try {
+      if (!text && !preview) localStorage.removeItem(key);
+      else localStorage.setItem(key, JSON.stringify({ text, preview }));
+    } catch {
+      /* storage may be unavailable */
+    }
+  }, [text, preview]);
+
+  useEffect(() => {
     // Switching conversations must close and clear every transient state:
     // leftover Sheets would happily submit the previous chat's form data
     // (contact profile, vote, template…) into the newly opened conversation.
-    setText('');
-    setPreview(null);
+    // The typed draft (and its translation preview) is the exception: it is
+    // restored per conversation instead of being silently lost.
+    draftConvRef.current = conversation.id;
+    let saved: { text?: string; preview?: string | null } | null = null;
+    try {
+      const raw = localStorage.getItem(`wa_draft:${conversation.id}`);
+      if (raw) saved = JSON.parse(raw);
+    } catch {
+      saved = null;
+    }
+    setText(typeof saved?.text === 'string' ? saved.text : '');
+    setPreview(typeof saved?.preview === 'string' ? saved.preview : null);
+    draftLoadedRef.current = true;
     setError('');
     setReplyTo(null);
     setReactFor(null);
@@ -1582,6 +1607,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         )}
         <MessageList
           messages={messages}
+          accountId={conversation.accountId}
           isGroup={conversation.isGroup}
           participants={participants}
           senderPhones={details?.senderPhones ?? {}}

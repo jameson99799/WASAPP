@@ -543,11 +543,11 @@ function canonicalChatId(accountId: string, input: string): string {
 }
 
 /** Picks the newest row for a WhatsApp id, tolerating the short/long id forms. */
-function findMessageRow(accountId: string, waMessageId: string): { id: string; conversation_id: string; created_at: number } | undefined {
+function findMessageRow(accountId: string, waMessageId: string): { id: string; conversation_id: string; created_at: number; type: string } | undefined {
   const db = getDb();
   const exact = db
-    .prepare('SELECT id, conversation_id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
-    .get(accountId, waMessageId) as { id: string; conversation_id: string; created_at: number } | undefined;
+    .prepare('SELECT id, conversation_id, created_at, type FROM messages WHERE account_id = ? AND wa_message_id = ?')
+    .get(accountId, waMessageId) as { id: string; conversation_id: string; created_at: number; type: string } | undefined;
   if (exact) return exact;
   // OpenWA/WhatsApp deliver the same message under `true_<chat>_<hash>` on one
   // engine and bare `<hash>` on another (and older rows kept their original
@@ -556,10 +556,10 @@ function findMessageRow(accountId: string, waMessageId: string): { id: string; c
   if (short.length < 5) return undefined;
   return db
     .prepare(
-      "SELECT id, conversation_id, created_at FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1",
+      "SELECT id, conversation_id, created_at, type FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1",
     )
     .get(accountId, `%${short.replace(/[\\%_]/g, (ch) => `\\${ch}`)}`) as
-    | { id: string; conversation_id: string; created_at: number }
+    | { id: string; conversation_id: string; created_at: number; type: string }
     | undefined;
 }
 
@@ -569,6 +569,21 @@ function isTranslatable(text: string, type?: string): boolean {
   const body = String(text ?? '').trim();
   if (!body) return false;
   return t === 'text' && !/^\[[^\]]{1,12}\]$/.test(body);
+}
+
+/** OpenWA sometimes tags generic files as voice notes; trust MIME/filename. */
+function normalizedEventType(event: IncomingEvent): string {
+  let type = event.type ?? 'text';
+  const audioExtension = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
+  if (
+    (type === 'audio' || type === 'voice' || type === 'ptt') &&
+    ((event.mimetype && !/^audio\//i.test(event.mimetype)) ||
+      (event.filename && !audioExtension.test(event.filename)))
+  ) {
+    type = 'document';
+  }
+  if (type === 'text' && /BEGIN:VCARD/i.test(String(event.text ?? ''))) type = 'contact';
+  return type;
 }
 
 export function ingest(
@@ -607,6 +622,13 @@ export function ingest(
           broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
         }
       }
+      // A re-delivery can correct a row that an older parse stored as audio.
+      const incomingType = normalizedEventType(event);
+      if ((incomingType === 'document' || incomingType === 'contact') && dup.type !== incomingType) {
+        db.prepare('UPDATE messages SET type = ?, text = ? WHERE id = ?').run(incomingType, event.text, dup.id);
+        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(dup.id) as unknown as MessageRow;
+        broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
+      }
       return null;
     }
   }
@@ -636,18 +658,7 @@ export function ingest(
 
   const id = uid('m');
   const direction = event.fromMe ? 'out' : 'in';
-  let eventType = event.type ?? 'text';
-  // OpenWA sometimes tags generic files as voice notes; trust the mimetype or
-  // the filename extension. (XLSX/ZIP have no audio MIME and must stay documents.)
-  const audioExtension = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
-  if (
-    (eventType === 'audio' || eventType === 'voice' || eventType === 'ptt') &&
-    ((event.mimetype && !/^audio\//i.test(event.mimetype)) ||
-      (event.filename && !audioExtension.test(event.filename)))
-  ) {
-    eventType = 'document';
-  }
-  if (eventType === 'text' && /BEGIN:VCARD/i.test(String(event.text ?? ''))) eventType = 'contact';
+  const eventType = normalizedEventType(event);
   // Inbound rows are not ack-tracked: "delivered" is an outbound receipt state
   // and made the chat paint a delivery tick under the customer's own message.
   const initialStatus = direction === 'out' ? 'sent' : 'received';
@@ -1348,31 +1359,59 @@ export async function sendMediaMessage(
     file.filename ?? null,
     file.mimetype ?? null,
   );
-  // Keep our own copy: outgoing media must load instantly even if OpenWA cannot serve it later.
+  // The send webhook may have stored the row first (INSERT OR IGNORE then did
+  // nothing). Return that row instead of a null one — the old code crashed with
+  // a 500 on a message that had actually been delivered.
+  const stored = sent.id ? findMessageRow(accountId, sent.id) : undefined;
+  let row = (stored
+    ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
+    : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
+  if (!row) row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow | undefined;
+  if (!row) throw new Error('消息已发送，但本地记录写入失败');
+  // The webhook row can carry OpenWA's wrong classification (an XLSX arriving as
+  // "voice"). We know what we sent, so normalise it back before it is shown.
+  if (
+    row.type !== kind ||
+    (file.filename && row.filename !== file.filename) ||
+    (file.mimetype && row.mimetype !== file.mimetype)
+  ) {
+    db.prepare('UPDATE messages SET type = ?, text = ?, filename = COALESCE(?, filename), mimetype = COALESCE(?, mimetype) WHERE id = ?').run(
+      kind,
+      text,
+      file.filename ?? null,
+      file.mimetype ?? null,
+      row.id,
+    );
+    row = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as unknown as MessageRow;
+  }
+  // Keep our own copy: outgoing media must load instantly even if OpenWA cannot
+  // serve it later. Key it by the row that actually exists, so a webhook-first
+  // row still finds the cached bytes.
   try {
     const cacheDir = path.join(config.dataDir, 'media-cache');
     if (!existsSync(cacheDir)) mkdirSync(cacheDir, { recursive: true });
-    const cacheKey = id.replace(/[^A-Za-z0-9_-]/g, '_');
+    const cacheKey = row.id.replace(/[^A-Za-z0-9_-]/g, '_');
     writeFileSync(path.join(cacheDir, `${cacheKey}.bin`), file.buffer);
     writeFileSync(
       path.join(cacheDir, `${cacheKey}.json`),
       JSON.stringify({ contentType: file.mimetype || 'application/octet-stream', at: Date.now() }),
     );
+    if (row.id !== id) {
+      // The optimistic row id may have been referenced by the client briefly.
+      try {
+        unlinkSync(path.join(cacheDir, `${id.replace(/[^A-Za-z0-9_-]/g, '_')}.bin`));
+        unlinkSync(path.join(cacheDir, `${id.replace(/[^A-Za-z0-9_-]/g, '_')}.json`));
+      } catch {
+        /* nothing cached under the temporary id */
+      }
+    }
   } catch {
     /* cache is best effort */
   }
   db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
-  // The send webhook may have stored the row first (INSERT OR IGNORE then did
-  // nothing). Return that row instead of a null one — the old code crashed with
-  // a 500 on a message that had actually been delivered.
-  const stored = sent.id ? findMessageRow(accountId, sent.id) : undefined;
-  const row = (stored
-    ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
-    : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
-  const finalRow = row ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
-  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(finalRow) });
+  broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
   broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
-  return messageDto(finalRow);
+  return messageDto(row);
 }
 
 /** Adds/removes a reaction on one message. */
@@ -1630,6 +1669,23 @@ export async function starMessageById(messageId: string, star: boolean) {
 }
 
 /** Sends a typing/recording/paused presence indicator. */
+/** Profile picture URL for one contact JID (used by shared contact cards). */
+export async function getContactAvatar(accountId: string, jid: string): Promise<string | null> {
+  const account = accountRow(accountId);
+  if (!account || account.provider !== 'openwa') return null;
+  const pa = toProviderAccount(account);
+  const sessionId = String(pa.config.sessionId ?? '');
+  if (!sessionId) return null;
+  const id = String(jid ?? '').trim();
+  if (!id) return null;
+  const { getProfilePictures, normalizeChatId } = await import('./providers/openwa.js');
+  const normalized = normalizeChatId(id);
+  const pictures = await getProfilePictures(pa, sessionId, [normalized]).catch(
+    () => ({}) as Record<string, string | null>,
+  );
+  return pictures[normalized] ?? null;
+}
+
 export async function sendTyping(conversationId: string, state: 'typing' | 'recording' | 'paused') {
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as
