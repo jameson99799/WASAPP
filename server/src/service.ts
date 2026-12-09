@@ -2895,8 +2895,11 @@ export async function getConversationPresence(conversationId: string) {
   const raw = await provider.getPresence?.(pa, conv.wa_chat_id);
   if (!raw) return null;
   const participants = Array.isArray(raw.participants) ? raw.participants : [];
-  const first = participants[0] ?? raw;
-  const state = String(first.state ?? raw.state ?? 'unavailable');
+  // In a group the typing member is rarely the first entry; prefer whoever is
+  // actually composing/recording so the indicator is not lost.
+  const active = participants.find((p: any) => /typing|composing|recording/i.test(String(p?.state ?? '')));
+  const first = active ?? participants[0] ?? raw;
+  const state = String(first.state ?? raw.state ?? 'unavailable').toLowerCase();
   const lastSeenRaw = first.lastSeen ?? raw.lastSeen;
   const lastSeen = lastSeenRaw ? (Number(lastSeenRaw) < 1e12 ? Number(lastSeenRaw) * 1000 : Number(lastSeenRaw)) : null;
   return {

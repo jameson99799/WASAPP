@@ -192,6 +192,11 @@ export function Chat({ conversation, messages, templates, conversations, setting
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
+    // OpenWA ties a presence subscription to the live socket: it is dropped on
+    // any reconnect, so re-issue it periodically and whenever the app returns
+    // to the foreground instead of only once when the chat opens.
+    const subscribe = () =>
+      void post(`/conversations/${conversation.id}/presence/subscribe`).catch(() => {});
     const load = async () => {
       try {
         const value = await get<any>(`/conversations/${conversation.id}/presence`);
@@ -200,12 +205,23 @@ export function Chat({ conversation, messages, templates, conversations, setting
         /* presence is best effort */
       }
     };
-    void post(`/conversations/${conversation.id}/presence/subscribe`).catch(() => {});
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        subscribe();
+        void load();
+      }
+    };
+    subscribe();
     void load();
-    timer = window.setInterval(load, 30_000);
+    timer = window.setInterval(() => {
+      subscribe();
+      void load();
+    }, 30_000);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
       if (timer) window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [conversation.id]);
 
@@ -1088,6 +1104,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const regionClock = region ? localTime(region.tz) : '';
   const participants: GroupParticipant[] = details?.participants ?? [];
   const presenceText = (() => {
+    // The live presence.update websocket event is authoritative; the polled
+    // snapshot can be up to 30s stale and used to stick as "正在输入…".
+    if (typing && !conversation.isGroup) return '正在输入…';
     if (!presence) return '';
     if (conversation.isGroup) {
       return presence.groupOnlineCount ? `${presence.groupOnlineCount} 人在线` : '';
@@ -1227,7 +1246,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </button>
       </header>
 
-      {typing && !text.trim() && Date.now() - lastOwnTypingAt.current > 2500 && (
+      {typing && Date.now() - lastOwnTypingAt.current > 1200 && (
         <div className="typing-indicator">{conversation.contact.name} 正在输入…</div>
       )}
 

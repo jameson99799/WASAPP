@@ -1124,29 +1124,38 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (payload?.event === 'presence.update') {
       const data = payload.data ?? {};
-      // OpenWA echoes the session's OWN composing state back (an artifact of
-      // our typing POSTs) — that must never surface as "客户正在输入".
-      if (data.fromMe || data.self || data.isFromMe) return { ok: true };
-      const state = String(data.state ?? data.presence ?? '').toLowerCase();
-      // 'available' / 'unavailable' are presence, not typing.
-      if (!/typing|composing|paused/.test(state)) return { ok: true };
+      // OpenWA sends { chatId, participants: [{ id, state, lastSeen? }], groupOnlineCount? }.
+      // Older builds used top-level state/presence; support both, but the
+      // participants array is the real contract (the old code read data.state,
+      // so no typing event ever matched and the indicator never appeared).
+      const participants = Array.isArray(data.participants) ? data.participants : [];
+      const active = participants.find((p: any) => /typing|composing|recording/.test(String(p?.state ?? '').toLowerCase()));
+      const chosen: any = active ?? participants[0] ?? null;
+      const state = String(chosen?.state ?? data.state ?? data.presence ?? '').toLowerCase();
+      // 'available' / 'unavailable' are just online status, not typing.
+      if (!/typing|composing|paused|recording/.test(state)) return { ok: true };
       const raw = String(data.chatId ?? data.id ?? '');
-      const chatId = raw.replace(/@s\.whatsapp\.net$/i, '@c.us');
+      if (!raw) return { ok: true };
+      // Phone reports arrive as <number>:<device>@s.whatsapp.net; store ids use @c.us.
+      const chatId = raw
+        .replace(/:\d+@/, '@')
+        .replace(/@s\.whatsapp\.net$/i, '@c.us');
+      const bare = chatId.replace(/@.*$/, '');
       const db = getDb();
       const conv =
         (db.prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?').get(accountId, chatId) as any) ||
         (db
           .prepare(
-            'SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND ct.wa_id = ?',
+            'SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND (ct.wa_id = ? OR ct.lid = ?)',
           )
-          .get(accountId, chatId.replace(/@.*$/, '')) as any);
+          .get(accountId, bare, bare) as any);
       if (conv) {
         broadcast({
           type: 'presence',
           conversationId: conv.id,
           state,
-          participantId: data.participantId ?? data.participant ?? null,
-          lastSeen: data.lastSeen ?? null,
+          participantId: chosen?.id ?? data.participantId ?? data.participant ?? null,
+          lastSeen: chosen?.lastSeen ?? data.lastSeen ?? null,
           groupOnlineCount: data.groupOnlineCount ?? null,
         });
       }
@@ -1823,7 +1832,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.8.2',
+    version: '0.8.3',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

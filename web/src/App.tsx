@@ -351,7 +351,7 @@ export default function App() {
           const state = String(evt.state ?? '').toLowerCase();
           if (state === 'paused' || state === 'available' || state === 'unavailable') {
             setTyping(null);
-          } else if (/typing|composing/.test(state)) {
+          } else if (/typing|composing|recording/.test(state)) {
             const current = { conversationId: String(evt.conversationId), at: Date.now() };
             setTyping(current);
             window.setTimeout(() => {
