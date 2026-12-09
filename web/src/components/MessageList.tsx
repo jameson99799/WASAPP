@@ -156,6 +156,13 @@ const MessageRow = memo(function MessageRow({
     (ids.map((id) => senderAvatars?.[id]).find(Boolean) as string | undefined) ||
     null;
   const senderTitleText = senderTitle({ ...m, senderPhone: phone ?? null }, participants);
+  const isMedia = m.type !== 'text' && MEDIA_TYPES.has(m.type);
+  const mediaReady = isMedia && Boolean(m.waMessageId);
+  const placeholderText = /^\[[^\]]{1,12}\]$/.test(String(m.text ?? '').trim());
+  // Media rows used to show their storage placeholder ("[图片]", "[语音]") above
+  // the actual attachment, and that short line also collapsed the bubble so the
+  // image rendered tiny. Show text only when it is a real caption.
+  const showText = m.type === 'text' || !mediaReady || (m.type !== 'document' && !placeholderText);
 
   return (
     <>
@@ -164,7 +171,7 @@ const MessageRow = memo(function MessageRow({
         className={`msg-row ${m.direction}${grouped ? ' grouped' : ''}${highlighted ? ' highlighted' : ''}`}
         data-mid={m.id}
       >
-        <div className="bubble">
+        <div className={`bubble${mediaReady ? ` has-media type-${m.type}` : ''}`}>
           {isGroup && m.direction === 'in' && (
             <button
               className="sender-line"
@@ -181,7 +188,9 @@ const MessageRow = memo(function MessageRow({
               <span>{senderTitleText}</span>
             </button>
           )}
-          <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
+          {showText && (
+            <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
+          )}
           {m.type !== 'text' && MEDIA_TYPES.has(m.type) && m.waMessageId && (
             <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
           )}

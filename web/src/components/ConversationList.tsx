@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useEffect } from 'react';
 import type { Account, Conversation, ContactListItem } from '../types';
+import { humanizeMessageText } from '../messageText';
 import { countryClock } from '../timezone';
 import { contactTitle } from '../contact';
 import {
@@ -175,7 +176,7 @@ export function ConversationList(props: Props) {
 
         {visible.map((c) => {
           const last = c.lastMessage;
-          const preview = last ? last.translation || last.text : '暂无消息';
+          const preview = last ? humanizeMessageText(last.translation || last.text) : '暂无消息';
           const isOut = last?.direction === 'out';
           const clock = c.isGroup ? null : countryClock(c.contact.waId, c.contact.name);
           return (

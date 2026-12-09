@@ -12,6 +12,7 @@ import { Features } from './components/Features';
 import { Contacts } from './components/Contacts';
 import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
+import { humanizeMessageText } from './messageText';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
@@ -327,7 +328,7 @@ export default function App() {
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
-            notify(conv?.contact.name ?? '新消息', msg.translation || msg.text);
+            notify(conv?.contact.name ?? '新消息', humanizeMessageText(msg.translation || msg.text));
           }
           debouncedRefreshList();
         } else if (evt.type === 'conversation.updated') {

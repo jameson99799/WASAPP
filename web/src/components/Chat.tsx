@@ -5,6 +5,7 @@ import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
 import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
 import { saveMedia } from '../mediaSave';
+import { humanizeMessageText } from '../messageText';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob } from './MediaInline';
@@ -114,7 +115,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const groupPicRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const lastScrollConvRef = useRef<string>('');
+  /**
+   * "Follow the newest message" mode. It stays on while the reader is at the
+   * bottom (including while images/videos finish loading and change the list
+   * height) and turns off as soon as they scroll up into history.
+   */
+  const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const typingSentRef = useRef(false);
   const lastHotkeyAt = useRef(0);
@@ -155,24 +164,48 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!el || messages.length === 0) return;
     if (lastScrollConvRef.current !== conversation.id) {
       // Opening a chat: jump straight to the newest message, no animated scroll.
+      stickToBottomRef.current = true;
       el.scrollTop = el.scrollHeight;
+      // A second pass after the browser has laid out media placeholders; the
+      // content observer also keeps following while images load.
+      requestAnimationFrame(() => {
+        if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+      });
       lastScrollConvRef.current = conversation.id;
       return;
     }
     // New messages while reading history must not yank the operator away from
-    // the old messages — the ResizeObserver below already follows the bottom
-    // when we're near it.
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-    if (nearBottom) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    // the old messages.
+    if (stickToBottomRef.current) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [messages.length, conversation.id]);
+
+  function scrollToLatest(behavior: ScrollBehavior = 'smooth') {
+    stickToBottomRef.current = true;
+    const el = scrollRef.current;
+    if (!el) return;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight, behavior }));
+    });
+  }
+
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    lastScrollTopRef.current = 0;
+    lastScrollConvRef.current = '';
+  }, [conversation.id]);
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    // Observe the *content*, not the scroll container: an image or video that
+    // finishes loading grows the content but not the container box, which is
+    // exactly why opening a chat used to land above the newest message.
     const observer = new ResizeObserver(() => {
-      if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) el.scrollTop = el.scrollHeight;
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (stickToBottomRef.current || distance < 140) el.scrollTop = el.scrollHeight;
     });
-    observer.observe(el);
+    observer.observe(content);
     return () => observer.disconnect();
   }, [conversation.id]);
 
@@ -375,6 +408,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
 
   /** Scrolls the message list to a specific bubble and flashes it. */
   function jumpToMessage(id: string) {
+    stickToBottomRef.current = false;
     const el = scrollRef.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`);
     if (!el) {
       onToast('err', '这条消息不在当前已加载的范围内');
@@ -415,8 +449,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const top = el.scrollTop;
+    // Only a real upward gesture leaves "follow newest": a programmatic smooth
+    // scroll to the bottom also starts far from the bottom, and must not turn
+    // following off halfway.
+    if (top < lastScrollTopRef.current - 2 && distance > 160) stickToBottomRef.current = false;
+    lastScrollTopRef.current = top;
+    if (distance < 80) stickToBottomRef.current = true;
     setShowJump(distance > 400);
-    if (el.scrollTop < 120) void loadEarlier();
+    if (top < 120) void loadEarlier();
   }
 
   async function runChatSearch(query: string) {
@@ -842,6 +883,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
     // Optimistic: the bubble appears instantly; the gateway round trip (~1s)
     // swaps it for the real row instead of delaying the feedback.
     onSent(buildOptimistic(tempId, sentText));
+    scrollToLatest();
     setText('');
     setPreview(null);
     setReplyTo(null);
@@ -947,6 +989,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
     const target = draftTarget();
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     onSent(buildOptimistic(tempId, sentText, { translation: original, translatedLang: target }));
+    scrollToLatest();
     setText('');
     setPreview(null);
     setReplyTo(null);
@@ -1021,6 +1064,18 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setMediaView(null);
   }
 
+  useEffect(() => {
+    if (!mediaView) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMediaView(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mediaView]);
+
   async function saveView() {
     if (!mediaView) return;
     try {
@@ -1093,6 +1148,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
       }
       setAttachOpen(false);
       await onRefreshMessages();
+      scrollToLatest('auto');
       onToast('ok', '已发送');
     } catch (e: any) {
       onToast('err', e.message);
@@ -1435,7 +1491,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <IconPin size={15} />
           <span className="pin-banner-text">
             <small>置顶消息</small>
-            {pinnedMessages[0].text.slice(0, 120)}
+            {humanizeMessageText(pinnedMessages[0].text).slice(0, 120)}
           </span>
           <span
             className="pin-banner-close"
@@ -1477,6 +1533,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
       )}
 
       <div className="messages" ref={scrollRef} onScroll={onMessagesScroll}>
+        <div className="messages-content" ref={contentRef}>
         {loadingEarlier && (
           <div className="load-earlier done">
             <span className="spinner" /> 正在加载更早消息…
@@ -1510,15 +1567,13 @@ export function Chat({ conversation, messages, templates, conversations, setting
             className="jump-bottom"
             aria-label="跳到最新消息"
             title="跳到最新消息"
-            onClick={() => {
-              const el = scrollRef.current;
-              if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-            }}
+            onClick={() => scrollToLatest('smooth')}
           >
             ↓
             {conversation.unread > 0 && <i className="jump-badge">{conversation.unread > 99 ? '99+' : conversation.unread}</i>}
           </button>
         )}
+        </div>
       </div>
 
       <footer className="composer">
@@ -1526,7 +1581,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <div className="preview-bar reply-bar">
             <div className="preview-text">
               <span className="trans-tag">回复</span>
-              <span>{replyTo.text.slice(0, 90)}</span>
+              <span>{humanizeMessageText(replyTo.text).slice(0, 90)}</span>
             </div>
             <button className="icon-btn" onClick={() => setReplyTo(null)} aria-label="取消回复">
               <IconX size={16} />
@@ -2477,33 +2532,35 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </div>
       </Sheet>
 
-      <Sheet open={!!mediaView} title={mediaView?.name || '媒体'} onClose={closeMedia} tall>
-        {mediaView && (
-          <div className="media-view">
-            {mediaView.type.startsWith('image/') ? (
-              <img className="media-preview" src={mediaView.url} alt={mediaView.name} />
-            ) : mediaView.type.startsWith('video/') ? (
-              <video className="media-preview" src={mediaView.url} controls />
-            ) : mediaView.type.startsWith('audio/') ? (
-              <audio className="media-preview" src={mediaView.url} controls />
-            ) : (
-              <div className="file-preview">
-                <span className="file-icon">📄</span>
-                <span>{mediaView.name}</span>
-              </div>
-            )}
-            <button className="btn btn-primary btn-block" onClick={saveView}>
-              {mediaView.type.startsWith('image/')
-                ? '保存图片'
-                : mediaView.type.startsWith('video/')
-                  ? '保存视频'
-                  : mediaView.type.startsWith('audio/')
-                    ? '保存语音'
-                    : '保存文件'}
+      {mediaView && (
+        <div className="media-viewer" role="dialog" aria-modal="true" aria-label={mediaView.name || '媒体'}>
+          <div className="media-viewer-bar">
+            <button className="media-viewer-close" onClick={closeMedia} aria-label="关闭">
+              ✕
+            </button>
+            <span className="media-viewer-title">{mediaView.name}</span>
+            <button className="media-viewer-save" onClick={() => void saveView()}>
+              保存
             </button>
           </div>
-        )}
-      </Sheet>
+          <div className="media-viewer-body" onClick={closeMedia}>
+            <div className="media-viewer-stage" onClick={(e) => e.stopPropagation()}>
+              {mediaView.type.startsWith('image/') ? (
+                <img src={mediaView.url} alt={mediaView.name} />
+              ) : mediaView.type.startsWith('video/') ? (
+                <video src={mediaView.url} controls playsInline autoPlay />
+              ) : mediaView.type.startsWith('audio/') ? (
+                <div className="media-viewer-audio">
+                  <div className="media-viewer-file">🎧 {mediaView.name}</div>
+                  <audio src={mediaView.url} controls autoPlay />
+                </div>
+              ) : (
+                <div className="media-viewer-file">📄 {mediaView.name}</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
