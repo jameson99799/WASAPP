@@ -1532,7 +1532,17 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </div>
       )}
 
-      <div className="messages" ref={scrollRef} onScroll={onMessagesScroll}>
+      <div
+        className="messages"
+        ref={scrollRef}
+        onScroll={onMessagesScroll}
+        onWheel={(e) => {
+          if (e.deltaY < 0) stickToBottomRef.current = false;
+        }}
+        onTouchMove={() => {
+          stickToBottomRef.current = false;
+        }}
+      >
         <div className="messages-content" ref={contentRef}>
         {loadingEarlier && (
           <div className="load-earlier done">

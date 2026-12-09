@@ -64,6 +64,7 @@ export interface MessageRow {
   transcript_translation: string | null;
   starred: number;
   pinned?: number;
+  forwarded?: number;
   wa_chat_id: string | null;
   status: string;
   created_at: number;
@@ -111,6 +112,8 @@ export interface IncomingEvent {
   mimetype?: string;
   /** OpenWA reports message.revoked for deletes; also flagged on stored rows. */
   revoked?: boolean;
+  /** WhatsApp marks forwarded copies with isForwarded / forwardingScore. */
+  forwarded?: boolean;
 }
 
 export interface ConnectResult {

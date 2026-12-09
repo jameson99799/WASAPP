@@ -188,11 +188,16 @@ const MessageRow = memo(function MessageRow({
               <span>{senderTitleText}</span>
             </button>
           )}
-          {showText && (
-            <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
+          {m.forwarded && (
+            <div className="forwarded-tag">
+              <span aria-hidden="true">↪</span> 已转发
+            </div>
           )}
           {m.type !== 'text' && MEDIA_TYPES.has(m.type) && m.waMessageId && (
             <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
+          )}
+          {showText && (
+            <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
           )}
           {(m.type === 'audio' || m.type === 'voice') && (
             <div className="voice-box">

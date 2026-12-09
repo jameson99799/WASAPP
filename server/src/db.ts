@@ -50,9 +50,9 @@ CREATE TABLE IF NOT EXISTS messages (
   sender_id TEXT,
   status TEXT NOT NULL DEFAULT 'sent',
   created_at INTEGER NOT NULL,
-  raw TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
+  raw TEXT,
+  forwarded INTEGER NOT NULL DEFAULT 0
+);CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_wa ON messages(account_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_contact ON conversations(contact_id);
 CREATE TABLE IF NOT EXISTS ai_configs (
@@ -195,6 +195,7 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'sender_phone', 'TEXT');
   add('messages', 'mentions_json', 'TEXT');
   add('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+  add('messages', 'forwarded', 'INTEGER NOT NULL DEFAULT 0');
 
   // Indexes on columns added above must be created *after* the ALTER TABLEs,
   // otherwise a fresh database fails with "no such column".

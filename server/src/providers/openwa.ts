@@ -1683,6 +1683,11 @@ export const openWaProvider: WhatsAppProvider = {
         : Array.isArray(message?.mentionedIds)
           ? message.mentionedIds.map((id: unknown) => String(id))
           : undefined,
+      forwarded: Boolean(
+        message?.isForwarded ??
+          data?.isForwarded ??
+          Number(message?.forwardingScore ?? data?.forwardingScore ?? 0) > 0,
+      ),
     };
   },
 };

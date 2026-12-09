@@ -724,7 +724,10 @@ ul { margin: 0; padding: 0; list-style: none; }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  scroll-behavior: smooth;
+  /* Programmatic scrollTop assignments must be instant; explicit
+   * scrollTo({behavior:'smooth'}) is used for “new message” only. CSS smooth
+   * here turned every resize/observer correction into a long animation. */
+  scroll-behavior: auto;
   overscroll-behavior: contain;
 }
 .messages-content {
@@ -733,6 +736,9 @@ ul { margin: 0; padding: 0; list-style: none; }
   gap: 2px;
   min-height: 100%;
   justify-content: flex-end;
+  /* A flex item defaults to shrink-to-container; without this the 50-row
+   * content box stayed one screen tall, so there was nothing to wheel-scroll. */
+  flex: none;
 }
 @media (max-width: 899px) { .messages { padding: 10px 8px 6px; } }
 
@@ -922,7 +928,22 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .media-inline-host { position: relative; width: 100%; }
 /* Media bubbles must not collapse to the width of a placeholder caption. */
-.bubble.has-media { min-width: min(300px, 100%); }
+.bubble.has-media { min-width: min(300px, 100%); padding: 3px; }
+.bubble.has-media .forwarded-tag { padding: 3px 4px 0; }
+.bubble.has-media .bubble-text { padding: 4px 4px 0; }
+.bubble.has-media .bubble-trans { padding: 4px 4px 0; }
+.bubble.has-media .bubble-meta { padding: 0 3px 1px; }
+.bubble.has-media .media-inline-host { margin-top: 0; }
+.forwarded-tag {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  color: var(--wa-text-2);
+  font-style: italic;
+}
+.forwarded-tag span { font-style: normal; }
 .bubble.type-audio,
 .bubble.type-voice,
 .bubble.type-ptt { min-width: min(280px, 100%); }
@@ -1992,8 +2013,9 @@ select.input {
  * 估算高度，滚动条长度才不会来回跳。
  */
 .msg-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 44px;
+  /* No content-visibility here: it made off-screen rows measure 0px and broke
+   * both mouse-wheel history scrolling and the initial jump to the newest. */
+  content-visibility: visible;
 }
 
 /* ===================================================== 尺寸统一 / 移动端精简 ==== */

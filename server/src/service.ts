@@ -419,6 +419,7 @@ export function messageDto(row: MessageRow) {
     transcriptTranslation: row.transcript_translation,
     starred: Boolean(row.starred),
     pinned: Boolean(row.pinned),
+    forwarded: Boolean(row.forwarded),
     status: row.status,
     createdAt: row.created_at,
   };
@@ -639,7 +640,7 @@ export function ingest(
   // and made the chat paint a delivery tick under the customer's own message.
   const initialStatus = direction === 'out' ? 'sent' : 'received';
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype, forwarded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
     id,
     conv.id,
@@ -660,6 +661,7 @@ export function ingest(
     null,
     event.filename ?? null,
     event.mimetype ?? null,
+    event.forwarded ? 1 : 0,
   );
 
   if (direction === 'in') {
@@ -1230,6 +1232,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
           filename: m?.filename ? String(m.filename) : undefined,
           mimetype: m?.mimetype ? String(m.mimetype) : undefined,
           revoked: Boolean(m?.revoked ?? m?.isRevoked),
+          forwarded: Boolean(m?.isForwarded ?? Number(m?.forwardingScore ?? 0) > 0),
         },
         { silent: true, translate: false },
       );
@@ -1580,8 +1583,8 @@ export async function forwardMessageById(messageId: string, targetConversationId
   const id = uid('m');
   const at = Date.now();
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-  ).run(id, target.id, target.account_id, sent.id ?? null, 'out', m.type, m.text, null, null, null, null, 'sent', at, null, m.filename ?? null, m.mimetype ?? null);
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw, filename, mimetype, forwarded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(id, target.id, target.account_id, sent.id ?? null, 'out', m.type, m.text, null, null, null, null, 'sent', at, null, m.filename ?? null, m.mimetype ?? null, 1);
   db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, target.id);
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
   broadcast({ type: 'message.new', conversationId: target.id, message: messageDto(row) });
