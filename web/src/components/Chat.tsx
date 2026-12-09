@@ -49,8 +49,11 @@ interface SyncJobInfo {
 export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
-  /** Message translations are shown only after "translate" in this visit. */
-  const [showTranslations, setShowTranslations] = useState(false);
+  /**
+   * Message translations are visible only for messages the operator asked to
+   * translate during this visit — one message each, not the whole chat.
+   */
+  const [shownTranslations, setShownTranslations] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
   const [action, setAction] = useState<'sync' | 'translateAll' | null>(null);
   const [translating, setTranslating] = useState<string[]>([]);
@@ -245,7 +248,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
     setText(typeof saved?.text === 'string' ? saved.text : '');
     setPreview(null);
-    setShowTranslations(false);
+    // Translations are visit-scoped: coming back to a chat must show the
+    // originals again until the operator asks to translate a message.
+    setShownTranslations(new Set());
+    // A viewer left open from the previous chat would otherwise keep showing
+    // that chat's media on top of the new conversation.
+    setMediaView(null);
     draftLoadedRef.current = true;
     setError('');
     setReplyTo(null);
@@ -1349,7 +1357,6 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function translateAll() {
-    setShowTranslations(true);
     if (action) return;
     setAction('translateAll');
     onToast('ok', '正在翻译本会话…');
@@ -1359,6 +1366,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
         { limit: 200 },
       );
       await onRefreshMessages();
+      // "Translate the conversation" means every message in it, not one by one.
+      setShownTranslations((prev) => {
+        const next = new Set(prev);
+        for (const m of messages) next.add(m.id);
+        return next;
+      });
       onToast(r.failed ? 'err' : 'ok', `翻译完成：${r.translated} 条${r.failed ? `，失败 ${r.failed} 条` : ''}`);
     } catch (e: any) {
       onToast('err', e.message);
@@ -1367,8 +1380,21 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
+  /** Shows one message's translation (fetching it when missing); toggles off. */
+  function toggleTranslation(messageId: string, force = false) {
+    setShownTranslations((prev) => {
+      const next = new Set(prev);
+      if (!force && next.has(messageId)) {
+        next.delete(messageId);
+        return next;
+      }
+      next.add(messageId);
+      return next;
+    });
+  }
+
   async function translateOne(messageId: string, force = false) {
-    setShowTranslations(true);
+    toggleTranslation(messageId, force);
     if (translating.includes(messageId)) return;
     setTranslating((prev) => [...prev, messageId]);
     try {
@@ -1377,9 +1403,20 @@ export function Chat({ conversation, messages, templates, conversations, setting
       if (force) onToast('ok', '已重新翻译');
     } catch (e: any) {
       onToast('err', e.message);
+      // Nothing to show if the request failed — hide the placeholder again.
+      toggleTranslation(messageId, force);
     } finally {
       setTranslating((prev) => prev.filter((id) => id !== messageId));
     }
+  }
+
+  /**
+   * Voice bubbles carry their translation inside the transcription. "译" on a
+   * voice message reveals it (transcribing first when there is nothing yet).
+   */
+  function showVoiceTranslation(m: Message) {
+    toggleTranslation(m.id, true);
+    if (!m.transcriptTranslation) void transcribe(m);
   }
 
   async function openContact() {
@@ -1643,6 +1680,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onOpenMedia={openMedia}
           onTranscribe={transcribe}
           onTranslate={translateOne}
+          onVoiceTranslate={showVoiceTranslation}
           onReact={react}
           onReply={(m) => setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text })}
           onMenu={(m) => setMenuMsg(m)}
@@ -1650,7 +1688,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onForward={(m) => setForwardMsg(m)}
           onStartChat={(name, phone) => void startChatFromCard(name, phone)}
           onSaveContact={(name, phone) => void saveContactFromCard(name, phone)}
-          showTranslations={showTranslations}
+          shownTranslations={shownTranslations}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
         />

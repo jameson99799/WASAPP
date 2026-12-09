@@ -240,52 +240,64 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   // OpenWA/Baileys sometimes labels documents as voice notes. When the actual
   // bytes say otherwise, trust the bytes and fall back to the file card.
   const audioMislabel = wantedAudio && media ? !/^audio\//i.test(media.type) : false;
-  if (media) {
-    if (wantedImage) {
-      body = (
-        <div className="media-image-wrap">
-          <img className="media-inline" src={media.url} alt={message.text || '图片'} loading="lazy" />
-          <button className="media-image-open" onClick={onOpen} title="点击放大" aria-label="放大图片" />
-        </div>
-      );
-    } else if (wantedVideo) {
-      body = (
-        <div className="media-inline-wrap">
-          <video className="media-inline" src={media.url} controls playsInline preload="metadata" />
-          <button className="media-inline-open" onClick={onOpen}>全屏</button>
-        </div>
-      );
-    } else if (audioMislabel) {
-      body = <FileCard message={message} error={error} onOpen={onOpen} />;
-    } else {
-      body = <audio className="media-audio" src={media.url} controls preload="metadata" />;
-    }
-  } else if (loading) {
-    body = (
-      <div className="media-inline-loading">
-        <span className="spinner small" />
-        <span>{wantedVideo ? '加载视频…' : wantedAudio ? '加载语音…' : '加载图片…'}</span>
+  // Documents never fetch a blob here, but openMedia() does — its blob sits in
+  // the shared cache keyed by message id. Rendering by "media is present"
+  // turned every clicked document into an <audio> after revisiting the chat,
+  // so the element kind is decided by the message type first, always.
+  const pending = wantedVideo
+    ? '加载视频…'
+    : wantedAudio
+      ? '加载语音…'
+      : '加载图片…';
+  if (wantedImage) {
+    body = media ? (
+      <div className="media-image-wrap">
+        <img className="media-inline" src={media.url} alt={message.text || '图片'} loading="lazy" />
+        <button className="media-image-open" onClick={onOpen} title="点击放大" aria-label="放大图片" />
       </div>
-    );
-  } else if (auto && !visible) {
-    body = <span className="media-pending" />;
-  } else if (!wantedImage && !wantedVideo && !wantedAudio) {
-    // Document: show the real file card (name + extension) instead of a generic button.
-    body = <FileCard message={message} error={error} onOpen={onOpen} />;
-  } else {
-    body = (
-      <button
-        className={`media-btn ${error ? 'media-btn-error' : ''}`}
-        onClick={onOpen}
-        title={error || undefined}
-      >
-        {wantedAudio
-          ? error ? '语音不可用，点击重试' : '播放语音'
-          : wantedImage
-            ? error ? '图片不可用，点击重试' : '查看 / 下载图片'
-            : error ? '视频不可用，点击重试' : '查看 / 下载视频'}
+    ) : loading ? (
+      <div className="media-inline-loading"><span className="spinner small" /><span>{pending}</span></div>
+    ) : auto && !visible ? (
+      <span className="media-pending" />
+    ) : (
+      <button className={`media-btn ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || undefined}>
+        {error ? '图片不可用，点击重试' : '查看 / 下载图片'}
       </button>
     );
+  } else if (wantedVideo) {
+    body = media ? (
+      <div className="media-inline-wrap">
+        <video className="media-inline" src={media.url} controls playsInline preload="metadata" />
+        <button className="media-inline-open" onClick={onOpen}>全屏</button>
+      </div>
+    ) : loading ? (
+      <div className="media-inline-loading"><span className="spinner small" /><span>{pending}</span></div>
+    ) : auto && !visible ? (
+      <span className="media-pending" />
+    ) : (
+      <button className={`media-btn ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || undefined}>
+        {error ? '视频不可用，点击重试' : '查看 / 下载视频'}
+      </button>
+    );
+  } else if (wantedAudio) {
+    body = media && !audioMislabel ? (
+      <audio className="media-audio" src={media.url} controls preload="metadata" />
+    ) : media && audioMislabel ? (
+      // The bytes are a document (gateway mislabel) — show the file card.
+      <FileCard message={message} error={error} onOpen={onOpen} />
+    ) : loading ? (
+      <div className="media-inline-loading"><span className="spinner small" /><span>{pending}</span></div>
+    ) : auto && !visible ? (
+      <span className="media-pending" />
+    ) : (
+      <button className={`media-btn ${error ? 'media-btn-error' : ''}`} onClick={onOpen} title={error || undefined}>
+        {error ? '语音不可用，点击重试' : '播放语音'}
+      </button>
+    );
+  } else {
+    // Documents always render as a file card, whether or not a blob is
+    // already cached for this message by an earlier "open" click.
+    body = <FileCard message={message} error={error} onOpen={onOpen} />;
   }
 
   return (

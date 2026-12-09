@@ -157,8 +157,10 @@ interface Props {
   onForward: (message: Message) => void;
   onStartChat: (name: string, phone: string) => void;
   onSaveContact: (name: string, phone: string) => void;
-  /** Translations are only visible after the user asks to translate this visit. */
-  showTranslations: boolean;
+  /** Translations are visible only for messages asked to translate this visit. */
+  shownTranslations: Set<string>;
+  /** "译" on a voice bubble reveals its transcript translation. */
+  onVoiceTranslate: (message: Message) => void;
   /** First message that was unread when the chat was opened (WhatsApp divider). */
   unreadAnchorId?: string | null;
   /** Message to flash after "jump to message" from search / pinned banner. */
@@ -166,6 +168,10 @@ interface Props {
 }
 
 const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+function isAudioType(type: string): boolean {
+  return type === 'audio' || type === 'voice' || type === 'ptt';
+}
 
 interface RowProps {
   message: Message;
@@ -194,7 +200,8 @@ interface RowProps {
   onForward: Props['onForward'];
   onStartChat: Props['onStartChat'];
   onSaveContact: Props['onSaveContact'];
-  showTranslations: boolean;
+  shownTranslations: Set<string>;
+  onVoiceTranslate: Props['onVoiceTranslate'];
 }
 
 /**
@@ -226,7 +233,8 @@ const MessageRow = memo(function MessageRow({
   onForward,
   onStartChat,
   onSaveContact,
-  showTranslations,
+  shownTranslations,
+  onVoiceTranslate,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -306,12 +314,12 @@ const MessageRow = memo(function MessageRow({
               <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
             )
           )}
-          {(m.type === 'audio' || m.type === 'voice') && (
+          {(m.type === 'audio' || m.type === 'voice' || m.type === 'ptt') && (
             <div className="voice-box">
               {m.transcript ? (
                 <>
                   <div className="voice-transcript">{m.transcript}</div>
-                  {m.transcriptTranslation && (
+                  {shownTranslations.has(m.id) && m.transcriptTranslation && (
                     <>
                       <button
                         className="trans-divider"
@@ -333,7 +341,7 @@ const MessageRow = memo(function MessageRow({
               )}
             </div>
           )}
-          {showTranslations && m.translation && m.direction === 'in' && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
+          {shownTranslations.has(m.id) && m.translation && m.direction === 'in' && !isAudioType(m.type) && (
             <button
               className="trans-divider"
               title="点击重新翻译（忽略缓存）"
@@ -341,7 +349,7 @@ const MessageRow = memo(function MessageRow({
               onClick={() => onTranslate(m.id, true)}
             />
           )}
-          {showTranslations && m.translation && m.type !== 'audio' && m.type !== 'voice' && m.type !== 'ptt' && (
+          {shownTranslations.has(m.id) && m.translation && !isAudioType(m.type) && (
             <div className="bubble-trans">
               <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
               <span><WhatsAppText text={m.translation} /></span>
@@ -349,7 +357,19 @@ const MessageRow = memo(function MessageRow({
           )}
           {m.reaction && <div className="bubble-reaction">{m.reaction}</div>}
           <div className="bubble-meta">
-            {(!m.translation || !showTranslations) && (
+            {/* Voice bubbles translate through "语音转文字"; "译" reveals it. */}
+            {isAudioType(m.type) ? (
+              m.transcriptTranslation &&
+              !shownTranslations.has(m.id) && (
+                <button
+                  className="msg-trans"
+                  title="显示语音翻译"
+                  onClick={() => onVoiceTranslate(m)}
+                >
+                  译
+                </button>
+              )
+            ) : (
               <button
                 className="msg-trans"
                 title="翻译这条消息"
@@ -424,7 +444,8 @@ function MessageListImpl({
   onForward,
   onStartChat,
   onSaveContact,
-  showTranslations,
+  shownTranslations,
+  onVoiceTranslate,
   unreadAnchorId,
   highlightId,
 }: Props) {
@@ -475,7 +496,8 @@ function MessageListImpl({
             onForward={onForward}
             onStartChat={onStartChat}
             onSaveContact={onSaveContact}
-            showTranslations={showTranslations}
+            shownTranslations={shownTranslations}
+            onVoiceTranslate={onVoiceTranslate}
             />
           </Fragment>
         );
