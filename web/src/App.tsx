@@ -263,14 +263,20 @@ export default function App() {
       setSearchResults([]);
       return;
     }
+    let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        setSearchResults(await get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`));
+        const results = await get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`);
+        // A slower response for an older query must not replace newer results.
+        if (!cancelled) setSearchResults(results);
       } catch {
-        setSearchResults([]);
+        if (!cancelled) setSearchResults([]);
       }
     }, 400);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [query]);
 
   // Realtime channel
@@ -319,7 +325,7 @@ export default function App() {
               cacheMessages(evt.conversationId, [...cached, msg]);
             }
           }
-          if (evt.type === 'message.new' && document.hidden) {
+          if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
             notify(conv?.contact.name ?? '新消息', msg.translation || msg.text);
           }
@@ -472,8 +478,11 @@ export default function App() {
 
   function onDiscardMessage(tempId: string) {
     setMessages((prev) => {
+      // Cache the list under the temp bubble's own conversation: the operator may
+      // have switched chats while the send was failing.
+      const temp = prev.find((m) => m.id === tempId);
       const next = prev.filter((m) => m.id !== tempId);
-      const convId = activeRef.current?.id;
+      const convId = temp?.conversationId ?? activeRef.current?.id;
       if (convId) cacheMessages(convId, next);
       return next;
     });

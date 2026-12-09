@@ -34,6 +34,32 @@ function schedule<T>(task: () => Promise<T>): Promise<T> {
 
 const MAX_CACHE_ENTRIES = 40;
 
+// URLs currently rendered by a mounted <MediaInline>. Evicting from the LRU must
+// not revoke one of these: the bubble would go blank while the user is looking
+// at it. The last component to unmount releases (and then revokes) the URL.
+const liveUrls = new Map<string, number>();
+
+function retainMediaUrl(url: string) {
+  liveUrls.set(url, (liveUrls.get(url) ?? 0) + 1);
+}
+
+function releaseMediaUrl(url: string) {
+  const next = (liveUrls.get(url) ?? 0) - 1;
+  if (next > 0) {
+    liveUrls.set(url, next);
+    return;
+  }
+  liveUrls.delete(url);
+  let stillCached = false;
+  for (const entry of cache.values()) {
+    if (entry.url === url) {
+      stillCached = true;
+      break;
+    }
+  }
+  if (!stillCached) URL.revokeObjectURL(url);
+}
+
 // Insertion-ordered LRU: re-inserting on hit moves the entry to the end, so
 // evicting from the front drops the least recently used blobs.
 function cachePut(messageId: string, entry: { url: string; type: string }) {
@@ -43,7 +69,8 @@ function cachePut(messageId: string, entry: { url: string; type: string }) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
     const evicted = cache.get(oldest);
-    if (evicted) URL.revokeObjectURL(evicted.url);
+    // Only free blobs that no mounted bubble is showing anymore.
+    if (evicted && !liveUrls.has(evicted.url)) URL.revokeObjectURL(evicted.url);
     cache.delete(oldest);
   }
 }
@@ -162,6 +189,14 @@ export function MediaInline({ message, auto, onOpen }: Props) {
       .finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [message.id, auto, visible]);
+
+  // Hold the blob URL for as long as this bubble renders it.
+  useEffect(() => {
+    const url = media?.url;
+    if (!url) return;
+    retainMediaUrl(url);
+    return () => releaseMediaUrl(url);
+  }, [media?.url]);
 
   let body: ReactNode;
   // OpenWA/Baileys sometimes labels documents as voice notes. When the actual

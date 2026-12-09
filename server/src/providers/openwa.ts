@@ -388,7 +388,7 @@ export const openWaProvider: WhatsAppProvider = {
     });
     const data = await readJson(res);
     if (!res.ok) throw new Error(`OpenWA 回复失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
-    return { id: String(data.id ?? data.messageId ?? '') || undefined };
+    return { id: String(data.id ?? data.messageId ?? data.key?.id ?? '') || undefined };
   },
 
   async react(account: ProviderAccount, chatId: string, messageId: string, emoji: string) {
@@ -1363,7 +1363,15 @@ export const openWaProvider: WhatsAppProvider = {
 
     const data = payload?.data ?? payload ?? {};
     const message = data.message ?? data.msg ?? data ?? {};
-    const waMessageId = String(message?.id?._serialized ?? message?.id ?? data?.id ?? '') || undefined;
+    const waMessageId =
+      String(
+        message?.id?._serialized ??
+          message?.key?.id ??
+          (typeof message?.id === 'string' ? message.id : '') ??
+          data?.key?.id ??
+          data?.id ??
+          '',
+      ) || undefined;
 
     // Deletion notices: OpenWA surfaces them as message.revoked (or a revoked
     // flag on a re-delivered payload). There is no text to show — just mark it.
@@ -1404,10 +1412,19 @@ export const openWaProvider: WhatsAppProvider = {
     if (!text) return null;
 
     const rawChat =
-      message?.chatId ?? data?.chatId ?? message?.from ?? data?.from ?? message?.remoteJid ?? '';
+      message?.chatId ??
+      message?.key?.remoteJid ??
+      data?.chatId ??
+      data?.key?.remoteJid ??
+      message?.from ??
+      data?.from ??
+      message?.remoteJid ??
+      '';
     if (!rawChat) return null;
 
-    const isGroup = Boolean(message?.isGroup ?? data?.isGroup ?? /@g\.us$/i.test(String(rawChat)));
+    const isGroup = Boolean(
+      message?.isGroup ?? data?.isGroup ?? /@g\.us$/i.test(String(rawChat ?? message?.key?.remoteJid ?? '')),
+    );
 
     return {
       waMessageId,
@@ -1422,7 +1439,7 @@ export const openWaProvider: WhatsAppProvider = {
       type,
       filename,
       mimetype,
-      fromMe: Boolean(message?.fromMe ?? data?.fromMe ?? false),
+      fromMe: Boolean(message?.fromMe ?? message?.key?.fromMe ?? data?.fromMe ?? data?.key?.fromMe ?? false),
       timestamp: toMillis(message?.timestamp ?? data?.timestamp),
       isGroup,
       senderName: isGroup ? data?.chatName ?? message?.chatName ?? undefined : undefined,

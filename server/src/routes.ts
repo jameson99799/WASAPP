@@ -135,8 +135,21 @@ import { listConfigs, listModels, streamTranslateText, testConfig, translateText
 import type { AiConfigRow, TemplateRow } from './types.js';
 import { config } from './config.js';
 
+const ERROR_STATUS: Record<string, number> = {
+  NO_AI_CONFIG: 409,
+  AI_CONFIG_INCOMPLETE: 409,
+  NOT_FOUND: 404,
+  EMPTY_TEXT: 400,
+};
+
 function fail(reply: FastifyReply, error: any) {
-  return reply.code(error?.code === 'NO_AI_CONFIG' ? 409 : 400).send({
+  const code = String(error?.code ?? '');
+  // An upstream AI/ASR failure must not leak its own 401/403 to the client:
+  // the web app treats 401 as "session expired" and would log the user out.
+  const status = code.startsWith('AI_') || code.startsWith('ASR_')
+    ? (ERROR_STATUS[code] ?? 502)
+    : (ERROR_STATUS[code] ?? 400);
+  return reply.code(status).send({
     error: error?.message ?? String(error),
     code: error?.code,
   });
@@ -561,7 +574,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       getDb().prepare('UPDATE contacts SET language = ? WHERE id = ?').run(body.language, conv.contact_id);
     }
     if (typeof body.name === 'string' && body.name.trim()) {
-      getDb().prepare('UPDATE contacts SET name = ? WHERE id = ?').run(body.name.trim(), conv.contact_id);
+      // A name typed by the operator is a saved contact: without this flag the
+      // UI keeps showing the raw phone number instead of the name.
+      getDb().prepare('UPDATE contacts SET name = ?, is_my_contact = 1 WHERE id = ?').run(body.name.trim(), conv.contact_id);
     }
     if (typeof body.note === 'string') {
       getDb().prepare('UPDATE contacts SET note = ? WHERE id = ?').run(body.note, conv.contact_id);
@@ -895,11 +910,40 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       }
     }
     try {
-      const res = await fetch(raw, {
-        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*,*/*' },
-        signal: AbortSignal.timeout(20_000),
-      });
+      // Follow at most a few redirects, re-validating every hop: `fetch` would
+      // otherwise happily follow a 302 into an internal address (SSRF).
+      let current = target;
+      let res: Response | null = null;
+      for (let hop = 0; hop < 4; hop += 1) {
+        const hopHost = current.hostname.toLowerCase();
+        const hopAllowed =
+          /(^|\.)whatsapp\.net$/i.test(hopHost) ||
+          /(^|\.)whatsapp\.com$/i.test(hopHost) ||
+          /(^|\.)fbcdn\.net$/i.test(hopHost) ||
+          hopHost === 'graph.facebook.com' ||
+          hopHost === 'lookaside.fbsbx.com';
+        if (!/^https?:$/i.test(current.protocol) || !hopAllowed) {
+          return reply.code(403).send({ error: 'host not allowed' });
+        }
+        res = await fetch(current, {
+          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*,*/*' },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(20_000),
+        });
+        const location = res.headers.get('location');
+        if (res.status >= 300 && res.status < 400 && location) {
+          try {
+            current = new URL(location, current);
+          } catch {
+            return reply.code(404).send({ error: 'avatar unavailable' });
+          }
+          continue;
+        }
+        break;
+      }
+      if (!res) return reply.code(404).send({ error: 'avatar unavailable' });
       if (!res.ok) return reply.code(404).send({ error: 'avatar unavailable' });
+      if (res.status >= 300 && res.status < 400) return reply.code(404).send({ error: 'avatar unavailable' });
       const bytes = Buffer.from(await res.arrayBuffer());
       if (bytes.length > 6 * 1024 * 1024) return reply.code(413).send({ error: 'avatar too large' });
       const contentType = res.headers.get('content-type') || 'image/jpeg';
@@ -1779,7 +1823,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.8.1',
+    version: '0.8.2',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

@@ -55,8 +55,6 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_wa ON messages(account_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_contact ON conversations(contact_id);
-CREATE INDEX IF NOT EXISTS idx_contacts_lid ON contacts(account_id, lid);
-CREATE INDEX IF NOT EXISTS idx_messages_account_chat ON messages(account_id, wa_chat_id, created_at);
 CREATE TABLE IF NOT EXISTS ai_configs (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -144,6 +142,17 @@ function migrate(db: DatabaseSync): void {
   add('contacts', 'lid', 'TEXT');
   add('messages', 'sender_phone', 'TEXT');
   add('messages', 'mentions_json', 'TEXT');
+
+  // Indexes on columns added above must be created *after* the ALTER TABLEs,
+  // otherwise a fresh database fails with "no such column".
+  try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_contacts_lid ON contacts(account_id, lid)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_messages_account_chat ON messages(account_id, wa_chat_id, created_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_messages_account_created ON messages(account_id, created_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_conversations_account_last ON conversations(account_id, last_message_at)');
+  } catch {
+    /* index creation is best effort */
+  }
 }
 
 function seedIfEmpty(db: DatabaseSync): void {

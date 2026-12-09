@@ -177,15 +177,29 @@ export function ensureConversation(
   }
 
   const waId = waChatId.replace(/@.*$/, '');
-  const contactId = uid('ct');
   const now = Date.now();
-  db.prepare('INSERT INTO contacts (id, account_id, wa_id, name, language, avatar) VALUES (?,?,?,?,?,NULL)').run(
-    contactId,
-    accountId,
-    waId,
-    contactName || waId,
-    'en',
-  );
+  // A directory sync can already have created this contact without a
+  // conversation; reusing it avoids a UNIQUE(account_id, wa_id) violation
+  // that used to drop the first inbound message.
+  const existingContact = db
+    .prepare('SELECT * FROM contacts WHERE account_id = ? AND wa_id = ?')
+    .get(accountId, waId) as unknown as ContactRow | undefined;
+  let contactId: string;
+  if (existingContact) {
+    contactId = existingContact.id;
+    if (contactName && (!existingContact.name || existingContact.name === waId)) {
+      db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(contactName, contactId);
+    }
+  } else {
+    contactId = uid('ct');
+    db.prepare(
+      'INSERT OR IGNORE INTO contacts (id, account_id, wa_id, name, language, avatar) VALUES (?,?,?,?,?,NULL)',
+    ).run(contactId, accountId, waId, contactName || waId, 'en');
+    const stored = db
+      .prepare('SELECT id FROM contacts WHERE account_id = ? AND wa_id = ?')
+      .get(accountId, waId) as { id: string } | undefined;
+    if (stored) contactId = stored.id;
+  }
   const convId = uid('conv');
   db.prepare(
     'INSERT INTO conversations (id, account_id, contact_id, wa_chat_id, target_lang, unread, pinned, is_group, last_message_at) VALUES (?,?,?,?,?,0,0,?,?)',
@@ -603,7 +617,8 @@ export function ingest(
     !opts.silent &&
     direction === 'in' &&
     /audio|voice/i.test(eventType) &&
-    getSetting('auto_translate_inbound', '1') === '1' &&
+    // Choosing an ASR config is the opt-in; the inbound-translation toggle is
+    // unrelated and used to silently disable transcription for everyone.
     getSetting('asr_config_id', '')
   ) {
     setTimeout(() => {
@@ -801,9 +816,9 @@ export async function discoverAccountChats(
     if (!existed) created += 1;
     else updated += 1;
     const at = toMillis(chat?.timestamp) ?? toMillis(chat?.lastMessage?.timestamp) ?? 0;
-    if (!existed) {
-      db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, conv.id);
-    } else if (at > 0) {
+    // Never write 0 into last_message_at: a chat discovered without a
+    // timestamp would otherwise sink to the very bottom of the list forever.
+    if (at > 0) {
       db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
     }
     if (rawName && !/^[+\d\s()-]+$/.test(rawName)) {
@@ -2462,7 +2477,7 @@ export async function refreshConversationContact(conversationId: string) {
       if (savedName && !/^\d+$/.test(savedName)) {
         db.prepare('UPDATE contacts SET name = ?, is_my_contact = 1 WHERE id = ?').run(savedName, conv.contact_id);
       }
-      if (pushName) db.prepare('UPDATE contacts SET push_name = COALESCE(NULLIF(push_name, ""), ?) WHERE id = ?').run(pushName, conv.contact_id);
+      if (pushName) db.prepare("UPDATE contacts SET push_name = COALESCE(NULLIF(push_name, ''), ?) WHERE id = ?").run(pushName, conv.contact_id);
       if (verified) db.prepare('UPDATE contacts SET verified_name = ? WHERE id = ?').run(verified, conv.contact_id);
       if (about) db.prepare('UPDATE contacts SET about = ? WHERE id = ?').run(about, conv.contact_id);
       if (username) db.prepare('UPDATE contacts SET username = ? WHERE id = ?').run(username, conv.contact_id);
@@ -2808,7 +2823,7 @@ export async function refreshAccountDirectory(accountId: string): Promise<number
       const pics = await getProfilePictures(pa, sessionId, chunk.map((c) => normalizeChatId(c.wa_chat_id)));
       for (const c of chunk) {
         const url = pics[normalizeChatId(c.wa_chat_id)];
-        if (url) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ? AND (avatar IS NULL OR avatar = "")').run(url, c.contact_id);
+        if (url) db.prepare("UPDATE contacts SET avatar = ? WHERE id = ? AND (avatar IS NULL OR avatar = '')").run(url, c.contact_id);
       }
     } catch {
       /* best effort */

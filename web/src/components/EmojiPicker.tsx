@@ -187,6 +187,10 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
   useEffect(() => {
     if (!open) return;
     const onDown = (event: PointerEvent) => {
+      const target = event.target as (Node & { closest?: (s: string) => Element | null }) | null;
+      // Clicking the trigger button that owns the panel must toggle it, not
+      // close-then-reopen it (the button's click fires after this pointerdown).
+      if (target?.closest?.('[data-emoji-toggle]')) return;
       if (panelRef.current && !panelRef.current.contains(event.target as Node)) onClose();
     };
     document.addEventListener('pointerdown', onDown);

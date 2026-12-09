@@ -578,6 +578,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setBusy('translate');
     setError('');
     const convId = conversation.id;
+    // Capture whether a translation was already on screen: `preview` is null in
+    // this render, so reading it after the awaits would always be falsy.
+    const hadPreview = Boolean(preview);
     // The stream may outlive this conversation; every setPreview below must be
     // ignored once the operator has switched chats, otherwise chat A's
     // translation lands in chat B's composer.
@@ -590,7 +593,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
       const result = await post<{ text: string }>('/translate', {
         text,
         target,
-        noCache: Boolean(preview),
+        noCache: hadPreview,
       });
       setPreviewSafe(result.text);
     };
@@ -605,7 +608,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
             'Content-Type': 'application/json',
             Authorization: `Bearer ${getToken()}`,
           },
-          body: JSON.stringify({ text, target, noCache: Boolean(preview) }),
+          body: JSON.stringify({ text, target, noCache: hadPreview }),
           signal: controller.signal,
         }).finally(() => window.clearTimeout(timer));
         if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
@@ -646,7 +649,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         if (streamed) throw streamError;
         await fallback();
       }
-      if (preview && stillHere()) onToast('ok', '已重新翻译');
+      if (hadPreview && stillHere()) onToast('ok', '已重新翻译');
     } catch (e: any) {
       if (stillHere()) setError(e.message ?? '翻译失败');
     } finally {
@@ -706,13 +709,16 @@ export function Chat({ conversation, messages, templates, conversations, setting
       // Force a fresh translation of the ORIGINAL text.
       setBusy('translate');
       setError('');
+      const convId = conversation.id;
+      const stillHere = () => activeConvIdRef.current === convId;
       const target = draftTarget();
       try {
         const result = await post<{ text: string }>('/translate', { text, target, noCache: true });
+        if (!stillHere()) return;
         setPreview(result.text);
         onToast('ok', '已重新翻译');
       } catch (e: any) {
-        setError(e.message ?? '翻译失败');
+        if (stillHere()) setError(e.message ?? '翻译失败');
       } finally {
         setBusy(null);
       }
@@ -1351,6 +1357,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <button
             className={`icon-btn ${emojiOpen ? 'on' : ''}`}
             title="表情"
+            data-emoji-toggle
             onClick={() => setEmojiOpen((prev) => !prev)}
           >
             😊
@@ -1621,7 +1628,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
             </div>
           </div>
 
-          <button className="wa-note-row" onClick={() => document.getElementById('wa-note-field')?.focus()}>
+          <button
+            className="wa-note-row"
+            onClick={() => {
+              // The note field lives inside a collapsed <details>; open it first.
+              const details = document.getElementById('wa-note-details') as HTMLDetailsElement | null;
+              if (details) details.open = true;
+              setTimeout(() => document.getElementById('wa-note-field')?.focus(), 60);
+            }}
+          >
             <span>{conversation.contact.note ? `备注：${conversation.contact.note}` : '添加顾客备注。'}</span>
             <span>✎</span>
           </button>
@@ -1817,7 +1832,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
             </div>
           )}
 
-          <details className="wa-edit">
+          <details className="wa-edit" id="wa-note-details">
             <summary>编辑联系人资料</summary>
             <div className="form">
               <Field label="名称 / 备注名">

@@ -16,6 +16,22 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
   const openwa = accounts.filter((a) => a.provider === 'openwa');
   // Feature pages talk to OpenWA endpoints: never pass a Cloud/Mock account id.
   const accountId = openwa.find((a) => a.id === activeAccount)?.id ?? openwa[0]?.id ?? '';
+  // Only conversations of the selected account can be reached by these endpoints.
+  const accountConversations = conversations.filter((c) => c.accountId === accountId);
+  /** OpenWA wants `localpart@host`, not a bare number. */
+  const chatIdOf = (conv: Conversation | undefined, fallback: string): string => {
+    const raw = String(conv?.contact?.waId ?? '').trim();
+    if (!raw) return fallback;
+    // Keep an existing JID suffix (c.us / g.us / lid); otherwise add the right one.
+    if (raw.includes('@')) return raw;
+    if (!conv?.isGroup) {
+      // Contacts known only by their LID must be addressed as `<lid>@lid`;
+      // sending to `<lid>@c.us` silently fails.
+      const lid = String(conv?.contact?.lid ?? '').trim();
+      if (lid && lid === raw) return `${raw}@lid`;
+    }
+    return `${raw}@${conv?.isGroup ? 'g.us' : 'c.us'}`;
+  };
   const [tab, setTab] = useState<Tab>('status');
   const [statuses, setStatuses] = useState<any[]>([]);
   const [channels, setChannels] = useState<any[]>([]);
@@ -157,18 +173,25 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
   }
 
   async function sendBulk() {
-    if (bulkTargets.length === 0 || !bulkText.trim()) {
+    // Ignore selections left over from another account.
+    const targets = bulkTargets.filter((id) => accountConversations.some((c) => c.id === id));
+    if (targets.length === 0 || !bulkText.trim()) {
       onToast('err', '请选择接收人并填写内容');
       return;
     }
     try {
-      const messages = bulkTargets.map((id) => {
+      const messages = targets.map((id) => {
         const conv = conversations.find((c) => c.id === id);
-        return { chatId: conv?.contact?.waId || conv?.id || id, text: bulkText };
+        return { chatId: chatIdOf(conv, id), text: bulkText };
       });
-      const res = await post<any>('/messages/bulk', { accountId, messages });
+      // The server caps each send-bulk request at 100 recipients; chunk so a
+      // larger selection is not rejected as a whole.
+      let res: any = null;
+      for (let i = 0; i < messages.length; i += 100) {
+        res = await post<any>('/messages/bulk', { accountId, messages: messages.slice(i, i + 100) });
+      }
       setBulkResult(res);
-      onToast('ok', '群发任务已提交');
+      onToast('ok', `已提交 ${messages.length} 个接收人的群发任务`);
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -510,7 +533,7 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
                 placeholder="要发送给多个联系人的内容…"
               />
               <div className="bulk-targets">
-                {conversations.map((conv) => (
+                {accountConversations.map((conv) => (
                   <label key={conv.id} className="bulk-target">
                     <input
                       type="checkbox"
@@ -548,7 +571,7 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
                 <div className="card-head"><div className="card-title"><strong>发送到会话</strong></div></div>
                 <select className="input" value={targetConversation} onChange={(e) => setTargetConversation(e.target.value)}>
                   <option value="">选择会话…</option>
-                  {conversations.map((conv) => (
+                  {accountConversations.map((conv) => (
                     <option key={conv.id} value={conv.id}>
                       {conv.contact?.name || conv.contact?.waId || conv.id}
                     </option>

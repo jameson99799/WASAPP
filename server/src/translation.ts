@@ -317,77 +317,98 @@ export async function streamTranslateText(
     }
   }
 
-  let res: Response;
-  try {
-    res = await fetch(chatUrl(cfg.url), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
-      body: JSON.stringify({
-        model: cfg.model,
-        temperature: cfg.temperature ?? 0.2,
-        stream: true,
-        max_tokens: Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64)),
-        messages: [
-          { role: 'system', content: promptFor(cfg, input.target) },
-          { role: 'user', content: text },
-        ],
-      }),
-      signal: AbortSignal.timeout(120_000),
-    });
-  } catch (e: any) {
-    throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
-  }
-  if (!res.ok) {
-    const raw = await res.text().catch(() => '');
-    throw Object.assign(new Error(`AI 接口返回 ${res.status}：${raw.slice(0, 200)}`), {
-      code: 'AI_HTTP',
-      status: res.status,
-    });
-  }
+  const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
 
-  const contentType = res.headers.get('content-type') ?? '';
-  let full = '';
-  if (contentType.includes('text/event-stream') && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(payload);
-          const delta = parsed?.choices?.[0]?.delta?.content;
-          if (typeof delta === 'string' && delta) {
-            full += delta;
-            // Reasoning models stream think blocks first; only surface content
-            // once something outside the think tags exists.
-            const visible = stripThinkingContent(full);
-            if (visible) onDelta(visible);
+  /** Runs one streaming request; `plain` drops the custom prompt for refusals. */
+  const run = async (plain: boolean, withLimit: boolean): Promise<string> => {
+    const body = JSON.stringify({
+      model: cfg.model,
+      temperature: cfg.temperature ?? 0.2,
+      stream: true,
+      ...(withLimit ? { max_tokens: maxTokens } : {}),
+      messages: [
+        { role: 'system', content: plain ? plainPromptFor(input.target) : promptFor(cfg, input.target) },
+        { role: 'user', content: `${instructionFor(input.target)}\n\n\`\`\`\n${text}\n\`\`\`` },
+      ],
+    });
+    let res: Response;
+    try {
+      res = await fetch(chatUrl(cfg.url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
+        body,
+        signal: AbortSignal.timeout(120_000),
+      });
+      // Some providers reject `max_tokens`; retry once without it.
+      if (res.status === 400 && withLimit && /max_tokens|max_completion/i.test(await res.clone().text().catch(() => ''))) {
+        res = await fetch(chatUrl(cfg.url), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
+          body: JSON.stringify({ ...JSON.parse(body), max_tokens: undefined }),
+          signal: AbortSignal.timeout(120_000),
+        });
+      }
+    } catch (e: any) {
+      throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
+    }
+    if (!res.ok) {
+      const raw = await res.text().catch(() => '');
+      throw Object.assign(new Error(`AI 接口返回 ${res.status}：${raw.slice(0, 200)}`), {
+        code: 'AI_HTTP',
+        status: res.status,
+      });
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    let full = '';
+    if (contentType.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(payload);
+            const delta = parsed?.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string' && delta) {
+              full += delta;
+              // Reasoning models stream think blocks first; only surface content
+              // once something outside the think tags exists.
+              const visible = stripThinkingContent(full);
+              if (visible) onDelta(visible);
+            }
+          } catch {
+            /* ignore malformed keepalive */
           }
-        } catch {
-          /* ignore malformed keepalive */
         }
       }
+    } else {
+      const raw = await res.text();
+      try {
+        const json = JSON.parse(raw);
+        full = String(json?.choices?.[0]?.message?.content ?? json?.output_text ?? '');
+      } catch {
+        full = raw;
+      }
     }
-  } else {
-    const raw = await res.text();
-    try {
-      const json = JSON.parse(raw);
-      full = String(json?.choices?.[0]?.message?.content ?? json?.output_text ?? '');
-    } catch {
-      full = raw;
-    }
-  }
+    return cleanTranslation(stripThinkingContent(full));
+  };
 
-  const translated = cleanTranslation(stripThinkingContent(full));
+  let translated = await run(false, true);
+  // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
+  if (looksLikeRefusal(translated)) {
+    await sleep(400);
+    translated = await run(true, true);
+  }
   if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
   db()
     .prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')
