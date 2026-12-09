@@ -99,16 +99,32 @@ export function pickConfig(id?: string): AiConfigRow | null {
   return first ?? null;
 }
 
+/**
+ * Normalises a user-entered AI base URL into a chat-completions endpoint.
+ *
+ * The setting is documented as accepting either `https://api.x.com/v1` or the
+ * full path. A bare host (`https://api.deepseek.com`) used to be posted to
+ * verbatim — it only appended `/chat/completions` when the URL ended in `/v1` —
+ * so the request went to the site root and came back as an HTML/404 error.
+ */
 export function chatUrl(base: string): string {
   const u = base.trim().replace(/\/+$/, '');
-  if (/\/v1$/i.test(u)) return `${u}/chat/completions`;
-  return u;
+  if (!u) return u;
+  if (/\/chat\/completions$/i.test(u)) return u;
+  const path = u.replace(/^https?:\/\/[^/]+/i, '');
+  // No path at all, or just `/`: OpenAI-compatible providers all live under /v1.
+  if (path === '' || path === '/') return `${u}/v1/chat/completions`;
+  return `${u}/chat/completions`;
 }
 
 export function modelsUrl(base: string): string {
   const u = base.trim().replace(/\/+$/, '');
-  if (/\/v1$/i.test(u)) return `${u}/models`;
-  return u.replace(/\/chat\/completions$/i, '/models');
+  if (!u) return u;
+  if (/\/models$/i.test(u)) return u;
+  const stripped = u.replace(/\/chat\/completions$/i, '');
+  const path = stripped.replace(/^https?:\/\/[^/]+/i, '');
+  if (path === '' || path === '/') return `${stripped}/v1/models`;
+  return `${stripped}/models`;
 }
 
 export function cleanTranslation(raw: string): string {
@@ -179,6 +195,42 @@ function looksLikeRefusal(text: string): boolean {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Global ceiling on in-flight AI requests.
+ *
+ * Batch transcription/translation (8 at a time per conversation) plus the
+ * auto-translate of every inbound message could otherwise fire dozens of
+ * parallel requests at the same provider and answer 429 in bursts. The queue is
+ * shared by translation, streaming and speech-to-text so the limit is real.
+ */
+const AI_MAX_CONCURRENCY = Math.max(1, Number(process.env.AI_CONCURRENCY ?? 4) || 4);
+let aiActive = 0;
+const aiWaiting: Array<() => void> = [];
+
+async function acquireAiSlot(): Promise<void> {
+  if (aiActive < AI_MAX_CONCURRENCY) {
+    aiActive += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => aiWaiting.push(resolve));
+  aiActive += 1;
+}
+
+function releaseAiSlot(): void {
+  aiActive -= 1;
+  const next = aiWaiting.shift();
+  if (next) next();
+}
+
+export async function withAiSlot<T>(fn: () => Promise<T>): Promise<T> {
+  await acquireAiSlot();
+  try {
+    return await fn();
+  } finally {
+    releaseAiSlot();
+  }
+}
 
 async function requestTranslation(
   cfg: AiConfigRow,
@@ -265,7 +317,7 @@ export async function translateText(input: {
   let plain = false;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const translated = await requestTranslation(cfg, text, input.target, plain);
+      const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain));
       if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
       if (looksLikeRefusal(translated) && !plain) {
         plain = true;
@@ -403,11 +455,11 @@ export async function streamTranslateText(
     return cleanTranslation(stripThinkingContent(full));
   };
 
-  let translated = await run(false, true);
+  let translated = await withAiSlot(() => run(false, true));
   // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
   if (looksLikeRefusal(translated)) {
     await sleep(400);
-    translated = await run(true, true);
+    translated = await withAiSlot(() => run(true, true));
   }
   if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
   db()
@@ -491,12 +543,14 @@ export async function transcribeAudio(input: {
       form.append('file', new Blob([new Uint8Array(input.buffer)], { type: input.mimetype || 'audio/ogg' }), input.filename || 'voice.ogg');
       form.append('model', usedModel);
       form.append('response_format', 'json');
-      const res = await fetch(transcriptionUrl(cfg.url), {
-        method: 'POST',
-        headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
-        body: form,
-        signal: AbortSignal.timeout(120_000),
-      });
+      const res = await withAiSlot(() =>
+        fetch(transcriptionUrl(cfg.url), {
+          method: 'POST',
+          headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
+          body: form,
+          signal: AbortSignal.timeout(120_000),
+        }),
+      );
       const raw = await res.text();
       if (!res.ok) {
         let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;

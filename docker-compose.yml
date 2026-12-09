@@ -23,9 +23,10 @@ services:
 
   # OpenWA 网关（可选）。使用前先执行：
   #   git clone https://github.com/rmyndharis/OpenWA.git OpenWA
-  # 然后：docker compose -p wasapp --profile openwa up -d --build
+  # 然后：docker compose -p wasapp --profile openwa up -d
   openwa:
     profiles: ["openwa"]
+    image: ${OPENWA_IMAGE:-openwa/openwa:latest}
     build:
       context: ./OpenWA
       dockerfile: Dockerfile
@@ -34,8 +35,10 @@ services:
     environment:
       ENGINE_TYPE: baileys
       DATABASE_SYNCHRONIZE: "true"
+    # 只发布到宿主机回环，容器之间走服务名：http://openwa:2785/api
+    # 在 App 里新增 OpenWA 账号时，Base URL 就填这个（不是 127.0.0.1）。
     ports:
-      - "127.0.0.1:${OPENWA_PORT:-12785}:2785"
+      - "127.0.0.1:${OPENWA_PORT:-2785}:2785"
     volumes:
       - ./OpenWA/data:/app/data
     mem_limit: 1200m

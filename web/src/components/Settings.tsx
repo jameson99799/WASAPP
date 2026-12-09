@@ -910,7 +910,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   className="input input-inline"
                   value={serverAddressForm}
                   onChange={(e) => setServerAddressForm(e.target.value)}
-                  placeholder="http://43.159.129.164:18787"
+                  placeholder="http://192.168.1.10:8787"
                 />
                 <button className="btn-mini" onClick={saveServerAddress}>保存</button>
                 <button

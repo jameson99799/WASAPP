@@ -12,7 +12,7 @@ import { Features } from './components/Features';
 import { Contacts } from './components/Contacts';
 import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
-import { Avatar, IconBook, IconChat, IconSettings, IconSpark } from './components/ui';
+import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
 
@@ -51,7 +51,7 @@ export default function App() {
     translateHotkey: 'F4',
     hotkeyRepeatSeconds: 5,
     accessKey: '',
-    serverAddress: 'http://43.159.129.164:18787',
+    serverAddress: '',
     publicBaseUrl: '',
   });
   const [tab, setTab] = useState<Tab>('chats');
@@ -139,7 +139,9 @@ export default function App() {
   /** Bounded per-conversation cache: keep the newest 800, evict whole
    * conversations LRU-style past 50 so a night of messages can't grow it. */
   const cacheMessages = useCallback((id: string, list: Message[]) => {
-    const trimmed = list.length > 800 ? list.slice(-800) : list;
+    // 3000 instead of 800: "load earlier" appends to the front, and a trim to
+    // the newest 800 would immediately throw those older pages away.
+    const trimmed = list.length > 3000 ? list.slice(-3000) : list;
     const cache = messagesCache.current;
     cache.delete(id);
     cache.set(id, trimmed);
@@ -289,7 +291,12 @@ export default function App() {
 
     const connect = () => {
       if (closed) return;
-      socket = new WebSocket(wsUrl(token));
+      void wsUrl(token).then((url) => {
+        if (closed) return;
+        socket = new WebSocket(url);
+        attach(socket);
+      });
+      const attach = (socket: WebSocket) => {
       socket.onopen = () => {
         backoff = 3000;
         // Catch up on everything missed while the socket was down.
@@ -369,6 +376,7 @@ export default function App() {
         // Exponential backoff: 3s → 30s cap, instead of hammering every 3s.
         retry = window.setTimeout(connect, backoff);
         backoff = Math.min(Math.ceil(backoff * 1.6), 30_000);
+      };
       };
     };
 
@@ -487,6 +495,26 @@ export default function App() {
       return next;
     });
   }
+
+  /** Infinite scroll-up: one older page, merged into the chat. */
+  const loadEarlier = useCallback(async () => {
+    const conv = activeRef.current;
+    const first = messagesRef.current[0];
+    if (!conv || !first) return { added: 0, hasMore: false };
+    const res = await get<{ messages: Message[]; hasMore: boolean }>(
+      `/conversations/${conv.id}/messages/page?before=${first.createdAt}&limit=60`,
+    );
+    if (!res.messages || res.messages.length === 0) return { added: 0, hasMore: false };
+    setMessages((prev) => {
+      const map = new Map<string, Message>();
+      for (const m of res.messages) map.set(m.id, m);
+      for (const m of prev) map.set(m.id, m);
+      const merged = Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      cacheMessages(conv.id, merged);
+      return merged;
+    });
+    return { added: res.messages.length, hasMore: res.hasMore };
+  }, [cacheMessages]);
 
   async function simulate() {
     try {
@@ -630,6 +658,63 @@ export default function App() {
   return (
     <div className={`app ${activeConv ? 'chat-open' : ''}`}>
       <div className="shell" style={{ '--list-width': `${listWidth}px` } as CSSProperties}>
+        <nav className="rail" aria-label="主功能">
+          <button className="rail-btn" title="设置" aria-label="设置" onClick={() => setSettingsOpen(true)}>
+            <span
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: '50%',
+                background: 'var(--wa-green-soft)',
+                color: 'var(--wa-green-dark)',
+                display: 'grid',
+                placeItems: 'center',
+                fontSize: 12,
+                fontWeight: 700,
+              }}
+            >
+              WA
+            </span>
+          </button>
+          <button
+            className={`rail-btn ${tab === 'chats' ? 'on' : ''}`}
+            title="会话"
+            aria-label="会话"
+            onClick={() => setTab('chats')}
+          >
+            <IconChat size={22} />
+            {unreadTotal > 0 && <i className="nav-badge">{unreadTotal > 99 ? '99+' : unreadTotal}</i>}
+          </button>
+          <button
+            className={`rail-btn ${tab === 'templates' ? 'on' : ''}`}
+            title="话术模板"
+            aria-label="话术模板"
+            onClick={() => setTab('templates')}
+          >
+            <IconBook size={22} />
+          </button>
+          <button
+            className={`rail-btn ${tab === 'contacts' ? 'on' : ''}`}
+            title="联系人"
+            aria-label="联系人"
+            onClick={() => setTab('contacts')}
+          >
+            <IconContact size={22} />
+          </button>
+          <button
+            className={`rail-btn ${tab === 'features' ? 'on' : ''}`}
+            title="功能"
+            aria-label="功能"
+            onClick={() => setTab('features')}
+          >
+            <IconSpark size={22} />
+          </button>
+          <div className="rail-spacer" />
+          <button className="rail-btn" title="设置" aria-label="设置" onClick={() => setSettingsOpen(true)}>
+            <IconSettings size={22} />
+          </button>
+        </nav>
+
         <aside className="list-pane">
           {tab === 'chats' ? (
             <ConversationList
@@ -669,7 +754,7 @@ export default function App() {
               <span>话术</span>
             </button>
             <button className={tab === 'contacts' ? 'on' : ''} onClick={() => setTab('contacts')}>
-              <IconChat size={20} />
+              <IconContact size={20} />
               <span>联系人</span>
             </button>
             <button className={tab === 'features' ? 'on' : ''} onClick={() => setTab('features')}>
@@ -719,6 +804,7 @@ export default function App() {
                 }
               }}
               onToast={showToast}
+              onLoadEarlier={loadEarlier}
             />
           ) : (
             <div className="empty-chat">

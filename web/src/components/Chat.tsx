@@ -31,6 +31,8 @@ interface Props {
   onConversationDeleted: () => Promise<void>;
   onPinToggle: () => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
+  /** Fetches one older page and merges it into the chat (infinite scroll-up). */
+  onLoadEarlier?: () => Promise<{ added: number; hasMore: boolean }>;
 }
 
 interface SyncJobInfo {
@@ -41,7 +43,7 @@ interface SyncJobInfo {
   error?: string;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
@@ -94,6 +96,20 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [providerTemplates, setProviderTemplates] = useState<any[]>([]);
   const [templateVars, setTemplateVars] = useState('');
   const [supportsTemplate, setSupportsTemplate] = useState(true);
+  // 上滑加载更早消息 / 跳到底部 / 未读分割线 / 会话内搜索 / 置顶条 / @ 补全
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [hasMoreEarlier, setHasMoreEarlier] = useState(true);
+  const [showJump, setShowJump] = useState(false);
+  const [unreadAnchorId, setUnreadAnchorId] = useState<string | null>(null);
+  const [pinnedMessages, setPinnedMessages] = useState<Message[]>([]);
+  const [pinnedHidden, setPinnedHidden] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<Message[]>([]);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [mention, setMention] = useState<{ digits: string } | null>(null);
+  const highlightTimer = useRef<number | null>(null);
   const groupPicRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -187,6 +203,16 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setTemplateOpen(false);
     setTemplateVars('');
     setSyncJob(null);
+    setHasMoreEarlier(true);
+    setShowJump(false);
+    setUnreadAnchorId(null);
+    setPinnedMessages([]);
+    setPinnedHidden(false);
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchHits([]);
+    setHighlightId(null);
+    setMention(null);
   }, [conversation.id]);
 
   useEffect(() => {
@@ -311,6 +337,110 @@ export function Chat({ conversation, messages, templates, conversations, setting
       }
     };
   }, [conversation.id]);
+
+  // Mark where "unread" starts the first time the chat renders with messages.
+  useEffect(() => {
+    if (unreadAnchorId || conversation.unread <= 0 || messages.length === 0) return;
+    const index = Math.max(0, messages.length - conversation.unread);
+    setUnreadAnchorId(messages[index]?.id ?? null);
+  }, [conversation.id, conversation.unread, messages, unreadAnchorId]);
+
+  // Pinned message banner (WhatsApp shows the newest pinned message under the header).
+  useEffect(() => {
+    let cancelled = false;
+    void get<Message[]>(`/conversations/${conversation.id}/pinned`)
+      .then((list) => {
+        if (!cancelled) setPinnedMessages(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (!cancelled) setPinnedMessages([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversation.id, messages.length]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimer.current) window.clearTimeout(highlightTimer.current);
+    };
+  }, []);
+
+  /** Scrolls the message list to a specific bubble and flashes it. */
+  function jumpToMessage(id: string) {
+    const el = scrollRef.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`);
+    if (!el) {
+      onToast('err', '这条消息不在当前已加载的范围内');
+      return;
+    }
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setHighlightId(id);
+    if (highlightTimer.current) window.clearTimeout(highlightTimer.current);
+    highlightTimer.current = window.setTimeout(() => setHighlightId(null), 2200);
+  }
+
+  /** Loads one older page when the list is scrolled to the top. */
+  async function loadEarlier() {
+    if (!onLoadEarlier || loadingEarlier || !hasMoreEarlier) return;
+    const el = scrollRef.current;
+    const before = el ? { height: el.scrollHeight, top: el.scrollTop } : null;
+    setLoadingEarlier(true);
+    try {
+      const res = await onLoadEarlier();
+      setHasMoreEarlier(res.hasMore && res.added > 0);
+      // Keep the reader anchored to the message they were looking at.
+      if (el && before) {
+        requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight - before.height + before.top;
+        });
+      }
+    } catch {
+      setHasMoreEarlier(false);
+    } finally {
+      setLoadingEarlier(false);
+    }
+  }
+
+  function onMessagesScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJump(distance > 400);
+    if (el.scrollTop < 120) void loadEarlier();
+  }
+
+  async function runChatSearch(query: string) {
+    const q = query.trim();
+    if (!q) {
+      setSearchHits([]);
+      return;
+    }
+    setSearchBusy(true);
+    try {
+      const hits = await get<Message[]>(
+        `/conversations/${conversation.id}/search?q=${encodeURIComponent(q)}`,
+      );
+      setSearchHits(Array.isArray(hits) ? hits : []);
+    } catch {
+      setSearchHits([]);
+    } finally {
+      setSearchBusy(false);
+    }
+  }
+
+  /** Tracks a trailing `@digits` so we can suggest group members. */
+  function updateMention(value: string, caret: number | null) {
+    if (!conversation.isGroup) return;
+    const upto = value.slice(0, caret ?? value.length);
+    const match = upto.match(/@(\d{0,16})$/);
+    setMention(match ? { digits: match[1] } : null);
+  }
+
+  function pickMention(phone: string) {
+    setText((prev) => prev.replace(/@\d*$/, `@${phone} `));
+    setMention(null);
+    requestAnimationFrame(() => taRef.current?.focus());
+  }
 
   async function copyMessage(message: Message) {
     await navigator.clipboard.writeText(message.text).catch(() => {});
@@ -691,6 +821,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
       const message = await post<Message>(`/conversations/${conversation.id}/messages`, {
         text: sentText,
         replyToWaId: reply?.waMessageId,
+        // Doubles as the OpenWA Idempotency-Key: a retry after a timeout replays
+        // the first send instead of delivering the message twice.
+        clientId: tempId,
       });
       onReplaceMessage(tempId, message);
     } catch (e: any) {
@@ -777,6 +910,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
         originalText: original,
         targetLang: target,
         replyToWaId: reply?.waMessageId,
+        clientId: tempId,
       });
       onReplaceMessage(tempId, message);
     } catch (e: any) {
@@ -895,6 +1029,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
         if (file.size > 25 * 1024 * 1024) throw new Error('文件超过 25MB');
         const form = new FormData();
         form.append('file', file);
+        // Idempotency-Key for the gateway: a retry of this upload replays the
+        // first send instead of delivering the file twice.
+        form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
         if (attachMode === 'sticker') {
           await post(`/conversations/${conversation.id}/sticker`, {
             base64: await readBase64(file),
@@ -1210,41 +1347,64 @@ export function Chat({ conversation, messages, templates, conversations, setting
               )}
               {conversation.isGroup && <span className="mini-tag">群</span>}
             </strong>
-            <span className="muted">
-              {conversation.isGroup
-                ? details?.participants?.length
-                  ? `${details.participants.length} 位成员`
-                  : '群组会话'
-                : contactSubtitle(conversation.contact)}
+            <span className={`presence-text ${typing ? 'typing' : ''}`}>
+              {typing
+                ? '正在输入…'
+                : conversation.isGroup
+                  ? details?.participants?.length
+                    ? `${details.participants.length} 位成员`
+                    : '群组会话'
+                  : contactSubtitle(conversation.contact)}
               {region ? (
                 <>
-                  {' · '}
-                  <span style={{ color: settings.timeColor }}>{region.name} {regionClock}</span>
+                  · <span style={{ color: settings.timeColor }}>{region.name} {regionClock}</span>
                 </>
               ) : null}
-              {presenceText ? (
-                <>
-                  {' · '}
-                  <span className="presence-text">{presenceText}</span>
-                </>
-              ) : null}
+              {!typing && presenceText ? <> · {presenceText}</> : null}
             </span>
           </div>
         </button>
-        <LangPill code={conversation.contact.language} />
-        <button className="icon-btn" title="同步全部历史消息" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
-          <IconRefresh />
-        </button>
-        <button className="icon-btn accent" title="翻译本会话" disabled={action !== null} onClick={translateAll}>
-          <IconSpark />
-        </button>
-        <button className={`icon-btn pin-toggle ${conversation.pinned ? 'on' : ''}`} onClick={onPinToggle} title="置顶">
-          <IconPin />
-        </button>
-        <button className="icon-btn" title="更多" onClick={() => setHeaderMenu(true)}>
-          ⋮
-        </button>
+        <div className="wa-actions">
+          <LangPill code={conversation.contact.language} />
+          <button className="icon-btn" title="同步全部历史消息" aria-label="同步历史" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
+            {syncJob?.status === 'running' ? <span className="spinner" /> : <IconRefresh />}
+          </button>
+          <button className="icon-btn accent" title="翻译本会话" aria-label="翻译整段会话" disabled={action !== null} onClick={translateAll}>
+            <IconSpark />
+          </button>
+          <button className={`icon-btn pin-toggle ${conversation.pinned ? 'on' : ''}`} aria-label="置顶" onClick={onPinToggle} title="置顶">
+            <IconPin />
+          </button>
+          <button className="icon-btn" title="更多" aria-label="更多操作" onClick={() => setHeaderMenu(true)}>
+            ⋮
+          </button>
+        </div>
       </header>
+
+      {pinnedMessages.length > 0 && !pinnedHidden && (
+        <button className="pin-banner" onClick={() => jumpToMessage(pinnedMessages[0].id)} title="跳转到这条消息">
+          <IconPin size={15} />
+          <span className="pin-banner-text">
+            <small>置顶消息</small>
+            {pinnedMessages[0].text.slice(0, 120)}
+          </span>
+          <span
+            className="pin-banner-close"
+            role="button"
+            tabIndex={0}
+            aria-label="取消置顶"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPinnedHidden(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') setPinnedHidden(true);
+            }}
+          >
+            <IconX size={14} />
+          </span>
+        </button>
+      )}
 
       {typing && Date.now() - lastOwnTypingAt.current > 1200 && (
         <div className="typing-indicator">{conversation.contact.name} 正在输入…</div>
@@ -1267,7 +1427,13 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </div>
       )}
 
-      <div className="messages" ref={scrollRef}>
+      <div className="messages" ref={scrollRef} onScroll={onMessagesScroll}>
+        {(loadingEarlier || (hasMoreEarlier && messages.length > 0)) && (
+          <button className="load-earlier" disabled={loadingEarlier} onClick={() => void loadEarlier()}>
+            {loadingEarlier ? '正在加载更早消息…' : '查看更早的消息'}
+          </button>
+        )}
+        {!hasMoreEarlier && messages.length > 0 && <div className="load-earlier done">已经是最早的消息了</div>}
         <MessageList
           messages={messages}
           isGroup={conversation.isGroup}
@@ -1288,7 +1454,23 @@ export function Chat({ conversation, messages, templates, conversations, setting
           onReply={(m) => setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text })}
           onMenu={(m) => setMenuMsg(m)}
           onTicks={(m) => void loadReceipts(m)}
+          unreadAnchorId={unreadAnchorId}
+          highlightId={highlightId}
         />
+        {showJump && (
+          <button
+            className="jump-bottom"
+            aria-label="跳到最新消息"
+            title="跳到最新消息"
+            onClick={() => {
+              const el = scrollRef.current;
+              if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+            }}
+          >
+            ↓
+            {conversation.unread > 0 && <i className="jump-badge">{conversation.unread > 99 ? '99+' : conversation.unread}</i>}
+          </button>
+        )}
       </div>
 
       <footer className="composer">
@@ -1323,77 +1505,103 @@ export function Chat({ conversation, messages, templates, conversations, setting
           </div>
         )}
         {error && <div className="composer-error">{error}</div>}
+        {mention && conversation.isGroup && (
+          <div className="mention-pop">
+            {(details?.participants ?? [])
+              .filter((p) => {
+                const digits = digitsOf(p.number ?? '') || digitsOf(p.waId);
+                if (!digits) return false;
+                return mention.digits ? digits.includes(mention.digits) || p.name.toLowerCase().includes(mention.digits) : true;
+              })
+              .slice(0, 6)
+              .map((p) => (
+                <button key={p.id} className="mention-item" onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(digitsOf(p.number ?? '') || digitsOf(p.waId))}>
+                  <Avatar name={p.name} size={22} src={p.avatar} />
+                  <span>{p.name}</span>
+                  <small>{p.number ? `+${p.number}` : p.waId}</small>
+                </button>
+              ))}
+            {(details?.participants ?? []).length === 0 && <div className="mention-empty">成员信息加载中…</div>}
+          </div>
+        )}
         <div className="composer-row">
-          <select
-            className="lang-select"
-            title="翻译草稿的目标语言"
-            value={conversation.draftLang ?? ''}
-            onChange={async (e) => {
-              const value = e.target.value;
-              try {
-                const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
-                await onConversationUpdated(updated);
-              } catch (err: any) {
-                onToast('err', err.message);
-              }
-            }}
-          >
-            <option value="">自动</option>
-            {draftChoices.map((code) => (
-              <option key={code} value={code}>
-                {code === 'contact' ? '跟随对方' : langZh(code)}
-              </option>
-            ))}
-            {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
-          </select>
-          <button className="icon-btn" title="发送图片/文件/位置/投票" onClick={() => setAttachOpen(true)}>
-            <IconPaperclip />
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            hidden
-            multiple={attachMode === 'album'}
-            accept={attachMode === 'sticker' ? 'image/*' : attachMode === 'album' ? 'image/*' : undefined}
-            onChange={pickFile}
-          />
-          <button className="icon-btn" title="话术" onClick={() => setTplOpen(true)}>
-            <IconBook />
-          </button>
-          <textarea
-            ref={taRef}
-            className="composer-input"
-            rows={1}
-            placeholder="输入消息…"
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              if (preview) setPreview(null);
-              grow();
-            }}
-            onKeyDown={onComposerKeyDown}
-          />
-          <button
-            className={`icon-btn ${emojiOpen ? 'on' : ''}`}
-            title="表情"
-            data-emoji-toggle
-            onClick={() => setEmojiOpen((prev) => !prev)}
-          >
-            😊
-          </button>
-          <button
-            className="icon-btn accent"
-            title={preview ? `重新翻译（${settings.translateHotkey || 'F4'} ${settings.hotkeyRepeatSeconds || 5} 秒内）` : `翻译草稿（${settings.translateHotkey || 'F4'}）`}
-            disabled={!text.trim() || busy !== null}
-            onClick={doTranslate}
-          >
-            <IconSpark />
-          </button>
+          <div className="composer-input">
+            <button
+              className={`icon-btn ${emojiOpen ? 'on' : ''}`}
+              title="表情"
+              aria-label="表情"
+              data-emoji-toggle
+              onClick={() => setEmojiOpen((prev) => !prev)}
+            >
+              😊
+            </button>
+            <button className="icon-btn" title="发送图片/文件/位置/投票" aria-label="附件" onClick={() => setAttachOpen(true)}>
+              <IconPaperclip />
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              hidden
+              multiple={attachMode === 'album'}
+              accept={attachMode === 'sticker' ? 'image/*' : attachMode === 'album' ? 'image/*' : undefined}
+              onChange={pickFile}
+            />
+            <button className="icon-btn composer-tpl" title="话术" aria-label="话术模板" onClick={() => setTplOpen(true)}>
+              <IconBook />
+            </button>
+            <textarea
+              ref={taRef}
+              rows={1}
+              placeholder="输入消息…"
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                if (preview) setPreview(null);
+                updateMention(e.target.value, e.target.selectionStart);
+                grow();
+              }}
+              onKeyDown={onComposerKeyDown}
+              aria-label="消息输入框"
+            />
+            <select
+              className="lang-select"
+              title="翻译草稿的目标语言"
+              aria-label="草稿翻译语言"
+              value={conversation.draftLang ?? ''}
+              onChange={async (e) => {
+                const value = e.target.value;
+                try {
+                  const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
+                  await onConversationUpdated(updated);
+                } catch (err: any) {
+                  onToast('err', err.message);
+                }
+              }}
+            >
+              <option value="">自动</option>
+              {draftChoices.map((code) => (
+                <option key={code} value={code}>
+                  {code === 'contact' ? '跟随对方' : langZh(code)}
+                </option>
+              ))}
+              {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
+            </select>
+            <button
+              className="icon-btn accent"
+              title={preview ? `重新翻译（${settings.translateHotkey || 'F4'} ${settings.hotkeyRepeatSeconds || 5} 秒内）` : `翻译草稿（${settings.translateHotkey || 'F4'}）`}
+              aria-label="翻译草稿"
+              disabled={!text.trim() || busy !== null}
+              onClick={doTranslate}
+            >
+              <IconSpark />
+            </button>
+          </div>
           <button
             className="send-btn"
             disabled={!text.trim() || busy !== null}
             onClick={() => void doSend()}
             aria-label="发送"
+            title="发送"
           >
             {busy === 'send' ? <span className="spinner" /> : <IconSend />}
           </button>
@@ -2012,6 +2220,42 @@ export function Chat({ conversation, messages, templates, conversations, setting
         </div>
       </Sheet>
 
+      <Sheet open={searchOpen} title="在会话中搜索" onClose={() => setSearchOpen(false)} tall>
+        <div className="form">
+          <input
+            className="input"
+            autoFocus
+            placeholder="输入关键字（支持中文片段）"
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              void runChatSearch(e.target.value);
+            }}
+          />
+          {searchBusy && <p className="muted small">搜索中…</p>}
+          {!searchBusy && searchQuery.trim() && searchHits.length === 0 && (
+            <p className="muted small">没有匹配的消息</p>
+          )}
+          <div className="chat-search-list">
+            {searchHits.map((hit) => (
+              <button
+                key={hit.id}
+                className="chat-search-hit"
+                onClick={() => {
+                  setSearchOpen(false);
+                  jumpToMessage(hit.id);
+                }}
+              >
+                <span className="chat-search-meta">
+                  {hit.direction === 'out' ? '我' : conversation.contact.name} · {timeOf(hit.createdAt)}
+                </span>
+                <span className="chat-search-text">{hit.text.slice(0, 160)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </Sheet>
+
       <Sheet open={headerMenu} title="会话操作" onClose={() => setHeaderMenu(false)}>
         <div className="menu-list">
           <button onClick={() => applyFlag({ muted: !conversation.muted })}>
@@ -2026,6 +2270,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
           </button>
           <button onClick={() => { setHeaderMenu(false); void pinChatProvider(); }}>
             在 WhatsApp 同步置顶
+          </button>
+          <button onClick={() => { setHeaderMenu(false); setSearchOpen(true); setTimeout(() => void runChatSearch(searchQuery), 0); }}>
+            在会话中搜索
           </button>
           <button onClick={() => { setHeaderMenu(false); void translateAll(); }}>重试失败翻译</button>
           <button

@@ -1,4 +1,4 @@
-import { getDb, uid } from './db.js';
+import { getDb, hasFts, uid } from './db.js';
 import { providerFor, type ProviderAccount } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
@@ -11,6 +11,19 @@ import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow
 export function getSetting(key: string, fallback = ''): string {
   const row = getDb().prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
   return row?.value ?? fallback;
+}
+
+/**
+ * Base URL OpenWA should call back on. Prefers the address saved in the app
+ * (设置 → 手机端连接) so a user who never set PUBLIC_BASE_URL still gets a
+ * webhook, and ignores a loopback address saved on the server itself — a phone
+ * cannot reach 127.0.0.1.
+ */
+export function publicWebhookBase(): string {
+  const stored = getSetting('server_address', '').replace(/\/+$/, '');
+  const loopback = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(stored);
+  const candidate = loopback && config.publicBaseUrl ? config.publicBaseUrl : stored || config.publicBaseUrl;
+  return (candidate ?? '').replace(/\/+$/, '');
 }
 
 export function accountRow(id: string): AccountRow | null {
@@ -95,6 +108,24 @@ export function deleteAccount(id: string) {
   }
 }
 
+/**
+ * Unlinks the WhatsApp device before the local rows go away. Deleting an
+ * account used to leave the session running inside OpenWA: the phone kept
+ * showing a linked device, and the gateway kept a Baileys/Chromium engine alive
+ * for a number nobody was watching any more.
+ */
+export async function logoutAccount(id: string): Promise<void> {
+  const row = accountRow(id);
+  if (!row) return;
+  const pa = toProviderAccount(row);
+  try {
+    const provider = await providerFor(pa);
+    await provider.logout?.(pa);
+  } catch {
+    /* best effort — the local delete must still succeed */
+  }
+}
+
 export function connectAccount(id: string) {
   const row = accountRow(id);
   if (!row) throw new Error('账号不存在');
@@ -107,15 +138,19 @@ export function connectAccount(id: string) {
     } else {
       updateAccountConfig(id, {}, result.status);
     }
-    if (row.provider === 'openwa' && result.sessionId && config.publicBaseUrl) {
+    if (row.provider === 'openwa' && result.sessionId) {
       const { registerWebhook } = await import('./providers/openwa.js');
       const { webhookSecret } = await import('./auth.js');
       const secret = webhookSecret();
-      const url = `${config.publicBaseUrl}/api/webhooks/openwa/${id}${secret ? `?secret=${encodeURIComponent(secret)}` : ''}`;
-      const reg = await registerWebhook(pa, result.sessionId, url);
-      if (!reg.ok) {
-        // Not fatal: the user can add the webhook manually in the OpenWA dashboard.
-        console.warn(`[openwa] webhook auto-registration failed: ${reg.error}`);
+      const url = `${publicWebhookBase()}/api/webhooks/openwa/${id}${secret ? `?secret=${encodeURIComponent(secret)}` : ''}`;
+      if (!publicWebhookBase()) {
+        console.warn('[openwa] PUBLIC_BASE_URL / 服务器地址未配置，跳过 webhook 自动注册');
+      } else {
+        const reg = await registerWebhook(pa, result.sessionId, url, secret);
+        if (!reg.ok) {
+          // Not fatal: the user can add the webhook manually in the OpenWA dashboard.
+          console.warn(`[openwa] webhook auto-registration failed: ${reg.error}`);
+        }
       }
     }
     return result;
@@ -269,7 +304,11 @@ export function conversationDto(id: string) {
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as unknown as ConversationRow | undefined;
   if (!conv) return null;
-  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactLike;
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactLike | undefined;
+  // A conversation whose contact row went missing (hand-edited DB, an old
+  // merge that dropped the wrong row) used to throw on `contact.id` and turn
+  // the whole list/GET into a 500.
+  if (!contact) return null;
   const last = db
     .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
     .get(id) as unknown as MessageRow | undefined;
@@ -375,6 +414,7 @@ export function messageDto(row: MessageRow) {
     transcript: row.transcript,
     transcriptTranslation: row.transcript_translation,
     starred: Boolean(row.starred),
+    pinned: Boolean(row.pinned),
     status: row.status,
     createdAt: row.created_at,
   };
@@ -382,11 +422,14 @@ export function messageDto(row: MessageRow) {
 
 export function listMessages(conversationId: string, limit = 2000) {
   const db = getDb();
+  // SQLite reads a negative LIMIT as "no limit", so `?limit=-1` used to dump the
+  // whole conversation — clamp instead of trusting the query string.
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 2000), 1), 5000);
   const rows = db
     .prepare(
       'SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
     )
-    .all(conversationId, Math.min(limit, 5000)) as unknown as MessageRow[];
+    .all(conversationId, safeLimit) as unknown as MessageRow[];
 
   const conv = db.prepare('SELECT account_id, is_group FROM conversations WHERE id = ?').get(conversationId) as
     | { account_id: string; is_group: number }
@@ -413,7 +456,10 @@ export function listMessages(conversationId: string, limit = 2000) {
   const updateSender = db.prepare(
     "UPDATE messages SET sender_id = COALESCE(sender_id, ?), sender_name = CASE WHEN sender_name IS NULL OR sender_name = '?' THEN ? ELSE sender_name END WHERE id = ?",
   );
-  return rows.map((row) => {
+  // A GET used to write back the repaired sender name inline, which put write
+  // locks on the read path. Queue them and flush after the response is built.
+  const repairs: Array<[string | null, string | null, string]> = [];
+  const result = rows.map((row) => {
     let senderId = row.sender_id;
     let senderName = row.sender_name && row.sender_name !== '?' ? row.sender_name : null;
     let senderPhone = row.sender_phone;
@@ -427,11 +473,7 @@ export function listMessages(conversationId: string, limit = 2000) {
         senderPhone = participantDigits;
       }
       if ((senderId ?? row.sender_id) !== row.sender_id || senderName !== row.sender_name) {
-        try {
-          updateSender.run(senderId ?? null, senderName ?? null, row.id);
-        } catch {
-          /* best effort */
-        }
+        repairs.push([senderId ?? null, senderName ?? null, row.id]);
       }
     }
     const raw = String(senderPhone ?? senderId ?? '').replace(/\D/g, '');
@@ -444,6 +486,19 @@ export function listMessages(conversationId: string, limit = 2000) {
     }
     return messageDto({ ...row, sender_id: senderId ?? null, sender_phone: senderPhone ?? null, sender_name: senderName ?? null });
   });
+
+  if (repairs.length > 0) {
+    setImmediate(() => {
+      for (const [senderId, senderName, id] of repairs) {
+        try {
+          updateSender.run(senderId, senderName, id);
+        } catch {
+          /* best effort */
+        }
+      }
+    });
+  }
+  return result;
 }
 
 const autoSyncing = new Set<string>();
@@ -482,6 +537,35 @@ function canonicalChatId(accountId: string, input: string): string {
   return id;
 }
 
+/** Picks the newest row for a WhatsApp id, tolerating the short/long id forms. */
+function findMessageRow(accountId: string, waMessageId: string): { id: string; conversation_id: string; created_at: number } | undefined {
+  const db = getDb();
+  const exact = db
+    .prepare('SELECT id, conversation_id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
+    .get(accountId, waMessageId) as { id: string; conversation_id: string; created_at: number } | undefined;
+  if (exact) return exact;
+  // OpenWA/WhatsApp deliver the same message under `true_<chat>_<hash>` on one
+  // engine and bare `<hash>` on another (and older rows kept their original
+  // form). Without a suffix match the same message landed in the chat twice.
+  const short = String(waMessageId).split('_').pop() ?? '';
+  if (short.length < 5) return undefined;
+  return db
+    .prepare(
+      "SELECT id, conversation_id, created_at FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1",
+    )
+    .get(accountId, `%${short.replace(/[\\%_]/g, (ch) => `\\${ch}`)}`) as
+    | { id: string; conversation_id: string; created_at: number }
+    | undefined;
+}
+
+/** Media rows hold a placeholder like `[图片]`; never send those to the AI. */
+function isTranslatable(text: string, type?: string): boolean {
+  const t = String(type ?? 'text').toLowerCase();
+  const body = String(text ?? '').trim();
+  if (!body) return false;
+  return t === 'text' && !/^\[[^\]]{1,12}\]$/.test(body);
+}
+
 export function ingest(
   accountId: string,
   event: IncomingEvent,
@@ -493,9 +577,7 @@ export function ingest(
   // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.
   const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
   if (event.waMessageId) {
-    const dup = db
-      .prepare('SELECT id, conversation_id, created_at FROM messages WHERE account_id = ? AND wa_message_id = ?')
-      .get(accountId, event.waMessageId) as { id: string; conversation_id: string; created_at: number } | undefined;
+    const dup = findMessageRow(accountId, event.waMessageId);
     if (dup) {
       // A revoke for a message we already have: mark it deleted instead of
       // returning silently, so removed media/text disappears from the chat.
@@ -549,6 +631,9 @@ export function ingest(
   ) {
     eventType = 'document';
   }
+  // Inbound rows are not ack-tracked: "delivered" is an outbound receipt state
+  // and made the chat paint a delivery tick under the customer's own message.
+  const initialStatus = direction === 'out' ? 'sent' : 'received';
   db.prepare(
     'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
@@ -566,7 +651,7 @@ export function ingest(
     event.senderId ?? null,
     event.senderPhone ?? null,
     event.mentions && event.mentions.length > 0 ? JSON.stringify(event.mentions) : null,
-    'delivered',
+    initialStatus,
     at,
     null,
     event.filename ?? null,
@@ -590,6 +675,7 @@ export function ingest(
     !opts.silent &&
     direction === 'in' &&
     opts.translate !== false &&
+    isTranslatable(event.text, eventType) &&
     getSetting('auto_translate_inbound', '1') === '1' &&
     conv.target_lang
   ) {
@@ -721,17 +807,70 @@ export function runMaintenance(): void {
     /* best effort */
   }
   try {
-    for (const dirName of ['media-cache', 'avatar-cache']) {
-      const dir = path.join(config.dataDir, dirName);
-      if (!existsSync(dir)) continue;
+    // Only prune cached media whose message row is gone. The 7-day sweep used to
+    // delete every cached file, including the copy we keep for media we sent
+    // ("outgoing media must load instantly even if OpenWA cannot serve it
+    // later") — so a chat older than a week lost its pictures permanently.
+    const dir = path.join(config.dataDir, 'media-cache');
+    if (existsSync(dir)) {
       const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const lookup = getDb();
+      const exists = lookup.prepare('SELECT 1 AS hit FROM messages WHERE id = ?');
       for (const file of readdirSync(dir)) {
+        if (!file.endsWith('.bin')) continue;
         const full = path.join(dir, file);
         try {
-          if (statSync(full).mtimeMs < cutoff) unlinkSync(full);
+          if (statSync(full).mtimeMs >= cutoff) continue;
+          const id = file.replace(/\.bin$/, '');
+          if (exists.get(id)) continue;
+          unlinkSync(full);
+          try {
+            unlinkSync(path.join(dir, `${id}.json`));
+          } catch {
+            /* meta may be missing */
+          }
         } catch {
           /* skip */
         }
+      }
+    }
+    const avatars = path.join(config.dataDir, 'avatar-cache');
+    if (existsSync(avatars)) {
+      const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+      const files = readdirSync(avatars)
+        .map((file) => {
+          const full = path.join(avatars, file);
+          try {
+            return { full, mtime: statSync(full).mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((f): f is { full: string; mtime: number } => Boolean(f));
+      for (const file of files) {
+        if (file.mtime < cutoff) {
+          try {
+            unlinkSync(file.full);
+          } catch {
+            /* skip */
+          }
+        }
+      }
+      // `/api/avatar` is an unauthenticated proxy, so bound the directory by
+      // count as well: WhatsApp CDN URLs carry rotating tokens, which means an
+      // endless supply of distinct cache keys.
+      const MAX_AVATARS = 3000;
+      if (files.length > MAX_AVATARS) {
+        files
+          .sort((a, b) => a.mtime - b.mtime)
+          .slice(0, files.length - MAX_AVATARS)
+          .forEach((file) => {
+            try {
+              unlinkSync(file.full);
+            } catch {
+              /* skip */
+            }
+          });
       }
     }
   } catch {
@@ -747,6 +886,12 @@ export function runMaintenance(): void {
         if (removed >= drop) break;
       }
     }
+  } catch {
+    /* best effort */
+  }
+  try {
+    // Keep the durable copy bounded too: finished runs older than a week.
+    getDb().prepare('DELETE FROM sync_jobs WHERE updated_at < ?').run(Date.now() - 7 * 24 * 60 * 60 * 1000);
   } catch {
     /* best effort */
   }
@@ -925,7 +1070,49 @@ export function listSyncJobs(): SyncJob[] {
 
 function updateSyncJob(job: SyncJob): void {
   syncJobs.set(job.conversationId, job);
+  persistSyncJob(job);
   broadcast({ type: 'sync.progress', job });
+}
+
+/**
+ * Sync progress used to live only in a process-local Map, so a restart lost it:
+ * the UI showed "not synced" for work that had actually finished, and a
+ * half-finished run left no trace. Mirror each update into SQLite.
+ */
+function persistSyncJob(job: SyncJob): void {
+  try {
+    getDb()
+      .prepare(
+        'INSERT INTO sync_jobs (conversation_id, payload, updated_at) VALUES (?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at',
+      )
+      .run(job.conversationId, JSON.stringify(job), Date.now());
+  } catch {
+    /* durability is best effort */
+  }
+}
+
+/** Reloads persisted sync state at boot; an interrupted run becomes an error. */
+export function restoreSyncJobs(): void {
+  try {
+    const rows = getDb().prepare('SELECT payload FROM sync_jobs').all() as { payload: string }[];
+    for (const row of rows) {
+      try {
+        const job = JSON.parse(row.payload) as SyncJob;
+        if (!job?.conversationId) continue;
+        if (job.status === 'running') {
+          job.status = 'error';
+          job.error = '服务重启，同步已中断，请重新同步';
+          job.finishedAt = Date.now();
+          persistSyncJob(job);
+        }
+        syncJobs.set(job.conversationId, job);
+      } catch {
+        /* skip a corrupt row */
+      }
+    }
+  } catch {
+    /* the table may not exist yet on a brand-new database */
+  }
 }
 
 /** Starts (or returns) a full history sync for one conversation. */
@@ -1007,16 +1194,21 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
   updateSyncJob(job);
 
   let offset = 0;
+  let cursor = '';
   const seen = new Set<string>();
   let first = true;
-  while (first || offset < total) {
+  while (first || cursor || offset < total) {
     first = false;
-    const page = await listMessagesPage(pa, sessionId, chatId, 100, offset);
+    const page = await listMessagesPage(pa, sessionId, chatId, 100, cursor ? 0 : offset, cursor);
     if (page.messages.length === 0) break;
+    let fresh = 0;
     for (const m of page.messages) {
       const key = String(m?.waMessageId ?? m?.id ?? '');
       if (key && seen.has(key)) continue;
-      if (key) seen.add(key);
+      if (key) {
+        seen.add(key);
+        fresh += 1;
+      }
       const text = extractMessageText(m) || placeholderForType(m?.type);
       if (!text) continue;
       const result = ingest(
@@ -1039,7 +1231,14 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
       );
       if (result) job.inserted += 1;
     }
+    // Guard against a gateway that ignores the cursor and returns the same page
+    // again: without this the walk would spin forever and hammer the rate limit.
+    if (cursor && fresh === 0) break;
     offset += page.messages.length;
+    // Continue from the last row of this page; fall back to plain offset paging
+    // if the gateway does not hand back usable row ids.
+    const lastRowId = String(page.messages[page.messages.length - 1]?.id ?? '');
+    cursor = lastRowId && lastRowId !== cursor ? lastRowId : '';
     job.fetched = offset;
     if (total === 0) total = offset;
     db.prepare('UPDATE conversations SET sync_fetched = ? WHERE id = ?').run(offset, conv.id);
@@ -1072,7 +1271,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
 export async function sendMediaMessage(
   accountId: string,
   conversationId: string,
-  file: { buffer: Buffer; mimetype: string; filename?: string; caption?: string },
+  file: { buffer: Buffer; mimetype: string; filename?: string; caption?: string; clientId?: string },
 ) {
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND account_id = ?').get(conversationId, accountId) as unknown as
@@ -1096,12 +1295,12 @@ export async function sendMediaMessage(
     mimetype: file.mimetype,
     filename: file.filename,
     caption: file.caption,
-  });
+  }, file.clientId);
   const id = uid('m');
   const at = Date.now();
   const text = file.caption || file.filename || placeholderForType(kind);
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   ).run(
     id,
     conv.id,
@@ -1168,13 +1367,26 @@ export async function markConversationRead(conversationId: string) {
     | ConversationRow
     | undefined;
   if (!conv) throw new Error('会话不存在');
+  // Collect the inbound ids first: Baileys acknowledges messages, not chats, so
+  // sending only `chatId` left every message but the newest unread on the phone.
+  const pending = db
+    .prepare(
+      "SELECT wa_message_id FROM messages WHERE conversation_id = ? AND direction = 'in' AND wa_message_id IS NOT NULL ORDER BY created_at DESC LIMIT 100",
+    )
+    .all(conversationId) as { wa_message_id: string }[];
   // Clear locally FIRST: a gateway round-trip opens a window in which an inbound
   // message can increment unread, and the update below would wipe it again.
   db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
   const account = accountRow(conv.account_id);
   if (account) {
     const provider = await providerFor(toProviderAccount(account));
-    await provider.markRead?.(toProviderAccount(account), conv.wa_chat_id).catch(() => {});
+    await provider
+      .markRead?.(
+        toProviderAccount(account),
+        conv.wa_chat_id,
+        pending.map((row) => String(row.wa_message_id)),
+      )
+      .catch(() => {});
   }
   return { ok: true };
 }
@@ -1601,6 +1813,10 @@ export async function pinMessageById(messageId: string, pinned: boolean) {
   if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID');
   if (pinned) await provider.pinMessage?.(pa, conv.wa_chat_id, m.wa_message_id);
   else await provider.unpinMessage?.(pa, conv.wa_chat_id, m.wa_message_id);
+  // Track it locally so the chat can show a "pinned message" banner.
+  db.prepare('UPDATE messages SET pinned = ? WHERE id = ?').run(pinned ? 1 : 0, messageId);
+  const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow;
+  broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
   return { ok: true };
 }
 
@@ -2148,12 +2364,70 @@ export async function searchGlobal(accountId: string, query: string, limit = 50)
   return (await provider.searchGlobal?.(pa, query, limit)) ?? [];
 }
 
-/** Full-text search over stored messages. */
+type SearchRow = {
+  id: string;
+  conversation_id: string;
+  direction: string;
+  text: string;
+  translation: string | null;
+  created_at: number;
+  contact_name: string | null;
+  account_id: string;
+};
+
+function toHit(r: SearchRow) {
+  return {
+    id: r.id,
+    conversationId: r.conversation_id,
+    accountId: r.account_id,
+    contactName: r.contact_name,
+    direction: r.direction,
+    text: r.text,
+    translation: r.translation,
+    createdAt: r.created_at,
+  };
+}
+
+/**
+ * Full-text search over stored messages.
+ *
+ * Uses the trigram FTS index when available (substring matching works for CJK
+ * too) and falls back to LIKE — which cannot use an index and degrades to a
+ * full scan — only for very short queries or if the index is unavailable.
+ */
 export function searchMessages(query: string, accountId?: string) {
+  const q = query.trim();
+  if (!q) return [];
+  const db = getDb();
+
+  // trigram needs at least 3 characters to form a single token.
+  if (hasFts() && q.length >= 3) {
+    try {
+      // A quoted string is a valid FTS5 literal; double quotes are escaped by doubling.
+      const match = `"${q.replace(/"/g, '""')}"`;
+      const rows = db
+        .prepare(
+          `SELECT m.id, m.conversation_id, m.direction, m.text, m.translation, m.created_at,
+                  ct.name AS contact_name, c.account_id
+           FROM messages_fts f
+           JOIN messages m ON m.rowid = f.rowid
+           JOIN conversations c ON c.id = m.conversation_id
+           JOIN contacts ct ON ct.id = c.contact_id
+           WHERE messages_fts MATCH ?
+             AND (? IS NULL OR c.account_id = ?)
+           ORDER BY m.created_at DESC LIMIT 80`,
+        )
+        .all(match, accountId ?? null, accountId ?? null) as unknown as SearchRow[];
+      if (rows.length > 0) return rows.map(toHit);
+    } catch {
+      /* fall through to LIKE */
+    }
+  }
+
   // Escape LIKE wildcards so a "%"/"_" query doesn't match everything.
-  const escaped = query.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
-  const q = `%${escaped}%`;
-  const rows = getDb()
+  const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const like = `%${escaped}%`;
+  const rows = db
     .prepare(
       `SELECT m.id, m.conversation_id, m.direction, m.text, m.translation, m.created_at,
               ct.name AS contact_name, c.account_id
@@ -2164,17 +2438,60 @@ export function searchMessages(query: string, accountId?: string) {
          AND (? IS NULL OR c.account_id = ?)
        ORDER BY m.created_at DESC LIMIT 80`,
     )
-    .all(q, q, accountId ?? null, accountId ?? null) as any[];
-  return rows.map((r) => ({
-    id: r.id,
-    conversationId: r.conversation_id,
-    accountId: r.account_id,
-    contactName: r.contact_name,
-    direction: r.direction,
-    text: r.text,
-    translation: r.translation,
-    createdAt: r.created_at,
-  }));
+    .all(like, like, accountId ?? null, accountId ?? null) as unknown as SearchRow[];
+  return rows.map(toHit);
+}
+
+/** Same search, scoped to one conversation (the in-chat search box). */
+export function searchInConversation(conversationId: string, query: string, limit = 50) {
+  const q = query.trim();
+  if (!q) return [];
+  const db = getDb();
+  const cap = Math.min(Math.max(Math.trunc(limit) || 50, 1), 200);
+  if (hasFts() && q.length >= 3) {
+    try {
+      const match = `"${q.replace(/"/g, '""')}"`;
+      const rows = db
+        .prepare(
+          `SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
+           WHERE messages_fts MATCH ? AND m.conversation_id = ?
+           ORDER BY m.created_at DESC LIMIT ?`,
+        )
+        .all(match, conversationId, cap) as unknown as MessageRow[];
+      if (rows.length > 0) return rows.map(messageDto);
+    } catch {
+      /* fall through */
+    }
+  }
+  const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const rows = db
+    .prepare(
+      "SELECT * FROM messages WHERE conversation_id = ? AND (text LIKE ? ESCAPE '\\' OR translation LIKE ? ESCAPE '\\') ORDER BY created_at DESC LIMIT ?",
+    )
+    .all(conversationId, `%${escaped}%`, `%${escaped}%`, cap) as unknown as MessageRow[];
+  return rows.map(messageDto);
+}
+
+/** One page of history before `beforeCreatedAt`, for "load earlier messages". */
+export function listMessagesBefore(conversationId: string, beforeCreatedAt: number, limit = 60) {
+  const db = getDb();
+  const cap = Math.min(Math.max(Math.trunc(limit) || 60, 1), 300);
+  const before = Number.isFinite(beforeCreatedAt) && beforeCreatedAt > 0 ? beforeCreatedAt : Date.now() + 1;
+  const rows = db
+    .prepare(
+      'SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC',
+    )
+    .all(conversationId, before, cap) as unknown as MessageRow[];
+  const oldest = rows.length > 0 ? rows[0].created_at : null;
+  return { messages: rows.map(messageDto), hasMore: rows.length === cap, oldestAt: oldest };
+}
+
+/** Messages flagged as pinned in this conversation (newest first). */
+export function listPinnedMessages(conversationId: string, limit = 5) {
+  const rows = getDb()
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND pinned = 1 ORDER BY created_at DESC LIMIT ?')
+    .all(conversationId, Math.min(Math.max(Math.trunc(limit) || 5, 1), 20)) as unknown as MessageRow[];
+  return rows.map(messageDto);
 }
 
 /** Contacts with their conversation id (if a chat exists). */
@@ -2845,20 +3162,19 @@ export function resetAllSyncStatuses(): number {
 
 /** Re-registers webhooks so own sends from WhatsApp Web arrive as `message.sent`. */
 export async function ensureWebhooks(): Promise<number> {
-  const stored = getSetting('server_address', config.publicBaseUrl);
-  const loopback = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(stored);
-  const base = (loopback && config.publicBaseUrl ? config.publicBaseUrl : stored || config.publicBaseUrl || '').replace(/\/+$/, '');
+  const base = publicWebhookBase();
   if (!base) return 0;
   const { registerWebhook } = await import('./providers/openwa.js');
   const { webhookSecret } = await import('./auth.js');
+  const secret = webhookSecret();
   let updated = 0;
   const rows = getDb().prepare("SELECT * FROM accounts WHERE provider = 'openwa'").all() as unknown as AccountRow[];
   for (const account of rows) {
     const pa = toProviderAccount(account);
     const sessionId = String(pa.config.sessionId ?? '');
     if (!sessionId) continue;
-    const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
-    const result = await registerWebhook(pa, sessionId, `${base}/api/webhooks/openwa/${account.id}${secret}`).catch(
+    const suffix = secret ? `?secret=${encodeURIComponent(secret)}` : '';
+    const result = await registerWebhook(pa, sessionId, `${base}/api/webhooks/openwa/${account.id}${suffix}`, secret).catch(
       () => ({ ok: false }),
     );
     if (result.ok) updated += 1;
@@ -3197,7 +3513,10 @@ export async function translateConversationMessages(conversationId: string, limi
   const target = conv.target_lang || getSetting('default_lang', 'zh');
   const rows = db
     .prepare(
-      "SELECT * FROM messages WHERE conversation_id = ? AND (translation IS NULL OR translation = '') ORDER BY created_at DESC LIMIT ?",
+      // Only real text. Media rows hold a placeholder like `[图片]`, which is
+      // not something to spend tokens on (and comes back as a nonsense
+      // "translation" bubble).
+      "SELECT * FROM messages WHERE conversation_id = ? AND type = 'text' AND text NOT GLOB '\\[*\\]' AND (translation IS NULL OR translation = '') ORDER BY created_at DESC LIMIT ?",
     )
     .all(conversationId, Math.min(Math.max(limit, 1), 500)) as unknown as MessageRow[];
 
@@ -3253,6 +3572,9 @@ export async function sendMessage(
     replyToWaId?: string;
     sendText?: string;
     originalText?: string;
+    /** Stable per-composed-message id from the client; becomes the OpenWA
+     *  Idempotency-Key so a retry after a timeout cannot send twice. */
+    clientId?: string;
   } = {},
 ) {
   const db = getDb();
@@ -3260,7 +3582,8 @@ export async function sendMessage(
     | ConversationRow
     | undefined;
   if (!conv) throw new Error('会话不存在');
-  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow | undefined;
+  if (!contact) throw new Error('联系人数据缺失，请重新同步该会话');
   const account = accountRow(accountId);
   if (!account) throw new Error('账号不存在');
 
@@ -3297,27 +3620,36 @@ export async function sendMessage(
   let sent: { id?: string };
   if (quotedId && provider.sendReply) {
     try {
-      sent = await provider.sendReply(pa, conv.wa_chat_id, quotedId, sentText, mentions);
+      sent = await provider.sendReply(pa, conv.wa_chat_id, quotedId, sentText, mentions, opts.clientId);
     } catch (error: any) {
       // A reply to a message OpenWA no longer has (older history) must not block the send.
       if (/not found|404/i.test(String(error?.message ?? ''))) {
-        sent = await provider.sendText(pa, conv.wa_chat_id, sentText, mentions);
+        sent = await provider.sendText(pa, conv.wa_chat_id, sentText, mentions, opts.clientId);
       } else {
         throw error;
       }
     }
   } else {
-    sent = await provider.sendText(pa, conv.wa_chat_id, sentText, mentions);
+    sent = await provider.sendText(pa, conv.wa_chat_id, sentText, mentions, opts.clientId);
   }
 
   const id = uid('m');
   const at = Date.now();
+  // The gateway dispatches `message.sent` the moment it accepts the send, and
+  // that webhook may land before this INSERT. Inserting blind then hit
+  // UNIQUE(account_id, wa_message_id) and answered 500 for a message that had
+  // already gone out — which made the operator hit "send" again.
   db.prepare(
-    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)',
+    'INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)',
   ).run(id, conv.id, accountId, sent.id ?? null, 'out', 'text', sentText, original, translatedLang, 'sent', at);
-  db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, conv.id);
+  const stored = sent.id
+    ? (db
+        .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+        .get(accountId, sent.id) as unknown as MessageRow | undefined)
+    : undefined;
+  const row = stored ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
+  db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
 
-  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
   broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
   broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
   return messageDto(row);

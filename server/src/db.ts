@@ -83,7 +83,44 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_jobs (
+  conversation_id TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
+
+/**
+ * Full-text index over message bodies and translations.
+ *
+ * Uses the `trigram` tokenizer on purpose: the default (unicode61) treats a
+ * whole Chinese sentence as one token, so searching a fragment of it returns
+ * nothing. Trigram does substring matching and works for CJK, Thai, etc.
+ * Created after the tables (`migrate` does it) because it triggers on both
+ * `text` and `translation`, which older databases only get via ALTER TABLE.
+ */
+const FTS_SCHEMA = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  text, translation, content='messages', content_rowid='rowid', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, text, translation) VALUES (new.rowid, new.text, new.translation);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, text, translation) VALUES ('delete', old.rowid, old.text, old.translation);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, translation ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, text, translation) VALUES ('delete', old.rowid, old.text, old.translation);
+  INSERT INTO messages_fts(rowid, text, translation) VALUES (new.rowid, new.text, new.translation);
+END;
+`;
+
+/** True once `messages_fts` exists and can be queried. */
+let ftsReady = false;
+
+export function hasFts(): boolean {
+  return ftsReady;
+}
 
 export function getDb(): DatabaseSync {
   if (instance) return instance;
@@ -142,6 +179,7 @@ function migrate(db: DatabaseSync): void {
   add('contacts', 'lid', 'TEXT');
   add('messages', 'sender_phone', 'TEXT');
   add('messages', 'mentions_json', 'TEXT');
+  add('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
 
   // Indexes on columns added above must be created *after* the ALTER TABLEs,
   // otherwise a fresh database fails with "no such column".
@@ -153,9 +191,28 @@ function migrate(db: DatabaseSync): void {
   } catch {
     /* index creation is best effort */
   }
+
+  // Full-text index: built over the final columns, and backfilled once for rows
+  // that predate it. A failure here leaves `hasFts()` false and search falls
+  // back to LIKE.
+  try {
+    db.exec(FTS_SCHEMA);
+    const indexed = (db.prepare('SELECT COUNT(*) AS n FROM messages_fts').get() as { n: number }).n;
+    const total = (db.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number }).n;
+    if (indexed === 0 && total > 0) {
+      db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
+    }
+    ftsReady = true;
+  } catch {
+    ftsReady = false;
+  }
 }
 
 function seedIfEmpty(db: DatabaseSync): void {
+  // Demo data (mock account + sample chats + sample scripts) keeps the local
+  // dev experience instant, but should never appear on a real deployment.
+  // Set SEED_DEMO=0 in .env for production.
+  if ((process.env.SEED_DEMO ?? '1') === '0') return;
   const row = db.prepare('SELECT COUNT(*) AS n FROM accounts').get() as { n: number };
   if (row.n > 0) return;
 

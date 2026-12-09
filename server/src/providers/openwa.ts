@@ -1,4 +1,5 @@
-﻿import type { ConnectResult, IncomingEvent } from '../types.js';
+﻿import { randomUUID } from 'node:crypto';
+import type { ConnectResult, IncomingEvent } from '../types.js';
 import type { ProviderAccount, WhatsAppProvider } from './index.js';
 
 function base(account: ProviderAccount): string {
@@ -12,10 +13,19 @@ function headers(account: ProviderAccount): Record<string, string> {
   };
 }
 
+/**
+ * OpenWA requires a session name of 3-50 chars from [a-zA-Z0-9-] that is unique
+ * per gateway (a duplicate answers 409). A Chinese account name — the normal
+ * case here — cleans down to nothing, so every account used to collide on the
+ * literal name "session" and the second one could never connect. Keep a short
+ * random suffix so create always succeeds.
+ */
 function sanitizeName(name: string): string {
   const cleaned = name.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-  const padded = (cleaned || 'session').slice(0, 50);
-  return padded.length >= 3 ? padded : `${padded}-wa`;
+  const base = (cleaned || 'wa').slice(0, 40);
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 6);
+  const padded = base.length >= 3 ? base : `${base}-wa`;
+  return `${padded}-${suffix}`.slice(0, 50);
 }
 
 async function readJson(res: Response): Promise<any> {
@@ -31,16 +41,43 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function postJson(account: ProviderAccount, path: string, body: unknown, timeoutMs = 30_000): Promise<any> {
+async function postJson(
+  account: ProviderAccount,
+  path: string,
+  body: unknown,
+  timeoutMs = 30_000,
+  extraHeaders: Record<string, string> = {},
+): Promise<any> {
   const res = await fetch(`${base(account)}${path}`, {
     method: 'POST',
-    headers: headers(account),
+    headers: { ...headers(account), ...extraHeaders },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await readJson(res);
   if (!res.ok) throw new Error(`${path.split('?')[0]} 返回 ${res.status}: ${JSON.stringify(data).slice(0, 160)}`);
   return data;
+}
+
+/**
+ * `Idempotency-Key` for a single-recipient send. OpenWA keeps the key for 24h
+ * and replays the first response instead of sending twice, which is what stops
+ * a retry after a timeout (weak mobile network, proxy hiccup) from duplicating
+ * the message in the customer's chat.
+ */
+function idempotent(key?: string): Record<string, string> {
+  return { 'Idempotency-Key': key && key.length <= 255 ? key : randomUUID() };
+}
+
+/** POST that sets an Idempotency-Key, used by every single-recipient send. */
+async function postSend(
+  account: ProviderAccount,
+  path: string,
+  body: unknown,
+  timeoutMs = 30_000,
+  key?: string,
+): Promise<any> {
+  return postJson(account, path, body, timeoutMs, idempotent(key));
 }
 
 async function putJson(account: ProviderAccount, path: string, body: unknown, timeoutMs = 30_000): Promise<any> {
@@ -55,9 +92,19 @@ async function putJson(account: ProviderAccount, path: string, body: unknown, ti
   return data;
 }
 
-/** GET with retry/backoff for OpenWA's rate limiter (429) and transient errors. */
+/** Transient HTTP statuses OpenWA documents as retryable. */
+const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+
+/**
+ * GET with retry/backoff. Covers the rate limiter (429), the retryable upstream
+ * failures (502/503/504) and — briefly — `409 Conflict`, which OpenWA uses for
+ * "engine not ready yet" while a session is still starting, so a sync that
+ * begins right after a reconnect no longer fails outright.
+ */
 async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000, retries = 5): Promise<any> {
   let lastError: any = null;
+  const maxConflictRetries = Math.min(retries, 2);
+  let conflictAttempts = 0;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let res: Response;
     try {
@@ -70,11 +117,16 @@ async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000
       await sleep(400 * (attempt + 1));
       continue;
     }
-    if (res.status === 429) {
+    const retryable = RETRYABLE_STATUS.has(res.status) || (res.status === 409 && conflictAttempts < maxConflictRetries);
+    if (retryable && attempt < retries) {
       const retryAfter = Number(res.headers.get('retry-after'));
-      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 700 * (attempt + 1);
-      lastError = new Error('OpenWA 限流（429）');
-      await sleep(Math.min(Math.max(wait, 500), 8000));
+      const hinted = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+      const wait = hinted || (res.status === 409 ? 600 * (conflictAttempts + 1) : 700 * (attempt + 1));
+      if (res.status === 409) conflictAttempts += 1;
+      lastError = new Error(
+        res.status === 429 ? 'OpenWA 限流（429）' : `OpenWA 暂时不可用（${res.status}）`,
+      );
+      await sleep(Math.min(Math.max(wait, 300), 8000));
       continue;
     }
     if (!res.ok) throw new Error(`${path.split('?')[0]} 返回 ${res.status}`);
@@ -94,12 +146,19 @@ export async function readSessionStatus(account: ProviderAccount, sessionId: str
   return String(data.status ?? data.state ?? 'unknown');
 }
 
-/** Registers our webhook endpoint on the OpenWA session (best effort). */
+/**
+ * Registers our webhook endpoint on the OpenWA session (best effort).
+ *
+ * `secret` makes OpenWA sign every delivery with `X-OpenWA-Signature`
+ * (HMAC-SHA256 over the raw body). The route accepts either that signature or
+ * the legacy `?secret=` query parameter, so an old registration keeps working.
+ */
 export async function registerWebhook(
   account: ProviderAccount,
   sessionId: string,
   url: string,
-): Promise<{ ok: boolean; error?: string }> {
+  secret?: string,
+): Promise<{ ok: boolean; error?: string; webhookId?: string }> {
   try {
     const events = [
       'message.received',
@@ -107,7 +166,12 @@ export async function registerWebhook(
       'message.ack',
       'message.failed',
       'message.revoked',
+      'message.edited',
+      'message.reaction',
       'presence.update',
+      'session.status',
+      'session.disconnected',
+      'call.received',
     ];
     // Reuse the existing webhook instead of stacking duplicates; older versions registered
     // only message.received, so the event list must be updated in place.
@@ -126,6 +190,9 @@ export async function registerWebhook(
     } catch {
       /* creation below still works */
     }
+    const body: Record<string, unknown> = { url, events };
+    // OpenWA requires >= 16 chars when a secret is supplied.
+    if (secret && secret.length >= 16) body.secret = secret;
     const res = await fetch(
       existingId
         ? `${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks/${encodeURIComponent(existingId)}`
@@ -133,7 +200,7 @@ export async function registerWebhook(
       {
         method: existingId ? 'PUT' : 'POST',
         headers: headers(account),
-        body: JSON.stringify({ url, events }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(15_000),
       },
     );
@@ -141,7 +208,8 @@ export async function registerWebhook(
       const data = await readJson(res);
       return { ok: false, error: `${res.status}: ${JSON.stringify(data).slice(0, 160)}` };
     }
-    return { ok: true };
+    const data = await readJson(res);
+    return { ok: true, webhookId: String(data?.id ?? existingId ?? '') };
   } catch (e: any) {
     return { ok: false, error: e?.message ?? String(e) };
   }
@@ -189,7 +257,31 @@ export async function startSession(account: ProviderAccount, sessionId: string):
   }
 }
 
-/** Requests an 8-character pairing code for phone-number linking. */
+/**
+ * Unlinks the WhatsApp device on the gateway. Without this, deleting an account
+ * here left the real session connected in OpenWA forever — a zombie device in
+ * the phone's "linked devices" list, burning memory on the server.
+ */
+export async function logoutSession(account: ProviderAccount, sessionId: string): Promise<void> {
+  if (!sessionId) return;
+  try {
+    // `logout` unlinks the device; `stop` only parks the engine. Fall back to
+    // `stop` when the gateway has no logout route (older builds).
+    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/logout`, {
+      method: 'POST',
+      headers: headers(account),
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (res.ok || res.status === 404) return;
+    await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/stop`, {
+      method: 'POST',
+      headers: headers(account),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    /* best effort: the local account row is removed regardless */
+  }
+}
 export async function fetchPairingCode(
   account: ProviderAccount,
   sessionId: string,
@@ -244,6 +336,7 @@ export async function listMessagesPage(
   chatId: string,
   limit = 100,
   offset = 0,
+  after = '',
 ): Promise<{ messages: any[]; total: number }> {
   const qs = new URLSearchParams({
     chatId,
@@ -251,6 +344,10 @@ export async function listMessagesPage(
     offset: String(Math.max(offset, 0)),
     inlineMedia: 'false',
   });
+  // Keyset paging: `after` anchors the window to a row instead of a count, so a
+  // message arriving mid-sync cannot shift the walk and make it skip or repeat
+  // rows the way `offset` does.
+  if (after) qs.set('after', after);
   const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`);
   return {
     messages: asArray(data, 'messages'),
@@ -292,9 +389,40 @@ export async function getContactById(account: ProviderAccount, sessionId: string
 export function normalizeChatId(input: string): string {
   let id = String(input ?? '').trim();
   if (!id) return id;
-  id = id.replace(/@s\.whatsapp\.net$/, '@c.us');
+  // Strip a multi-device suffix (`628123:12@s.whatsapp.net`) — our own storage
+  // keys never carry it, so a receipt or presence payload that has one would
+  // otherwise never match a conversation.
+  id = id.replace(/^([^@]*):\d+@/, '$1@');
+  id = id.replace(/@s\.whatsapp\.net$/i, '@c.us');
   if (!id.includes('@')) id = `${id}@c.us`;
   return id;
+}
+
+/** Ids allowed as status (story) recipients: phone JIDs and privacy ids only. */
+const STATUS_RECIPIENT_RE = /^((?!10)[1-9]\d{4,19}@c\.us|\d+@lid)$/;
+
+const statusRecipientCache = new Map<string, { at: number; ids: string[] }>();
+
+/**
+ * OpenWA refuses a status post on the Baileys engine unless `recipients` (the
+ * `statusJidList`) is supplied. Build it from the session's contacts and cache
+ * it briefly — posting a story should not cost a 1000-row address-book read.
+ */
+async function statusRecipients(account: ProviderAccount, sessionId: string): Promise<string[]> {
+  const cached = statusRecipientCache.get(sessionId);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.ids;
+  let ids: string[] = [];
+  try {
+    const contacts = await listContacts(account, sessionId, 1000);
+    ids = contacts
+      .map((c) => String(c?.id ?? ''))
+      .filter((id) => STATUS_RECIPIENT_RE.test(id))
+      .slice(0, 256);
+  } catch {
+    ids = [];
+  }
+  if (ids.length > 0) statusRecipientCache.set(sessionId, { at: Date.now(), ids });
+  return ids;
 }
 
 export const openWaProvider: WhatsAppProvider = {
@@ -303,18 +431,28 @@ export const openWaProvider: WhatsAppProvider = {
   async connect(account: ProviderAccount): Promise<ConnectResult> {
     let sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) {
-      const res = await fetch(`${base(account)}/sessions`, {
-        method: 'POST',
-        headers: headers(account),
-        body: JSON.stringify({ name: sanitizeName(account.name) }),
-        signal: AbortSignal.timeout(20_000),
-      });
-      const data = await readJson(res);
-      if (!res.ok) {
-        throw new Error(`OpenWA 建会话失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+      // A 409 here means the name is taken (another account, or a leftover
+      // session on the gateway). Retry with a fresh suffix instead of failing
+      // the whole connect with an unreadable error.
+      let lastError = '';
+      for (let attempt = 0; attempt < 3 && !sessionId; attempt += 1) {
+        const res = await fetch(`${base(account)}/sessions`, {
+          method: 'POST',
+          headers: headers(account),
+          body: JSON.stringify({ name: sanitizeName(account.name) }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        const data = await readJson(res);
+        if (res.ok) {
+          sessionId = String(data.id ?? data.sessionId ?? data.session?.id ?? '');
+          if (!sessionId) lastError = 'OpenWA 未返回 sessionId';
+          break;
+        }
+        lastError = `OpenWA 建会话失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`;
+        if (res.status !== 409) break;
+        await sleep(200);
       }
-      sessionId = String(data.id ?? data.sessionId ?? data.session?.id ?? '');
-      if (!sessionId) throw new Error('OpenWA 未返回 sessionId');
+      if (!sessionId) throw new Error(lastError || 'OpenWA 建会话失败');
     }
 
     await startSession(account, sessionId);
@@ -349,20 +487,29 @@ export const openWaProvider: WhatsAppProvider = {
     return readSessionStatus(account, sessionId);
   },
 
-  async sendText(account: ProviderAccount, chatId: string, text: string, mentions?: string[]): Promise<{ id?: string }> {
+  async logout(account: ProviderAccount): Promise<void> {
+    const sessionId = String(account.config.sessionId ?? '');
+    if (!sessionId) return;
+    await logoutSession(account, sessionId);
+  },
+
+  async sendText(
+    account: ProviderAccount,
+    chatId: string,
+    text: string,
+    mentions?: string[],
+    clientId?: string,
+  ): Promise<{ id?: string }> {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/send-text`, {
-      method: 'POST',
-      headers: headers(account),
-      body: JSON.stringify({ chatId, text, ...(mentions && mentions.length > 0 ? { mentions } : {}) }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    const data = await readJson(res);
-    if (!res.ok) {
-      throw new Error(`OpenWA 发送失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
-    }
-    return { id: String(data.id ?? data.messageId ?? data.key?.id ?? '') || undefined };
+    const data = await postSend(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/messages/send-text`,
+      { chatId, text, ...(mentions && mentions.length > 0 ? { mentions } : {}) },
+      30_000,
+      clientId,
+    );
+    return { id: String(data?.id ?? data?.messageId ?? data?.key?.id ?? '') || undefined };
   },
 
   async requestPairingCode(account: ProviderAccount, phoneNumber: string) {
@@ -372,23 +519,29 @@ export const openWaProvider: WhatsAppProvider = {
     return fetchPairingCode(account, sessionId, phoneNumber);
   },
 
-  async sendReply(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string, mentions?: string[]) {
+  async sendReply(
+    account: ProviderAccount,
+    chatId: string,
+    quotedMessageId: string,
+    text: string,
+    mentions?: string[],
+    clientId?: string,
+  ) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/reply`, {
-      method: 'POST',
-      headers: headers(account),
-      body: JSON.stringify({
+    const data = await postSend(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/messages/reply`,
+      {
         chatId,
         quotedMessageId,
         text,
         ...(mentions && mentions.length > 0 ? { mentions } : {}),
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    const data = await readJson(res);
-    if (!res.ok) throw new Error(`OpenWA 回复失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
-    return { id: String(data.id ?? data.messageId ?? data.key?.id ?? '') || undefined };
+      },
+      30_000,
+      clientId,
+    );
+    return { id: String(data?.id ?? data?.messageId ?? data?.key?.id ?? '') || undefined };
   },
 
   async react(account: ProviderAccount, chatId: string, messageId: string, emoji: string) {
@@ -406,37 +559,49 @@ export const openWaProvider: WhatsAppProvider = {
     }
   },
 
-  async markRead(account: ProviderAccount, chatId: string) {
+  /**
+   * Marks a chat read. On the Baileys engine OpenWA acknowledges single messages
+   * rather than the chat, so without `messageIds` only the newest received
+   * message gets a receipt and everything older stays unread on the phone.
+   */
+  async markRead(account: ProviderAccount, chatId: string, messageIds?: string[]) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return;
-    await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/chats/read`, {
-      method: 'POST',
-      headers: headers(account),
-      body: JSON.stringify({ chatId }),
-      signal: AbortSignal.timeout(20_000),
-    }).catch(() => {});
+    const ids = (messageIds ?? []).filter(Boolean).slice(0, 100);
+    await postJson(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/chats/read`,
+      ids.length > 0 ? { chatId, messageIds: ids } : { chatId },
+      20_000,
+    ).catch(() => {});
   },
 
-  async sendMedia(account: ProviderAccount, chatId: string, media) {
+  async sendMedia(account: ProviderAccount, chatId: string, media, clientId?: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接（缺少 sessionId）');
     const endpoint =
       media.kind === 'image' ? 'send-image' : media.kind === 'audio' ? 'send-audio' : media.kind === 'video' ? 'send-video' : 'send-document';
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/${endpoint}`, {
-      method: 'POST',
-      headers: headers(account),
-      body: JSON.stringify({
+    // `ptt: true` turns the upload into a real voice note (microphone bubble with
+    // waveform). WhatsApp only plays those reliably as OGG/Opus, and OpenWA does
+    // not transcode, so only set it for that container.
+    const voiceNote = media.kind === 'audio' && /^audio\/(ogg|opus)\b/i.test(String(media.mimetype ?? ''));
+    const data = await postSend(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/messages/${endpoint}`,
+      {
         chatId,
         base64: media.base64,
         mimetype: media.mimetype,
-        filename: media.filename,
-        caption: media.caption,
-      }),
-      signal: AbortSignal.timeout(120_000),
-    });
-    const data = await readJson(res);
-    if (!res.ok) throw new Error(`OpenWA 发送媒体失败 ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
-    return { id: String(data.id ?? data.messageId ?? '') || undefined };
+        ...(media.filename ? { filename: media.filename } : {}),
+        ...(media.caption ? { caption: media.caption } : {}),
+        ...(media.mentions && media.mentions.length > 0 ? { mentions: media.mentions } : {}),
+        ...(media.quotedMessageId ? { quotedMessageId: media.quotedMessageId } : {}),
+        ...(voiceNote ? { ptt: true } : {}),
+      },
+      120_000,
+      clientId,
+    );
+    return { id: String(data?.id ?? data?.messageId ?? '') || undefined };
   },
 
   async getMedia(account: ProviderAccount, chatId: string, messageId: string) {
@@ -684,14 +849,14 @@ export const openWaProvider: WhatsAppProvider = {
   async sendLocation(account: ProviderAccount, chatId: string, input: { latitude: number; longitude: number; description?: string; address?: string }) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-location`, { chatId, ...input });
+    const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-location`, { chatId, ...input });
     return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
   },
 
   async sendContact(account: ProviderAccount, chatId: string, input: { name: string; number: string }) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-contact`, {
+    const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-contact`, {
       chatId,
       contactName: input.name,
       contactNumber: input.number,
@@ -702,14 +867,17 @@ export const openWaProvider: WhatsAppProvider = {
   async sendPoll(account: ProviderAccount, chatId: string, input: { name: string; options: string[]; allowMultipleAnswers?: boolean }) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-poll`, { chatId, ...input });
+    const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-poll`, { chatId, ...input });
     return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
   },
 
   async sendSticker(account: ProviderAccount, chatId: string, media: { base64: string; mimetype: string; filename?: string }) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-sticker`, { chatId, ...media });
+    const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-sticker`, {
+      chatId,
+      ...media,
+    });
     return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
   },
 
@@ -816,7 +984,12 @@ export const openWaProvider: WhatsAppProvider = {
   async sendStatusText(account: ProviderAccount, text: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-text`, { text });
+    // `recipients` is mandatory on the Baileys engine; whatsapp-web.js ignores it.
+    const recipients = await statusRecipients(account, sessionId);
+    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-text`, {
+      text,
+      ...(recipients.length > 0 ? { recipients } : {}),
+    });
   },
 
   async sendStatusMedia(account: ProviderAccount, kind: 'image' | 'video' | 'voice', media: { base64: string; mimetype: string; caption?: string }) {
@@ -825,8 +998,10 @@ export const openWaProvider: WhatsAppProvider = {
     // OpenWA SendImageStatusDto / SendVideoStatusDto / SendVoiceStatusDto wrap the
     // media in a nested object; send-voice does not accept a caption.
     const wrapper = kind === 'voice' ? 'audio' : kind;
+    const recipients = await statusRecipients(account, sessionId);
     const body: Record<string, unknown> = {
       [wrapper]: { base64: media.base64, mimetype: media.mimetype },
+      ...(recipients.length > 0 ? { recipients } : {}),
     };
     if (kind !== 'voice' && media.caption) body.caption = media.caption;
     return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-${kind}`, body);
@@ -1103,6 +1278,10 @@ export const openWaProvider: WhatsAppProvider = {
     return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-bulk`, {
       ...(batchId ? { batchId } : {}),
       messages,
+      // Pace inside the batch. Cold-blasting a hundred recipients as fast as the
+      // socket allows is the most reliable way to get a number restricted; the
+      // gateway spaces them out when asked.
+      options: { delayBetweenMessages: 3000 },
     });
   },
 
@@ -1340,18 +1519,35 @@ export const openWaProvider: WhatsAppProvider = {
     await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/chats/pin`, { chatId, pin: pinned });
   },
 
+  /**
+   * Cross-session full-text search. Uses the gateway's own search route: the
+   * message-list route has no `search` parameter, so the old call answered an
+   * unfiltered page that the UI then showed as "search results".
+   */
   async searchGlobal(account: ProviderAccount, query: string, limit = 50) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
     try {
-      const data = await apiGet(
-        account,
-        `/sessions/${encodeURIComponent(sessionId)}/messages?search=${encodeURIComponent(query)}&limit=${limit}`,
-        20_000,
-        1,
-      );
-      const list = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [];
-      return list;
+      const qs = new URLSearchParams({
+        q: query,
+        sessionId,
+        limit: String(Math.min(Math.max(limit, 1), 100)),
+      });
+      const data = await apiGet(account, `/search?${qs}`, 25_000, 1);
+      const hits = Array.isArray(data?.hits) ? data.hits : Array.isArray(data) ? data : [];
+      // Map OpenWA's SearchHit onto the stored-message shape the UI reads.
+      return hits.map((hit: any) => ({
+        id: String(hit?.messageId ?? hit?.id ?? ''),
+        waMessageId: String(hit?.waMessageId ?? ''),
+        chatId: String(hit?.chatId ?? ''),
+        body: String(hit?.body ?? ''),
+        snippet: String(hit?.snippet ?? ''),
+        type: String(hit?.type ?? 'text'),
+        direction: String(hit?.direction ?? ''),
+        from: String(hit?.from ?? ''),
+        timestamp: Number(hit?.timestamp ?? 0),
+        score: Number(hit?.score ?? 0),
+      }));
     } catch {
       return [];
     }
@@ -1360,6 +1556,10 @@ export const openWaProvider: WhatsAppProvider = {
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {
     const event = String(payload?.event ?? payload?.type ?? '');
     if (event && !/message/i.test(event)) return null;
+    // Edits and reactions carry no new message — the webhook route applies them
+    // with a targeted UPDATE. Letting them through here inserted an edited
+    // message as a brand-new duplicate bubble and dropped reactions entirely.
+    if (/^message\.(edited|reaction|receipt)$/i.test(event)) return null;
 
     const data = payload?.data ?? payload ?? {};
     const message = data.message ?? data.msg ?? data ?? {};
@@ -1375,13 +1575,17 @@ export const openWaProvider: WhatsAppProvider = {
 
     // Deletion notices: OpenWA surfaces them as message.revoked (or a revoked
     // flag on a re-delivered payload). There is no text to show — just mark it.
+    // Reconcile on `revokedId` (the original message). On whatsapp-web.js `id`
+    // is the revocation NOTICE, a distinct message whose id matches no stored
+    // row, so using it made every delete silently do nothing.
     const revoked =
       /revoked/i.test(event) ||
       Boolean(message?.revoked ?? message?.isRevoked ?? data?.revoked ?? data?.isRevoked);
     if (revoked) {
-      if (!waMessageId) return null;
+      const revokedId = String(data?.revokedId ?? message?.revokedId ?? message?.key?.id ?? '') || waMessageId;
+      if (!revokedId) return null;
       return {
-        waMessageId,
+        waMessageId: revokedId,
         waChatId: normalizeChatId(String(message?.chatId ?? data?.chatId ?? message?.from ?? data?.from ?? '')),
         text: '[已撤回]',
         type: 'revoked',

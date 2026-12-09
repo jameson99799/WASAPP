@@ -85,25 +85,53 @@ function candidateDbPaths(): string[] {
     ...(config.openwaDbPath ? [path.resolve(config.openwaDbPath)] : []),
     path.resolve(cwd, '../OpenWA/data/openwa.sqlite'),
     path.resolve(cwd, 'OpenWA/data/openwa.sqlite'),
-    '/home/ubuntu/WASAPP/OpenWA/data/openwa.sqlite',
   ];
 }
 
+/**
+ * One shared read-only handle instead of open/close per query.
+ *
+ * These helpers are called in loops — `lookupLidPhone` once per message row and
+ * once per group participant — so opening the gateway's SQLite file (parse the
+ * schema, acquire locks) on every single call turned one chat read into
+ * hundreds of opens. Read-only keeps us from ever writing into OpenWA's own
+ * database, and SQLite/WAL happily serves concurrent readers.
+ */
+let cachedDb: { db: DatabaseSync; path: string } | null = null;
+
 function openDb(): { db: DatabaseSync; path: string } | null {
+  if (cachedDb) return cachedDb;
   for (const dbPath of candidateDbPaths()) {
     if (!existsSync(dbPath)) continue;
     try {
-      try {
-        return { db: new DatabaseSync(dbPath, { readOnly: true }), path: dbPath };
-      } catch {
-        // Some SQLite/WAL combinations refuse read-only opens; reading still does not write.
-        return { db: new DatabaseSync(dbPath), path: dbPath };
-      }
+      cachedDb = { db: new DatabaseSync(dbPath, { readOnly: true }), path: dbPath };
+      return cachedDb;
     } catch {
-      /* try the next candidate */
+      // A WAL database open read-only still needs write access to the `-shm`
+      // sidecar, which fails when the gateway runs as another user. Open it
+      // normally but pin the connection to read-only so we can never write into
+      // OpenWA's own database.
+      try {
+        const db = new DatabaseSync(dbPath);
+        db.exec('PRAGMA query_only = 1');
+        cachedDb = { db, path: dbPath };
+        return cachedDb;
+      } catch {
+        /* try the next candidate */
+      }
     }
   }
   return null;
+}
+
+/** Drops the cached handle (file replaced, or a query failed). */
+function resetDb(): void {
+  try {
+    cachedDb?.db.close();
+  } catch {
+    /* ignore */
+  }
+  cachedDb = null;
 }
 
 /** Resolve a short message key to the full serialized id OpenWA stores (for reply/quote). */
@@ -134,11 +162,7 @@ export function lookupStoredMessageId(sessionId: string, messageId: string): str
   } catch {
     return null;
   } finally {
-    try {
-      opened.db.close();
-    } catch {
-      /* ignore */
-    }
+    /* the handle is shared and stays open (see resetDb) */
   }
 }
 
@@ -160,13 +184,12 @@ export function lookupLidsForPhone(phone: string): string[] {
     phoneLidsCache.set(digits, { value, at: Date.now() });
     return value;
   } catch {
+    // A failed read usually means the file was replaced under us; drop the
+    // handle so the next call reopens it instead of failing forever.
+    resetDb();
     return [];
   } finally {
-    try {
-      opened.db.close();
-    } catch {
-      /* ignore */
-    }
+    /* the handle is shared and stays open (see resetDb) */
   }
 }
 
@@ -260,11 +283,7 @@ export function lookupStoredSenders(
   } catch {
     return result;
   } finally {
-    try {
-      opened.db.close();
-    } catch {
-      /* ignore */
-    }
+    /* the handle is shared and stays open (see resetDb) */
   }
 }
 
@@ -287,11 +306,7 @@ export function lookupLidPhone(lid: string): string | null {
   } catch {
     return null;
   } finally {
-    try {
-      opened.db.close();
-    } catch {
-      /* ignore */
-    }
+    /* the handle is shared and stays open (see resetDb) */
   }
 }
 
@@ -333,11 +348,7 @@ function loadStoredMessage(sessionId: string, messageIds: string[], shortIds: st
   } catch {
     return null;
   } finally {
-    try {
-      opened.db.close();
-    } catch {
-      /* ignore */
-    }
+    /* the handle is shared and stays open (see resetDb) */
   }
 }
 

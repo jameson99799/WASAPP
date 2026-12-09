@@ -9,6 +9,13 @@
 
 ## 界面预览
 
+界面按 **WhatsApp Web** 重做：左侧图标栏 + 会话面板 + 聊天面板，浅色 / 深色跟随系统；
+气泡、蓝双勾、未读绿点、胶囊型输入框、米色聊天壁纸都与 WhatsApp Web 一致。
+手机上为「列表 → 聊天」单栏切换 + 底部导航。
+
+> `docs/screenshots/` 里的图仍是改版前的界面。需要更新时：先把服务跑起来，再执行
+> `node scripts/shots.mjs`（默认用系统 Edge，可改 `SHOT_BASE` / `SHOT_OUT`）。
+
 | 会话列表 | 聊天（原文 + 译文） |
 |---|---|
 | ![](docs/screenshots/list-mobile.png) | ![](docs/screenshots/chat-mobile.png) |
@@ -24,8 +31,14 @@
 ## 功能
 
 - **多账号**：新增多个 WhatsApp 账号，顶部 chip 切换，会话按账号隔离
-- **历史同步**：账号级一键回填 OpenWA 已有聊天与历史消息；单个会话也可单独同步
+- **WhatsApp Web 界面**：桌面左侧图标栏 + 会话面板 + 聊天面板，移动端单栏 + 底部导航；浅色/深色跟随系统
+- **连接管理**：可主动「退出登录」或删账号时自动向 OpenWA 注销设备（不再留僵尸设备）
+- **历史同步**：账号级一键回填 OpenWA 已有聊天与历史消息；单个会话也可单独同步（keyset 游标，同步中不丢行）
 - **会话工作台**：未读、置顶、搜索、实时推送（WebSocket）
+- **会话内搜索 / 上滑加载更早消息 / 未读分割线 / 跳到底部**：长会话不再只看到最新 800 条
+- **置顶消息条**：会话内置顶的消息显示在头部下方，点一下跳过去
+- **群 @ 提及补全**：输入 `@` 弹成员列表，选中自动补号码
+- **全文搜索**：SQLite FTS5（trigram 分词，中文按片段也能搜到），退化时自动回落到 LIKE
 - **双向翻译**：收到消息自动译成你的语言；草稿一键译成客户语言（发送前可预览）
 - **整段/单条翻译**：会话头部一键翻译整个会话，每条消息也可单独点「译」
 - **多引擎**：每个 AI 接口可单独配置、测连通、拉模型列表、设默认
@@ -106,11 +119,17 @@ $env:JAVA_HOME='<JDK 17+>'
    docker exec openwa-api cat /app/data/.api-key   # 复制 API Key
    ```
 
-2. App「设置 → 账号 → +」：类型 `OpenWA`，Base URL `http://<服务器>:2785/api`，填 API Key
+2. App「设置 → 账号 → +」：类型 `OpenWA`，填 Base URL 与 API Key：
+   - **跟本项目一起用 docker compose 起**（`docker compose --profile openwa up -d`）：
+     Base URL 填 `http://openwa:2785/api`（服务名，容器之间直连）。
+   - **OpenWA 装在别处 / 裸机**：填 `http://<服务器>:2785/api`。
+   - 不要填 `127.0.0.1`，那在容器里指的是容器自己。
 3. 点「连接」→ 用手机 WhatsApp「关联设备」扫码 → 状态变 connected
    - **同一台手机**：在二维码弹窗里用「手机号配对」→ 获取 8 位配对码 → WhatsApp → 设置 → 关联设备 → 用手机号关联 → 输入配对码
-4. 设置 `PUBLIC_BASE_URL` 后，连接时会自动向 OpenWA 注册 Webhook（事件 `message.received`）；失败可在 OpenWA 面板手动添加
-5. 建议设置 `WEBHOOK_SECRET`，App 会把密钥带进 Webhook URL
+4. 配好公网地址后，连接时会自动向 OpenWA 注册 Webhook；失败可在 OpenWA 面板手动添加。
+   地址取 `PUBLIC_BASE_URL`，或 App 里「设置 → 手机端连接 → 服务器地址」填的值（二选一）。
+5. 设了 `WEBHOOK_SECRET` 后，注册时会把它作为 OpenWA webhook 的 `secret` 下发，
+   同时 App 会校验 `X-OpenWA-Signature`（HMAC-SHA256），旧式的 `?secret=` 参数仍然兼容。
 
 > ⚠️ OpenWA 基于非官方协议（Baileys），违反 WhatsApp 服务条款，**号码有被封风险**。先用小号测试；正式商用请切换官方 Cloud API（「设置 → 账号」选 `官方 Cloud API`，填 `phoneNumberId` + `accessToken`，Webhook 指向 `/api/webhooks/cloud/<accountId>`）。
 
@@ -196,6 +215,16 @@ npm start          # 自动托管 ../web/dist，同源无 CORS
 
 建议用 Caddy/Nginx 反代 8787 并启用 HTTPS（PWA、剪贴板、摄像头都要求安全上下文）。
 
+## 安全 / 运维说明
+
+- **访问密钥只用于登录**；WebSocket 握手改用一次性 ticket（`POST /api/ws-ticket`，60 秒有效、用后即焚），
+  令牌不再出现在 URL 和反代日志里。
+- **头像代理 `/api/avatar` 需要带 `token`**，不再是公开的抓取代理；磁盘缓存按 3000 个文件封顶。
+- 全站返回 `Content-Security-Policy` / `X-Content-Type-Options` / `Referrer-Policy` / `Permissions-Policy`。
+- `GET /api/export` 导出全量数据（含 AI Key 与访问密钥，注意保管）。
+- AI 请求全局并发上限 4（`AI_CONCURRENCY`），避免批量翻译/转写把上游打成 429。
+- 群发在 UI 上需要二次确认，批次之间强制间隔 15 秒，网关内部再按 3 秒/条节流。
+
 ## 验证
 
 ```powershell
@@ -204,9 +233,16 @@ node scripts/smoke-test.mjs
 
 覆盖：登录 → 账号/会话 → 模拟收消息 → 入库 → 回复 → AI 配置 → 翻译。当前全部通过。
 
+Webhook 行为单独验证（签名、编辑、表情、撤回、状态回执、会话上下线）：
+
+```powershell
+node scripts/verify-webhook.mjs   # 需要先启动服务，默认 http://127.0.0.1:8791
+```
+
 其他已完成的验证：
 - `npm run typecheck`（server）、`npm run build`（web）
-- Puppeteer 实测移动端/桌面端布局与页面截图（`docs/screenshots/`）
+- `npm run build`（server）后用 `node dist/index.js` 实际启动（与 Docker 镜像同一套产物）
+- Puppeteer 实测移动端/桌面端布局与页面截图（`scripts/shots.mjs`，需要本机有 Edge/Chrome）
 - APK 构建成功（`wa-crm-debug.apk`）
 
 ## 安全与合规

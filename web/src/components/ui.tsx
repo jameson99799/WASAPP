@@ -29,6 +29,8 @@ export const IconSend = svg(<><path d="M22 2L11 13" /><path d="M22 2l-7 20-4-9-9
 export const IconSpark = svg(<><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" /><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" /></>);
 export const IconSettings = svg(<><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z" /></>);
 export const IconChat = svg(<path d="M21 11.5a8.4 8.4 0 01-9.4 8.4 8.5 8.5 0 01-3.9-1L3 21l1.7-4.4a8.4 8.4 0 01-1-3.9A8.5 8.5 0 0112 3a8.4 8.4 0 019 8.5z" />);
+export const IconContact = svg(<><circle cx="12" cy="9" r="3.4" /><path d="M4.5 20.5a7.5 7.5 0 0115 0" /></>);
+export const IconStatus = svg(<><circle cx="12" cy="12" r="8" strokeDasharray="2.4 3.2" /><circle cx="12" cy="12" r="4.4" /></>);
 export const IconBook = svg(<><path d="M4 19.5A2.5 2.5 0 016.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z" /></>);
 export const IconPlus = svg(<><path d="M12 5v14" /><path d="M5 12h14" /></>);
 export const IconSearch = svg(<><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></>);

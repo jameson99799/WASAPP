@@ -77,3 +77,32 @@ export function verifyToken(token: string | undefined | null): boolean {
   if (!sessionId || sessionId.length < 8 || sessionId.length > 64) return false;
   return safeEqual(sig, sign(`v2.${sessionId}.${exp}`));
 }
+
+/**
+ * Short-lived, single-use ticket for the WebSocket handshake.
+ *
+ * Browsers cannot set headers on a WebSocket, so the bearer token used to ride
+ * in the URL and ended up in every access log and proxy trace. A 60-second
+ * ticket that is consumed on first use has the same convenience without the
+ * long-lived secret in the logs.
+ */
+const wsTickets = new Map<string, number>();
+const WS_TICKET_TTL_MS = 60_000;
+
+export function issueWsTicket(): string {
+  const now = Date.now();
+  for (const [key, exp] of wsTickets) {
+    if (exp < now) wsTickets.delete(key);
+  }
+  const ticket = randomBytes(18).toString('base64url');
+  wsTickets.set(ticket, now + WS_TICKET_TTL_MS);
+  return ticket;
+}
+
+export function consumeWsTicket(ticket: string | undefined | null): boolean {
+  if (!ticket) return false;
+  const exp = wsTickets.get(ticket);
+  if (exp === undefined) return false;
+  wsTickets.delete(ticket);
+  return exp > Date.now();
+}

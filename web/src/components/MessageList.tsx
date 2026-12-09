@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { Fragment, memo } from 'react';
 import type { Message, GroupParticipant } from '../types';
 import { digitsOf, formatMentions, senderTitle } from '../contact';
 import { WhatsAppText } from './format';
@@ -66,6 +66,10 @@ interface Props {
   onReply: (message: Message) => void;
   onMenu: (message: Message) => void;
   onTicks: (message: Message) => void;
+  /** First message that was unread when the chat was opened (WhatsApp divider). */
+  unreadAnchorId?: string | null;
+  /** Message to flash after "jump to message" from search / pinned banner. */
+  highlightId?: string | null;
 }
 
 const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -73,6 +77,9 @@ const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 interface RowProps {
   message: Message;
   previous: Message | undefined;
+  /** Same sender and direction as the message above: WhatsApp drops the tail
+   *  and tightens the gap instead of repeating the bubble pointer. */
+  grouped: boolean;
   isGroup: boolean;
   participants: GroupParticipant[];
   senderPhones: Record<string, string>;
@@ -81,6 +88,7 @@ interface RowProps {
   transcribing: boolean;
   translating: boolean;
   reacting: boolean;
+  highlighted: boolean;
   onSenderClick: Props['onSenderClick'];
   onOpenMedia: Props['onOpenMedia'];
   onTranscribe: Props['onTranscribe'];
@@ -98,6 +106,7 @@ interface RowProps {
 const MessageRow = memo(function MessageRow({
   message: m,
   previous,
+  grouped,
   isGroup,
   participants,
   senderPhones,
@@ -106,6 +115,7 @@ const MessageRow = memo(function MessageRow({
   transcribing,
   translating,
   reacting,
+  highlighted,
   onSenderClick,
   onOpenMedia,
   onTranscribe,
@@ -150,7 +160,10 @@ const MessageRow = memo(function MessageRow({
   return (
     <>
       {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
-      <div className={`msg-row ${m.direction}`}>
+      <div
+        className={`msg-row ${m.direction}${grouped ? ' grouped' : ''}${highlighted ? ' highlighted' : ''}`}
+        data-mid={m.id}
+      >
         <div className="bubble">
           {isGroup && m.direction === 'in' && (
             <button
@@ -276,10 +289,13 @@ function MessageListImpl({
   onReply,
   onMenu,
   onTicks,
+  unreadAnchorId,
+  highlightId,
 }: Props) {
   return (
     <>
       {messages.map((m, index) => {
+        const previous = messages[index - 1];
         const auto =
           m.type === 'image' || m.type === 'sticker'
             ? autoImages
@@ -288,11 +304,21 @@ function MessageListImpl({
               : m.type === 'audio' || m.type === 'voice' || m.type === 'ptt'
                 ? autoAudio
                 : false;
+        const grouped = Boolean(
+          previous &&
+            previous.direction === m.direction &&
+            new Date(previous.createdAt).toDateString() === new Date(m.createdAt).toDateString() &&
+            (previous.senderId ?? previous.senderPhone ?? '') === (m.senderId ?? m.senderPhone ?? ''),
+        );
         return (
-          <MessageRow
-            key={m.id}
-            message={m}
-            previous={messages[index - 1]}
+          <Fragment key={m.id}>
+            {unreadAnchorId === m.id && <div className="unread-divider">未读消息</div>}
+            <MessageRow
+              key={m.id}
+              message={m}
+              previous={previous}
+              grouped={grouped}
+              highlighted={highlightId === m.id}
             isGroup={isGroup}
             participants={participants}
             senderPhones={senderPhones}
@@ -309,7 +335,8 @@ function MessageListImpl({
             onReply={onReply}
             onMenu={onMenu}
             onTicks={onTicks}
-          />
+            />
+          </Fragment>
         );
       })}
     </>

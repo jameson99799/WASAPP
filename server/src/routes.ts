@@ -1,9 +1,9 @@
 ﻿import type { FastifyInstance, FastifyReply } from 'fastify';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueToken, webhookSecret } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueToken, issueWsTicket, verifyToken, webhookSecret } from './auth.js';
 import {
   accountPairingCode,
   accountQr,
@@ -84,6 +84,8 @@ import {
   getMessageReactions,
   getMessageReceipts,
   getSetting,
+  publicWebhookBase,
+  logoutAccount,
   getSyncJob,
   ingest,
   leaveGroup,
@@ -104,6 +106,9 @@ import {
   removeConversationLabel,
   resetAllSyncStatuses,
   searchMessages,
+  searchInConversation,
+  listMessagesBefore,
+  listPinnedMessages,
   sendAlbum,
   sendContactCard,
   sendLocation,
@@ -141,6 +146,27 @@ const ERROR_STATUS: Record<string, number> = {
   NOT_FOUND: 404,
   EMPTY_TEXT: 400,
 };
+
+/**
+ * Finds our row for a WhatsApp message id. Falls back to a suffix match because
+ * OpenWA/WhatsApp ids come in both `true_<chat>_<hash>` and bare `<hash>` forms.
+ */
+function findMessageByWaId(db: any, accountId: string, waId: string): any {
+  if (!waId) return null;
+  const exact = db
+    .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+    .get(accountId, waId);
+  if (exact) return exact;
+  const short = waId.split('_').pop() ?? '';
+  if (short.length < 5) return null;
+  return (
+    db
+      .prepare(
+        "SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(accountId, `%${short.replace(/[\\%_]/g, (ch: string) => `\\${ch}`)}`) ?? null
+  );
+}
 
 function fail(reply: FastifyReply, error: any) {
   const code = String(error?.code ?? '');
@@ -278,8 +304,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/accounts/:id', async (req, reply) => {
     try {
-      deleteAccount((req.params as any).id);
+      const id = String((req.params as any).id);
+      // Unlink the device on the gateway first, otherwise the WhatsApp session
+      // keeps running (and shows up on the phone's linked devices) forever.
+      await logoutAccount(id);
+      deleteAccount(id);
       return { ok: true };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/logout', async (req, reply) => {
+    try {
+      const id = String((req.params as any).id);
+      await logoutAccount(id);
+      getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', id);
+      return { ok: true, status: 'disconnected' };
     } catch (e) {
       return fail(reply, e);
     }
@@ -493,6 +534,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         replyToWaId: body.replyToWaId ? String(body.replyToWaId) : undefined,
         sendText: body.sendText ? String(body.sendText) : undefined,
         originalText: body.originalText ? String(body.originalText) : undefined,
+        // The client's optimistic-message id doubles as the OpenWA
+        // Idempotency-Key: retrying the same send cannot duplicate it.
+        clientId: body.clientId ? String(body.clientId).slice(0, 200) : undefined,
       });
     } catch (e) {
       return fail(reply, e);
@@ -508,6 +552,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       let mimetype = '';
       let filename: string | undefined;
       let caption: string | undefined;
+      let clientId: string | undefined;
       if (req.isMultipart()) {
         // FormData upload: the file arrives raw from disk — no base64/dataURL
         // doubling in client or server memory.
@@ -518,6 +563,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
             filename = part.filename;
           } else if (part.fieldname === 'caption') {
             caption = String((part as any).value ?? '') || undefined;
+          } else if (part.fieldname === 'clientId') {
+            clientId = String((part as any).value ?? '').slice(0, 200) || undefined;
           }
         }
       } else {
@@ -528,6 +575,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         mimetype = String(body.mimetype);
         filename = body.filename ? String(body.filename) : undefined;
         caption = body.caption ? String(body.caption) : undefined;
+        clientId = body.clientId ? String(body.clientId).slice(0, 200) : undefined;
       }
       if (!buffer || buffer.length === 0) return reply.code(400).send({ error: '文件为空' });
       if (buffer.length > 25 * 1024 * 1024) return reply.code(413).send({ error: '文件超过 25MB' });
@@ -536,6 +584,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         mimetype: mimetype || 'application/octet-stream',
         filename,
         caption,
+        clientId,
       });
     } catch (e) {
       return fail(reply, e);
@@ -583,6 +632,24 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     return conversationDto(id);
   });
+
+  /** Single-use ticket so the WebSocket URL does not carry the bearer token. */
+  app.post('/api/ws-ticket', async () => ({ ticket: issueWsTicket() }));
+
+  app.get('/api/conversations/:id/search', async (req) => {
+    const { q, limit } = req.query as any;
+    return searchInConversation(String((req.params as any).id), String(q ?? ''), Number(limit) || 50);
+  });
+
+  /** One page of older messages, for infinite scroll-up. */
+  app.get('/api/conversations/:id/messages/page', async (req) => {
+    const { before, limit } = req.query as any;
+    return listMessagesBefore(String((req.params as any).id), Number(before) || 0, Number(limit) || 60);
+  });
+
+  app.get('/api/conversations/:id/pinned', async (req) =>
+    listPinnedMessages(String((req.params as any).id), Number((req.query as any).limit) || 5),
+  );
 
   // ---------- messages ----------
   app.get('/api/messages/:id/media-debug', async (req, reply) => {
@@ -879,6 +946,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
   app.get('/api/avatar', async (req, reply) => {
+    // <img src> cannot send an Authorization header, so this route sits outside
+    // the Bearer guard and takes the token as a query parameter instead. Without
+    // it the proxy was an unauthenticated fetcher anyone could point at our
+    // bandwidth and disk.
+    const token = (req.query as any).token;
+    if (!verifyToken(typeof token === 'string' ? token : undefined)) {
+      return reply.code(401).send({ error: 'unauthorized' });
+    }
     const raw = String((req.query as any).url ?? '');
     let target: URL;
     try {
@@ -987,7 +1062,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       translateHotkey: getSetting('translate_hotkey', 'F4'),
       hotkeyRepeatSeconds: Number(getSetting('hotkey_repeat_seconds', '5')) || 5,
       accessKey: currentAccessKey(),
-      serverAddress: getSetting('server_address', config.publicBaseUrl || 'http://43.159.129.164:18787'),
+      serverAddress: getSetting('server_address', config.publicBaseUrl || ''),
       publicBaseUrl: config.publicBaseUrl,
     };
   }
@@ -1066,7 +1141,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/accounts/:id/webhook-url', async (req) => {
     const { id } = req.params as any;
-    const base = getSetting('server_address', config.publicBaseUrl) || 'https://<你的域名>';
+    const base = publicWebhookBase() || 'https://<你的域名>';
     const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
     return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
   });
@@ -1076,6 +1151,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   function likeEscape(value: string): string {
     return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
   }
+  /** Verifies `X-OpenWA-Signature: sha256=<hex>` over the raw request body. */
+  function validSignature(req: any, secret: string): boolean {
+    const header = req.headers['x-openwa-signature'];
+    if (typeof header !== 'string' || !header.startsWith('sha256=')) return false;
+    const raw = req.rawBody;
+    if (typeof raw !== 'string' && !Buffer.isBuffer(raw)) return false;
+    const expected = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+    const a = Buffer.from(header);
+    const b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
   app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
     const { accountId } = req.params as any;
     const account = accountRow(accountId);
@@ -1086,13 +1173,66 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!expectedSecret) {
       return reply.code(503).send({ error: 'WEBHOOK_SECRET 未配置，webhook 已禁用' });
     }
-    const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
-    const expected = Buffer.from(expectedSecret);
-    const provided = Buffer.from(got);
-    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
-      return reply.code(401).send({ error: 'invalid webhook secret' });
+    // OpenWA signs the body with the `secret` set on the webhook. Older
+    // registrations used the `?secret=` query parameter instead; accept either.
+    const signed = validSignature(req, expectedSecret);
+    if (!signed) {
+      const got = String((req.query as any)?.secret ?? req.headers['x-webhook-secret'] ?? '');
+      const expected = Buffer.from(expectedSecret);
+      const provided = Buffer.from(got);
+      if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+        return reply.code(401).send({ error: 'invalid webhook secret' });
+      }
     }
     const payload = req.body as any;
+    const eventName = String(payload?.event ?? '');
+
+    // ---- message.edited: the text of an existing message changed ----------
+    if (eventName === 'message.edited') {
+      const data = payload.data ?? {};
+      const waId = String(data.messageId ?? data.id ?? '');
+      const body = typeof data.body === 'string' ? data.body : undefined;
+      if (!waId) return { ok: true, ignored: true };
+      const db = getDb();
+      const row = findMessageByWaId(db, accountId, waId);
+      if (row && body !== undefined) {
+        db.prepare('UPDATE messages SET text = ?, translation = NULL WHERE id = ?').run(body, row.id);
+        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
+        broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+      }
+      return { ok: true };
+    }
+
+    // ---- message.reaction: someone added/changed/removed a reaction -------
+    if (eventName === 'message.reaction') {
+      const data = payload.data ?? {};
+      const waId = String(data.messageId ?? data.id ?? '');
+      const reaction = String(data.reaction ?? '');
+      if (!waId) return { ok: true, ignored: true };
+      const db = getDb();
+      const row = findMessageByWaId(db, accountId, waId);
+      if (row) {
+        db.prepare('UPDATE messages SET reaction = ? WHERE id = ?').run(reaction || null, row.id);
+        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
+        broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+      }
+      return { ok: true };
+    }
+
+    // ---- session lifecycle: keep the account chip honest -------------------
+    if (eventName === 'session.status' || eventName === 'session.disconnected' || eventName === 'session.authenticated') {
+      const data = payload.data ?? {};
+      const status =
+        eventName === 'session.disconnected'
+          ? 'disconnected'
+          : eventName === 'session.authenticated'
+            ? 'connected'
+            : String(data.status ?? 'unknown');
+      getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run(status, accountId);
+      broadcast({ type: 'account.updated', accountId, status });
+      return { ok: true };
+    }
+
     if (payload?.event === 'message.ack' || payload?.event === 'message.failed') {
       const data = payload.data ?? {};
       const waId = String(data.messageId ?? data.id ?? '');
@@ -1815,6 +1955,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/dev/simulate', async (req, reply) => {
     const body = (req.body ?? {}) as any;
     const accounts = listAccounts();
+    // Only available while the demo (mock) account exists. It writes a fake
+    // message into the real database, so a production install running with
+    // SEED_DEMO=0 must not expose it.
+    if (!accounts.some((a) => a.provider === 'mock')) {
+      return reply.code(403).send({ error: '演示模式未启用' });
+    }
     const accountId = body.accountId || accounts.find((a) => a.provider === 'mock')?.id || accounts[0]?.id;
     if (!accountId) return reply.code(400).send({ error: '没有可用账号' });
     const message = ingest(accountId, {
@@ -1828,11 +1974,29 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true, messageId: message?.id ?? null };
   });
 
+  /** Full data export (backup). Secrets are included — treat the file as a credential. */
+  app.get('/api/export', async (req, reply) => {
+    const db = getDb();
+    const tables = ['accounts', 'contacts', 'conversations', 'messages', 'templates', 'ai_configs', 'settings'];
+    const dump: Record<string, unknown[]> = {};
+    for (const table of tables) {
+      dump[table] = db.prepare(`SELECT * FROM ${table}`).all() as unknown[];
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    reply.header('Content-Disposition', `attachment; filename="wa-crm-${stamp}.json"`);
+    return {
+      exportedAt: new Date().toISOString(),
+      version: 1,
+      warning: '包含 AI Key 与访问密钥，请勿外传',
+      tables: dump,
+    };
+  });
+
   // ---------- health ----------
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.8.3',
+    version: '0.9.0',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

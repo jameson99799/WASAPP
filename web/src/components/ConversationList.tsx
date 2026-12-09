@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useEffect } from 'react';
 import type { Account, Conversation, ContactListItem } from '../types';
 import { countryClock } from '../timezone';
 import { contactTitle } from '../contact';
-import { Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, LangPill, listTime } from './ui';
+import {
+  Avatar, IconPin, IconRefresh, IconSearch, IconSettings, IconZap, listTime,
+} from './ui';
 
 export interface SearchHit {
   id: string;
@@ -34,6 +37,8 @@ interface Props {
   timeColor: string;
 }
 
+type Filter = 'all' | 'unread' | 'groups';
+
 export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query, searchResults,
@@ -41,65 +46,102 @@ export function ConversationList(props: Props) {
     timeColor,
   } = props;
 
+  // Re-render every 30s so the country clocks in the list stay current.
   const [, setClockTick] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(() => setClockTick((n) => n + 1), 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
+  const [filter, setFilter] = useState<Filter>('all');
+  const visible = useMemo(() => {
+    if (filter === 'unread') return conversations.filter((c) => c.unread > 0);
+    if (filter === 'groups') return conversations.filter((c) => c.isGroup);
+    return conversations;
+  }, [conversations, filter]);
+
+  const account = accounts.find((a) => a.id === activeAccount);
+  const unreadCount = conversations.reduce((n, c) => n + c.unread, 0);
+
   return (
     <div className="list-wrap">
       <header className="list-head">
         <div className="list-title">
           <h1>会话</h1>
-          <span className="brand-sub">WA 客服台</span>
+          <span className="brand-sub">
+            {account ? account.name : accounts.length > 1 ? `${accounts.length} 个账号` : 'WA 客服台'}
+          </span>
         </div>
         <div className="list-actions">
           {accounts.some((a) => a.provider === 'openwa') && (
             <button
               className="icon-btn"
-              title="同步所有账号的历史消息"
+              title={syncing ? '正在同步…' : '同步所有账号的历史消息'}
+              aria-label="同步历史消息"
               onClick={onSyncAll}
               disabled={syncing}
             >
-              <IconRefresh />
+              {syncing ? <span className="spinner" /> : <IconRefresh />}
             </button>
           )}
           {canSimulate && (
-            <button className="icon-btn" title="模拟一条客户消息（测试翻译链路）" onClick={onSimulate}>
+            <button className="icon-btn" title="模拟一条客户消息（测试翻译链路）" aria-label="模拟消息" onClick={onSimulate}>
               <IconZap />
             </button>
           )}
-          <button className="icon-btn" title="设置" onClick={onOpenSettings}>
+          <button className="icon-btn" title="设置" aria-label="设置" onClick={onOpenSettings}>
             <IconSettings />
           </button>
         </div>
       </header>
 
-      <div className="chips">
-        <button className={`chip ${activeAccount === '' ? 'on' : ''}`} onClick={() => onAccountChange('')}>
-          全部
-        </button>
-        {accounts.map((a) => (
-          <button
-            key={a.id}
-            className={`chip ${activeAccount === a.id ? 'on' : ''}`}
-            onClick={() => onAccountChange(a.id)}
-            title={`${a.name} · ${a.status}`}
-          >
-            <span className={`dot ${a.status === 'connected' ? 'dot-on' : 'dot-off'}`} />
-            {a.name}
+      {accounts.length > 0 && (
+        <div className="chips">
+          <button className={`chip ${activeAccount === '' ? 'on' : ''}`} onClick={() => onAccountChange('')}>
+            全部
           </button>
-        ))}
-      </div>
+          {accounts.map((a) => (
+            <button
+              key={a.id}
+              className={`chip ${activeAccount === a.id ? 'on' : ''}`}
+              onClick={() => onAccountChange(a.id)}
+              title={`${a.name} · ${a.status}`}
+            >
+              <span className={`dot ${/connect|ready|online|open|auth/i.test(a.status) ? 'dot-on' : 'dot-off'}`} />
+              {a.name}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="search">
-        <IconSearch size={18} />
+        <IconSearch size={17} />
         <input
           placeholder="搜索联系人或消息"
           value={query}
           onChange={(e) => onQuery(e.target.value)}
+          aria-label="搜索联系人或消息"
         />
+      </div>
+
+      <div className="filter-tabs" role="tablist" aria-label="会话筛选">
+        {(
+          [
+            ['all', '全部'],
+            ['unread', unreadCount > 0 ? `未读 ${unreadCount}` : '未读'],
+            ['groups', '群组'],
+          ] as [Filter, string][]
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            role="tab"
+            aria-selected={filter === key}
+            className={`filter-tab ${filter === key ? 'on' : ''}`}
+            onClick={() => setFilter(key)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       <div className="conv-list">
@@ -108,6 +150,7 @@ export function ConversationList(props: Props) {
             <h4 className="tpl-cat">消息搜索结果</h4>
             {searchResults.slice(0, 30).map((hit) => (
               <button key={hit.id} className="conv search-hit" onClick={() => onOpenHit(hit)}>
+                <Avatar name={hit.contactName || '?'} size={49} />
                 <div className="conv-main">
                   <div className="conv-row">
                     <span className="conv-name">{hit.contactName}</span>
@@ -119,13 +162,17 @@ export function ConversationList(props: Props) {
             ))}
           </>
         )}
-        {conversations.length === 0 && !query.trim() && (
+
+        {visible.length === 0 && (
           <div className="empty-list">
-            <p>还没有会话</p>
-            <p className="muted">连接 WhatsApp 账号或模拟一条消息开始测试</p>
+            <p>{filter === 'unread' ? '没有未读会话' : filter === 'groups' ? '没有群组会话' : '还没有会话'}</p>
+            <p className="muted">
+              {filter === 'all' ? '连接 WhatsApp 账号或模拟一条消息开始测试' : '换个筛选条件看看'}
+            </p>
           </div>
         )}
-        {conversations.map((c) => {
+
+        {visible.map((c) => {
           const last = c.lastMessage;
           const preview = last ? last.translation || last.text : '暂无消息';
           const isOut = last?.direction === 'out';
@@ -136,7 +183,7 @@ export function ConversationList(props: Props) {
               className={`conv ${activeId === c.id ? 'on' : ''}`}
               onClick={() => onSelect(c)}
             >
-              <Avatar name={contactTitle(c.contact, c.isGroup)} size={48} src={c.contact.avatar} />
+              <Avatar name={contactTitle(c.contact, c.isGroup)} size={49} src={c.contact.avatar} />
               <div className="conv-main">
                 <div className="conv-row">
                   <span className="conv-name">
@@ -171,3 +218,5 @@ export function ConversationList(props: Props) {
     </div>
   );
 }
+
+export type { ContactListItem };

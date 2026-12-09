@@ -24,14 +24,36 @@ export function setToken(next: string | null): void {
   else localStorage.removeItem('wa_token');
 }
 
-export function wsUrl(tokenValue: string): string {
+/**
+ * WebSocket URL. Browsers cannot set an Authorization header on a WebSocket, so
+ * the handshake uses a short-lived single-use ticket instead of the bearer
+ * token — that keeps the long-lived secret out of proxy/access logs.
+ * Falls back to `?token=` if the ticket endpoint is unavailable.
+ */
+export async function wsUrl(tokenValue: string): Promise<string> {
+  let ticket = '';
+  try {
+    const res = await fetch(`${apiBase}/api/ws-ticket`, {
+      method: 'POST',
+      headers: tokenValue ? { Authorization: `Bearer ${tokenValue}` } : {},
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { ticket?: string };
+      ticket = String(data?.ticket ?? '');
+    }
+  } catch {
+    /* fall back to the token */
+  }
+  const query = ticket
+    ? `ticket=${encodeURIComponent(ticket)}`
+    : `token=${encodeURIComponent(tokenValue)}`;
   if (apiBase) {
     const u = new URL(apiBase);
     const proto = u.protocol === 'https:' ? 'wss' : 'ws';
-    return `${proto}://${u.host}/ws?token=${encodeURIComponent(tokenValue)}`;
+    return `${proto}://${u.host}/ws?${query}`;
   }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${location.host}/ws?token=${encodeURIComponent(tokenValue)}`;
+  return `${proto}://${location.host}/ws?${query}`;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {

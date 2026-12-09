@@ -1,0 +1,15 @@
+# Build context exclusions. Without this file `COPY web/ ./` drags the host's
+# node_modules (and the whole Android project) into the image, overwriting the
+# dependencies the container just installed.
+**/node_modules
+**/dist
+**/.gradle
+**/build
+web/android
+server/data
+**/*.tsbuildinfo
+**/.env
+**/.DS_Store
+wa-crm-debug.apk
+.git
+.github

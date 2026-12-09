@@ -12,16 +12,33 @@ export interface WhatsAppProvider {
   readonly name: string;
   connect(account: ProviderAccount): Promise<ConnectResult>;
   status(account: ProviderAccount): Promise<string>;
-  sendText(account: ProviderAccount, chatId: string, text: string, mentions?: string[]): Promise<{ id?: string }>;
+  sendText(account: ProviderAccount, chatId: string, text: string, mentions?: string[], clientId?: string): Promise<{ id?: string }>;
   parseWebhook(account: ProviderAccount, payload: any): IncomingEvent | null;
   requestPairingCode?(account: ProviderAccount, phoneNumber: string): Promise<{ pairingCode: string; status: string }>;
-  sendReply?(account: ProviderAccount, chatId: string, quotedMessageId: string, text: string, mentions?: string[]): Promise<{ id?: string }>;
+  sendReply?(
+    account: ProviderAccount,
+    chatId: string,
+    quotedMessageId: string,
+    text: string,
+    mentions?: string[],
+    clientId?: string,
+  ): Promise<{ id?: string }>;
   react?(account: ProviderAccount, chatId: string, messageId: string, emoji: string): Promise<void>;
-  markRead?(account: ProviderAccount, chatId: string): Promise<void>;
+  markRead?(account: ProviderAccount, chatId: string, messageIds?: string[]): Promise<void>;
+  logout?(account: ProviderAccount): Promise<void>;
   sendMedia?(
     account: ProviderAccount,
     chatId: string,
-    media: { kind: 'image' | 'document' | 'audio' | 'video'; base64: string; mimetype: string; filename?: string; caption?: string },
+    media: {
+      kind: 'image' | 'document' | 'audio' | 'video';
+      base64: string;
+      mimetype: string;
+      filename?: string;
+      caption?: string;
+      mentions?: string[];
+      quotedMessageId?: string;
+    },
+    clientId?: string,
   ): Promise<{ id?: string }>;
   getMedia?(account: ProviderAccount, chatId: string, messageId: string): Promise<{ status: number; contentType: string; bytes: ArrayBuffer }>;
   getContact?(account: ProviderAccount, contactId: string): Promise<any>;

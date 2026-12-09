@@ -3,7 +3,9 @@ import type { FormEvent } from 'react';
 import { post, setApiBase, setToken } from '../api';
 import { IconChat, IconSpark } from './ui';
 
-const FALLBACK_SERVER = ((import.meta as any).env?.VITE_DEFAULT_API_BASE || 'http://43.159.129.164:18787').replace(/\/+$/, '');
+// 服务器地址由用户在登录页填写（或构建时用 VITE_DEFAULT_API_BASE 预置），
+// 不内置任何真实 IP —— 源码是公开的。
+const FALLBACK_SERVER = String((import.meta as any).env?.VITE_DEFAULT_API_BASE ?? '').replace(/\/+$/, '');
 const nativeLike =
   typeof location !== 'undefined' &&
   (location.hostname === 'localhost' || location.protocol === 'file:' || location.hostname === '127.0.0.1');

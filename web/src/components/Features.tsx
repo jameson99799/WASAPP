@@ -179,16 +179,32 @@ export function Features({ accounts, conversations, activeAccount, onToast }: Pr
       onToast('err', '请选择接收人并填写内容');
       return;
     }
+    // Cold-blasting a list is the single fastest way to get a number restricted,
+    // so make the operator confirm and pace the batches instead of firing them
+    // back to back.
+    const confirmed = window.confirm(
+      `即将向 ${targets.length} 个联系人发送同一条消息。\n\n` +
+        '群发是 WhatsApp 风控重点，非官方接口下可能导致号码被限制。\n' +
+        '建议只发给最近主动联系过你、且明确同意的客户。\n\n确定继续？',
+    );
+    if (!confirmed) return;
     try {
       const messages = targets.map((id) => {
         const conv = conversations.find((c) => c.id === id);
         return { chatId: chatIdOf(conv, id), text: bulkText };
       });
       // The server caps each send-bulk request at 100 recipients; chunk so a
-      // larger selection is not rejected as a whole.
+      // larger selection is not rejected as a whole, and leave a gap between
+      // batches (the gateway also paces inside a batch).
       let res: any = null;
+      const chunks = Math.ceil(messages.length / 100);
       for (let i = 0; i < messages.length; i += 100) {
         res = await post<any>('/messages/bulk', { accountId, messages: messages.slice(i, i + 100) });
+        const isLast = i + 100 >= messages.length;
+        if (!isLast) {
+          onToast('ok', `已提交 ${Math.floor(i / 100) + 1}/${chunks} 批，等待 15 秒后继续…`);
+          await new Promise((resolve) => setTimeout(resolve, 15_000));
+        }
       }
       setBulkResult(res);
       onToast('ok', `已提交 ${messages.length} 个接收人的群发任务`);
