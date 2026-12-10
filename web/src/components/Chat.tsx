@@ -1322,13 +1322,23 @@ export function Chat({ conversation, messages, templates, conversations, setting
     try {
       if (attachMode === 'album') {
         const images = files.slice(0, 30).filter((f) => f.type.startsWith('image/'));
-        if (images.length < 2) throw new Error('相册至少选择 2 张图片');
-        for (const file of images) {
+        if (images.length === 0) throw new Error('请选择图片');
+        // 手机相册里只想发一张也允许：单张走普通图片发送，不再强制凑两张。
+        if (images.length === 1) {
+          const file = images[0];
           if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB');
+          const form = new FormData();
+          form.append('file', file);
+          form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+          await rawPost(`/conversations/${conversation.id}/media`, form);
+        } else {
+          for (const file of images) {
+            if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB');
+          }
+          const form = new FormData();
+          for (const file of images) form.append('files', file);
+          await rawPost(`/conversations/${conversation.id}/album`, form);
         }
-        const form = new FormData();
-        for (const file of images) form.append('files', file);
-        await rawPost(`/conversations/${conversation.id}/album`, form);
       } else {
         const file = files[0];
         if (file.size > 25 * 1024 * 1024) throw new Error('文件超过 25MB');
