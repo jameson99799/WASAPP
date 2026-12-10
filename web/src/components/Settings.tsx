@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { del, get, getApiBase, patch, post, put } from '../api';
 import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
 import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
@@ -17,6 +17,7 @@ interface Props {
   onRefresh: () => Promise<void>;
   onLogout: () => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
+  registerBack?: (handler: () => boolean) => () => void;
 }
 
 type AiForm = {
@@ -41,7 +42,7 @@ function statusLabel(status: string): string {
   return status || '未知';
 }
 
-export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, onLogout, onToast }: Props) {
+export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
   const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs'>('ai');
 
   // AI configs
@@ -58,6 +59,13 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [asrForm, setAsrForm] = useState({ configId: '', model: 'whisper-1' });
   const [asrModels, setAsrModels] = useState<string[]>([]);
   const [asrModelsLoading, setAsrModelsLoading] = useState(false);
+  const [asrModelsOpen, setAsrModelsOpen] = useState(false);
+  const [asrModelQuery, setAsrModelQuery] = useState('');
+  const [asrModelsError, setAsrModelsError] = useState('');
+  const [asrSaving, setAsrSaving] = useState(false);
+  const asrRequestRef = useRef(0);
+  const asrConfigRef = useRef(asrForm.configId);
+  asrConfigRef.current = asrForm.configId;
   const [draftLangs, setDraftLangs] = useState<string[]>(settings.draftLangs ?? DEFAULT_DRAFT_LANGS);
   const [addLang, setAddLang] = useState('');
   const [notifyPermission, setNotifyPermission] = useState<string>('');
@@ -67,6 +75,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
 
   // accounts
   const [accEditing, setAccEditing] = useState(false);
+  const [remarkEditing, setRemarkEditing] = useState<Account | null>(null);
+  const [remark, setRemark] = useState('');
+  const [remarkBusy, setRemarkBusy] = useState(false);
+  const [remarkError, setRemarkError] = useState('');
   const [accForm, setAccForm] = useState({ name: '', provider: 'openwa', baseUrl: '', apiKey: '', phoneNumberId: '', accessToken: '', apiVersion: 'v21.0' });
   const [qr, setQr] = useState<{ account: Account; qrCode?: string; status: string } | null>(null);
   const [pairPhone, setPairPhone] = useState('');
@@ -75,6 +87,15 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [formModels, setFormModels] = useState<string[]>([]);
   const [formModelsLoading, setFormModelsLoading] = useState(false);
   const [webhookUrls, setWebhookUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => registerBack?.(() => {
+    if (remarkEditing) {
+      if (!remarkBusy) setRemarkEditing(null);
+      return true;
+    }
+    if (asrModelsOpen) { setAsrModelsOpen(false); return true; }
+    return false;
+  }), [registerBack, remarkEditing, remarkBusy, asrModelsOpen]);
 
   useEffect(() => {
     for (const a of accounts) {
@@ -113,11 +134,16 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   }, [settings.serverAddress]);
 
   useEffect(() => {
+    setAsrModels([]);
+    setAsrModelsError('');
+    setAsrModelsOpen(false);
     if (!asrForm.configId) {
-      setAsrModels([]);
-      return;
+      asrRequestRef.current++;
+      setAsrModelsLoading(false);
+    } else {
+      void loadAsrModels(asrForm.configId);
     }
-    void loadAsrModels(asrForm.configId);
+    return () => { asrRequestRef.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [asrForm.configId]);
 
@@ -324,25 +350,51 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   }
 
   async function saveAsr() {
+    if (asrSaving) return;
+    if (asrForm.configId && !asrForm.model) return onToast('err', '请先选择语音模型');
+    setAsrSaving(true);
     try {
       await put('/settings', { asrConfigId: asrForm.configId, asrModel: asrForm.model });
       await onRefresh();
       onToast('ok', '语音转文字设置已保存');
     } catch (e: any) {
       onToast('err', e.message);
+    } finally {
+      setAsrSaving(false);
     }
   }
 
   async function loadAsrModels(configId: string) {
+    const request = ++asrRequestRef.current;
     setAsrModelsLoading(true);
+    setAsrModelsError('');
     try {
       const r = await get<{ models: string[] }>(`/ai-configs/${configId}/models`);
-      setAsrModels(r.models.slice(0, 300));
-      if (r.models.length === 0) onToast('err', '接口没有返回模型，可直接手动填写模型名');
+      if (request !== asrRequestRef.current || configId !== asrConfigRef.current) return;
+      setAsrModels(Array.from(new Set(r.models)));
+      if (r.models.length === 0) setAsrModelsError('接口没有返回模型，请刷新或更换接口。');
     } catch (e: any) {
-      onToast('err', e.message);
+      if (request === asrRequestRef.current && configId === asrConfigRef.current) setAsrModelsError(e.message);
     } finally {
-      setAsrModelsLoading(false);
+      if (request === asrRequestRef.current && configId === asrConfigRef.current) setAsrModelsLoading(false);
+    }
+  }
+
+  async function saveRemark() {
+    if (!remarkEditing || remarkBusy) return;
+    const name = remark.trim();
+    if (!name || name.length > 100) { setRemarkError('请输入 1–100 个字符的账号备注'); return; }
+    setRemarkBusy(true);
+    setRemarkError('');
+    try {
+      await patch(`/accounts/${remarkEditing.id}`, { name });
+      await onRefresh();
+      setRemarkEditing(null);
+      onToast('ok', '账号备注已保存');
+    } catch (e: any) {
+      setRemarkError(e.message || '保存失败，请重试');
+    } finally {
+      setRemarkBusy(false);
     }
   }
 
@@ -655,13 +707,14 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
             <div className="section-head" style={{ marginTop: 14 }}>
               <h4>语音转文字（Whisper）</h4>
             </div>
-            <div className="settings-card">
+            <div className="settings-card asr-settings">
               <div className="kv">
                 <span>使用接口</span>
                 <select
                   className="input input-inline"
                   value={asrForm.configId}
-                  onChange={(e) => setAsrForm({ ...asrForm, configId: e.target.value })}
+                  aria-label="语音识别接口"
+                  onChange={(e) => { asrRequestRef.current++; setAsrForm({ configId: e.target.value, model: '' }); }}
                 >
                   <option value="">不启用</option>
                   {aiConfigs.map((c) => (
@@ -671,28 +724,20 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               </div>
               <div className="kv">
                 <span>模型</span>
-                <input
-                  className="input input-inline"
-                  list="asr-model-options"
-                  value={asrForm.model}
-                  onChange={(e) => setAsrForm({ ...asrForm, model: e.target.value })}
-                  placeholder="点击右侧拉取，或直接填写"
-                />
-                <datalist id="asr-model-options">
-                  {asrModels.map((m) => <option key={m} value={m} />)}
-                </datalist>
                 <button
-                  className="btn-mini"
-                  disabled={!asrForm.configId || asrModelsLoading}
-                  onClick={() => loadAsrModels(asrForm.configId)}
+                  className="input asr-model-choice"
+                  aria-label="选择语音模型"
+                  disabled={!asrForm.configId}
+                  onClick={() => { setAsrModelQuery(''); setAsrModelsOpen(true); }}
                 >
-                  {asrModelsLoading ? '拉取中…' : '拉取模型'}
+                  {asrForm.model || '点击选择模型'} <span aria-hidden="true">▾</span>
                 </button>
               </div>
               <p className="field-hint">
-                复用所选接口的地址与 Key，自动请求 /audio/transcriptions。选好接口后点「拉取模型」，输入框会列出该接口的全部模型，可直接选择。
+                选择接口后，点击模型打开列表，可搜索并选择。请选择该接口支持的语音识别模型，再保存语音设置。
               </p>
-              <button className="btn btn-ghost btn-block" onClick={saveAsr}>保存语音设置</button>
+              {asrModelsError && <p className="form-error" role="alert">{asrModelsError}</p>}
+              <button className="btn btn-ghost btn-block" disabled={asrSaving} onClick={saveAsr}>{asrSaving ? '保存中…' : '保存语音设置'}</button>
             </div>
           </>
         )}
@@ -715,6 +760,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                     <span className="badge-soft">{providerLabel[acc.provider] ?? acc.provider}</span>
                   </div>
                   <div className="card-actions">
+                    <button className="icon-btn" title="编辑账号备注" aria-label={`编辑账号备注 ${acc.id}`} onClick={() => { setRemarkEditing(acc); setRemark(acc.name); setRemarkError(''); }}><IconEdit size={16} /></button>
                     {acc.provider === 'openwa' && (
                       <button className="btn-mini" onClick={() => syncHistory(acc)}>
                         同步历史
@@ -1172,6 +1218,34 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       </Sheet>
 
       {/* 模型列表 */}
+      <Sheet open={asrModelsOpen} title="选择语音模型" onClose={() => setAsrModelsOpen(false)} tall>
+        <div className="form">
+          <div className="card-head">
+            <p className="muted">{aiConfigs.find((cfg) => cfg.id === asrForm.configId)?.name}</p>
+            <button className="btn-mini" disabled={asrModelsLoading} onClick={() => void loadAsrModels(asrForm.configId)}>{asrModelsLoading ? '拉取中…' : '刷新模型'}</button>
+          </div>
+          <input className="input" placeholder="搜索模型…" aria-label="搜索语音模型" value={asrModelQuery} onChange={(e) => setAsrModelQuery(e.target.value)} />
+          {asrModelsError && <p className="form-error" role="alert">{asrModelsError}</p>}
+          <div className="model-grid model-grid-scroll">
+            {asrModels.filter((model) => model.toLowerCase().includes(asrModelQuery.trim().toLowerCase())).map((model) => (
+              <button key={model} type="button" className={`model-chip ${asrForm.model === model ? 'on' : ''}`} onClick={() => { setAsrForm((prev) => ({ ...prev, model })); setAsrModelsOpen(false); }}>{model}</button>
+            ))}
+          </div>
+          {!asrModelsLoading && !asrModelsError && !asrModels.some((model) => model.toLowerCase().includes(asrModelQuery.trim().toLowerCase())) && <p className="muted">没有匹配的模型</p>}
+        </div>
+      </Sheet>
+
+      <Sheet open={remarkEditing !== null} title="编辑账号备注" onClose={() => { if (!remarkBusy) setRemarkEditing(null); }}>
+        <form className="form" onSubmit={(e) => { e.preventDefault(); void saveRemark(); }}>
+          <Field label="账号备注" hint="此名称用于客服台中识别账号。">
+            <input className="input" value={remark} maxLength={100} autoFocus onChange={(e) => setRemark(e.target.value)} />
+          </Field>
+          {remarkError && <p className="form-error" role="alert">{remarkError}</p>}
+          <button type="submit" className="btn btn-primary" disabled={remarkBusy || !remark.trim()}>{remarkBusy ? '保存中…' : '保存备注'}</button>
+          <button type="button" className="btn btn-ghost" disabled={remarkBusy} onClick={() => setRemarkEditing(null)}>取消</button>
+        </form>
+      </Sheet>
+
       <Sheet open={modelsView !== null} title="选择模型" onClose={() => setModelsView(null)} tall>
         {modelsView && (
           <>

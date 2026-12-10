@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { get, getToken, patch, post, setToken, wsUrl } from './api';
+import { del, get, getToken, patch, post, setToken, wsUrl } from './api';
 import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
 import { Login } from './components/Login';
 import { ConversationList } from './components/ConversationList';
@@ -146,6 +146,7 @@ export default function App() {
   const messagesCache = useRef<Map<string, Message[]>>(new Map());
   const messageRequests = useRef<Map<string, object>>(new Map());
   const listRequestRef = useRef(0);
+  const deletedConversationIds = useRef(new Set<string>());
   const listRefreshTimer = useRef<number | null>(null);
   const accountRef = useRef('');
   const toastTimer = useRef<number | null>(null);
@@ -166,6 +167,30 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const discardConversation = useCallback((id: string) => {
+    deletedConversationIds.current.add(id);
+    listRequestRef.current++;
+    messagesCache.current.delete(id);
+    messageRequests.current.delete(id);
+    conversationsRef.current = conversationsRef.current.filter((c) => c.id !== id);
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    setSearchResults((prev) => prev.filter((hit) => hit.conversationId !== id));
+    if (activeRef.current?.id === id) {
+      openRequestRef.current++;
+      activeRef.current = null;
+      messagesRef.current = [];
+      setActiveConv(null);
+      setMessages([]);
+      setTyping(null);
+    }
+  }, []);
+
+  async function deleteLocalConversation(conv: Conversation) {
+    await del(`/conversations/${encodeURIComponent(conv.id)}?localOnly=true`);
+    discardConversation(conv.id);
+    showToast('ok', '会话记录已删除');
+  }
+
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
     const requestId = ++listRequestRef.current;
@@ -173,7 +198,7 @@ export default function App() {
     // Discard stale responses: with WS events, polling and manual refreshes all
     // calling in, an older response must never overwrite a newer list.
     if (requestId !== listRequestRef.current) return list;
-    setConversations(list);
+    setConversations(list.filter((c) => !deletedConversationIds.current.has(c.id)));
     const current = activeRef.current;
     if (current) {
       const exact = list.find((c) => c.id === current.id);
@@ -236,6 +261,7 @@ export default function App() {
   }, [refreshConversations]);
 
   async function refreshConversationMessages(id: string) {
+    if (deletedConversationIds.current.has(id)) return;
     const request = {};
     messageRequests.current.set(id, request);
     const baseline = new Map((activeRef.current?.id === id ? messagesRef.current : messagesCache.current.get(id) ?? []).map((m) => [m.id, m]));
@@ -272,7 +298,7 @@ export default function App() {
       get<SettingsInfo>('/settings'),
     ]);
     setAccounts(accs);
-    if (requestId === listRequestRef.current && filter === accountRef.current) setConversations(convs);
+    if (requestId === listRequestRef.current && filter === accountRef.current) setConversations(convs.filter((c) => !deletedConversationIds.current.has(c.id)));
     setAiConfigs(cfgs);
     setTemplates(tpls);
     setSettings(st);
@@ -370,7 +396,7 @@ export default function App() {
       try {
         const results = await get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`);
         // A slower response for an older query must not replace newer results.
-        if (!cancelled) setSearchResults(results);
+        if (!cancelled) setSearchResults(results.filter((hit) => !deletedConversationIds.current.has(hit.conversationId)));
       } catch {
         if (!cancelled) setSearchResults([]);
       }
@@ -432,6 +458,8 @@ export default function App() {
             );
           }
           debouncedRefreshList();
+        } else if (evt.type === 'conversation.deleted') {
+          discardConversation(String(evt.conversationId));
         } else if (evt.type === 'conversation.updated') {
           debouncedRefreshList();
         } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
@@ -466,7 +494,7 @@ export default function App() {
           // session.status / session.disconnected webhooks: keep the account chip
           // honest without waiting for a full reload.
           setAccounts((prev) =>
-            prev.map((a) => (a.id === evt.accountId ? { ...a, status: String(evt.status ?? a.status) } : a)),
+            prev.map((a) => (a.id === (evt.accountId ?? evt.account?.id) ? { ...a, ...(evt.account ?? {}), status: String(evt.status ?? evt.account?.status ?? a.status) } : a)),
           );
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
@@ -527,6 +555,7 @@ export default function App() {
   }, [token]);
 
   async function openConversation(conv: Conversation) {
+    if (deletedConversationIds.current.has(conv.id)) return;
     const requestId = ++openRequestRef.current;
     activeRef.current = conv;
     setActiveConv(conv);
@@ -575,6 +604,7 @@ export default function App() {
   }
 
   function updateConversationMessages(id: string, update: (messages: Message[]) => Message[]) {
+    if (deletedConversationIds.current.has(id)) return;
     const visible = activeRef.current?.id === id;
     const current = visible ? messagesRef.current : messagesCache.current.get(id) ?? [];
     const scoped = current.every((m) => m.conversationId === id) ? current : current.filter((m) => m.conversationId === id);
@@ -889,6 +919,8 @@ export default function App() {
               syncing={syncing}
               canSimulate={canSimulate}
               timeColor={settings.timeColor}
+              onDeleteConversation={deleteLocalConversation}
+              registerBack={registerBack}
               onCreatedConversation={async (conv) => {
                 await refreshConversations();
                 await openConversation(conv);
@@ -925,6 +957,8 @@ export default function App() {
               syncing={syncing}
               canSimulate={canSimulate}
               timeColor={settings.timeColor}
+              onDeleteConversation={deleteLocalConversation}
+              registerBack={registerBack}
               onCreatedConversation={async (conv) => {
                 await refreshConversations();
                 await openConversation(conv);
@@ -964,7 +998,7 @@ export default function App() {
                 await refreshConversations();
               }}
               onConversationDeleted={async () => {
-                if (activeRef.current?.id === activeConv.id) setActiveConv(null);
+                discardConversation(activeConv.id);
                 await refreshConversations();
               }}
               onPinToggle={async () => {
@@ -1031,6 +1065,7 @@ export default function App() {
           onRefresh={refreshAll}
           onLogout={logout}
           onToast={showToast}
+          registerBack={registerBack}
         />
       )}
 

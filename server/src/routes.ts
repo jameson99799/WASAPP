@@ -165,6 +165,8 @@ const ERROR_STATUS: Record<string, number> = {
   AI_CONFIG_INCOMPLETE: 409,
   NOT_FOUND: 404,
   EMPTY_TEXT: 400,
+  GATEWAY_RATE_LIMITED: 429,
+  GATEWAY_UNSUPPORTED: 501,
 };
 
 /**
@@ -191,6 +193,9 @@ function findMessageByWaId(db: any, accountId: string, waId: string): any {
 function fail(reply: FastifyReply, error: any) {
   const code = String(error?.code ?? '');
   const message = String(error?.message ?? error ?? '');
+  if (code === 'GATEWAY_RATE_LIMITED' && Number.isFinite(error.retryAfterSeconds)) {
+    reply.header('Retry-After', String(error.retryAfterSeconds));
+  }
   // OpenWA/Claude/OpenAI can be unreachable or time out. Those are "the upstream
   // is down", not "your request was wrong": answer 502 (and let the web app show
   // a Chinese hint) instead of leaking a generic Fastify 500 / bare English
@@ -371,9 +376,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     try {
       const { id } = req.params as any;
       const body = (req.body ?? {}) as any;
-      if (body.name) getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(String(body.name), id);
+      if (!accountRow(id)) throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
+      if (Object.prototype.hasOwnProperty.call(body, 'name')) {
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        if (!name || name.length > 100) throw new Error('账号备注须为 1–100 个字符');
+        getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id);
+      }
       if (body.config) updateAccountConfig(id, body.config);
-      return aiSafeAccount(accountRow(id));
+      const account = aiSafeAccount(accountRow(id));
+      broadcast({ type: 'account.updated', account });
+      return account;
     } catch (e) {
       return fail(reply, e);
     }
@@ -1610,7 +1622,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/conversations/:id', async (req, reply) => {
     try {
-      return await deleteConversationChat((req.params as any).id);
+      return await deleteConversationChat((req.params as any).id, { localOnly: String((req.query as any).localOnly) === 'true' });
     } catch (e) {
       return fail(reply, e);
     }
@@ -2374,7 +2386,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.36',
+    version: '0.9.37',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

@@ -125,7 +125,9 @@ export function Sheet({
   // Esc closes every dialog. Only the media viewer used to handle it, so a
   // sheet opened by mistake had to be dismissed with the mouse (or the Android
   // back key). Registered only while open so no idle listener is left behind.
+  const backdropPressed = React.useRef(false);
   React.useEffect(() => {
+    backdropPressed.current = false;
     if (!open) return undefined;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
@@ -137,7 +139,11 @@ export function Sheet({
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="sheet-backdrop" onClick={onClose}>
+    <div className="sheet-backdrop" onPointerDown={(e) => { backdropPressed.current = e.target === e.currentTarget; }} onClick={() => {
+      const dismiss = backdropPressed.current;
+      backdropPressed.current = false;
+      if (dismiss) onClose();
+    }}>
       <div className={`sheet ${tall ? 'sheet-tall' : ''}`} onClick={(e) => e.stopPropagation()}>
         <div className="sheet-grab" />
         {title && (

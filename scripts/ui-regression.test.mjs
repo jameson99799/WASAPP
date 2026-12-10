@@ -55,9 +55,15 @@ const server = createServer(async (req, res) => {
     const input = body && req.headers['content-type']?.includes('application/json') ? JSON.parse(body) : {};
     let result = {};
     let status = 200;
-    if (endpoint === '/accounts') result = accounts;
+    if (endpoint === '/accounts') result = state.accounts;
+    else if (/^\/accounts\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
+      state.accountPatch = { id: endpoint.split('/')[2], input };
+      result = state.accounts.find((a) => a.id === state.accountPatch.id);
+      result.name = input.name;
+    }
     else if (endpoint === '/ws-ticket') result = { ticket: 'fixture' };
     else if (endpoint === '/conversations') result = conversations
+      .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
       .map((c) => ({ ...c, contact: { ...c.contact,
         ...(state.sameNames ? { name: 'Shared display name' } : {}),
@@ -68,9 +74,15 @@ const server = createServer(async (req, res) => {
       res.writeHead(404).end('expired');
       return;
     }
-    else if (endpoint === '/ai-configs') result = [];
+    else if (endpoint === '/ai-configs') result = state.aiConfigs;
+    else if (/^\/ai-configs\/[^/]+\/models$/.test(endpoint)) {
+      const id = endpoint.split('/')[2];
+      if (state.holdModels?.id === id) { state.holdModels.started.resolve(); await state.holdModels.release.promise; }
+      result = { models: id === 'ai-one' ? ['whisper-1', 'gpt-4o-transcribe'] : ['other-audio-model'] };
+    }
     else if (endpoint === '/templates') result = [{ id: 'template', title: '中文话术', body: 'English only', bodyZh: '中文只作对照', category: '问候', lang: 'en', sort: 0 }];
     else if (endpoint === '/settings') {
+      if (req.method === 'PUT') state.settings = { ...state.settings, ...input };
       if (req.method === 'GET' && state.holdSettings) {
         state.holdSettings.started.resolve();
         await state.holdSettings.release.promise;
@@ -78,13 +90,26 @@ const server = createServer(async (req, res) => {
       result = { defaultLang: 'zh', autoTranslateInbound: false,
       autoLoadImages: false, autoLoadVideos: false, autoLoadAudio: false, draftLangs: ['en', 'zh'],
       translateHotkey: 'F4', hotkeyRepeatSeconds: 5, timeColor: '#667781', chatSyncLimit: 500,
-      accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1' };
+      accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1', ...state.settings };
     }
-    else if (endpoint === '/version') result = { version: '0.9.36', apkUrl: '' };
+    else if (endpoint === '/version') result = { version: '0.9.37', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
     else if (endpoint.endsWith('/connect')) result = { status: 'qr', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
     else if (endpoint.endsWith('/qr')) { state.qrPolls++; result = { status: 'disconnected' }; }
     else if (endpoint === '/status') result = [];
+    else if (endpoint === '/channels') {
+      const channelList = state.channelLists?.[url.searchParams.get('accountId')];
+      if (channelList) result = channelList;
+      else {
+        status = 501;
+        result = { code: 'GATEWAY_UNSUPPORTED', error: '当前 WhatsApp 连接不支持读取频道列表，请在手机 WhatsApp 查看频道。' };
+      }
+    }
+    else if (/^\/conversations\/[^/]+$/.test(endpoint) && req.method === 'DELETE') {
+      state.deleteRequests.push({ id: endpoint.split('/')[2], localOnly: url.searchParams.get('localOnly') });
+      if (state.failDelete) { status = 502; result = { error: 'Fixture delete failed' }; }
+      else { state.deleted.add(endpoint.split('/')[2]); result = { ok: true }; }
+    }
     else if (endpoint === '/bulk/config') {
       if (state.holdBulk && state.holdBulk.accountId === url.searchParams.get('accountId')) {
         state.holdBulk.started.resolve();
@@ -149,6 +174,11 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/labels' || endpoint.endsWith('/labels') || endpoint.endsWith('/pinned')) result = [];
     else if (endpoint.endsWith('/read') || endpoint.endsWith('/typing')) result = { ok: true };
     else { status = 404; result = { error: `Fixture route missing: ${endpoint}` }; }
+    if (endpoint === '/conversations' && state.holdList) {
+      const hold = state.holdList;
+      hold.started.resolve();
+      await hold.release.promise;
+    }
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(result));
   } catch (error) {
@@ -171,8 +201,10 @@ after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-async function pageFor(t, { noClipboard = false, sameNames = false } = {}) {
-  scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')] }, qrPolls: 0, sameNames };
+async function pageFor(t, { noClipboard = false, sameNames = false, withAi = false } = {}) {
+  scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')] }, qrPolls: 0, sameNames,
+    accounts: structuredClone(accounts), deleted: new Set(), deleteRequests: [], settings: {},
+    aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
   page.setDefaultTimeout(7000);
   const errors = [];
@@ -576,4 +608,200 @@ test('a new avatar URL is loaded after the previous avatar failed', async (t) =>
   await page.waitForNetworkIdle();
   assert.equal(await page.$eval('.conv .avatar', (el) => el.tagName), 'IMG');
   assert.equal(await page.$eval('.conv img.avatar', (el) => el.complete && el.naturalWidth > 0), true);
+});
+
+test('holding a mobile conversation for three seconds opens confirmation without opening the chat', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  const box = await (await page.$('.conv')).boundingBox();
+  const client = await page.createCDPSession();
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + 80, y: box.y + 25 }] });
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 2600)));
+  assert.equal(await page.$('.sheet'), null, 'confirmation must not appear before three seconds');
+  await page.waitForSelector('.sheet', { timeout: 3600 });
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.match(await page.$eval('.sheet', (el) => el.textContent), /删除.*会话/);
+  assert.equal(await page.$('.chat-identity'), null);
+  assert.equal(scenario.deleteRequests.length, 0);
+  await clickText(page, '.sheet button', '取消');
+  assert.equal(await page.$('.sheet'), null);
+});
+
+test('moving a held conversation cancels the delete gesture', async (t) => {
+  const page = await pageFor(t);
+  const box = await (await page.$('.conv')).boundingBox();
+  await page.mouse.move(box.x + 80, box.y + 25);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 80, box.y + 65);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 3100)));
+  await page.mouse.up();
+  assert.equal(await page.$('.sheet'), null);
+  assert.equal(scenario.deleteRequests.length, 0);
+});
+
+test('desktop context menu deletes only the confirmed local conversation and closes its open chat', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.click('.conv', { button: 'right' });
+  await page.waitForSelector('.sheet');
+  await clickText(page, '.sheet button', '删除会话记录');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 1);
+  assert.deepEqual(scenario.deleteRequests, [{ id: 'chat-a', localOnly: 'true' }]);
+  assert.equal(await page.$('.chat-identity'), null);
+  assert.match(await page.$eval('.conv', (el) => el.textContent), /Customer B/);
+});
+
+test('a failed local delete keeps the conversation and displays its error', async (t) => {
+  const page = await pageFor(t);
+  scenario.failDelete = true;
+  await page.focus('.conv');
+  await page.keyboard.press('Delete');
+  await page.waitForSelector('.sheet');
+  await clickText(page, '.sheet button', '删除会话记录');
+  await page.waitForFunction(() => document.querySelector('.sheet')?.textContent.includes('Fixture delete failed'));
+  assert.equal(await page.$$eval('.conv', (els) => els.length), 2);
+});
+
+test('a conversation deleted in another client immediately closes its open chat', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  scenario.deleted.add('chat-a');
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.deleted', conversationId: 'chat-a' }));
+  await page.waitForFunction(() => !document.querySelector('.chat-identity'));
+  assert.equal(await page.$$eval('.conv', (els) => els.length), 1);
+});
+
+test('speech models can be searched and chosen with a click, then saved independently of translation', async (t) => {
+  const page = await pageFor(t, { withAi: true });
+  await rail(page, 0);
+  await page.select('.asr-settings select', 'ai-one');
+  await page.click('[aria-label="选择语音模型"]');
+  await page.waitForSelector('.sheet .model-chip');
+  await page.type('.sheet input[placeholder="搜索模型…"]', 'transcribe');
+  await clickText(page, '.sheet .model-chip', 'gpt-4o-transcribe');
+  assert.equal(await page.$('.sheet'), null);
+  await clickText(page, '.asr-settings button', '保存语音设置');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('语音转文字设置已保存'));
+  assert.equal(scenario.settings.asrConfigId, 'ai-one');
+  assert.equal(scenario.settings.asrModel, 'gpt-4o-transcribe');
+  assert.equal(scenario.aiConfigs[0].model, 'translation-model');
+  assert.equal(await page.$('.asr-settings input[list]'), null);
+});
+
+test('a delayed speech model list cannot replace the new interface models', async (t) => {
+  const page = await pageFor(t, { withAi: true });
+  await rail(page, 0);
+  scenario.holdModels = { id: 'ai-one', started: deferred(), release: deferred() };
+  t.after(() => scenario.holdModels?.release.resolve());
+  await page.select('.asr-settings select', 'ai-one');
+  await scenario.holdModels.started.promise;
+  await page.select('.asr-settings select', 'ai-two');
+  await page.waitForResponse((res) => res.url().endsWith('/ai-two/models'));
+  scenario.holdModels.release.resolve();
+  await page.waitForNetworkIdle();
+  await page.click('[aria-label="选择语音模型"]');
+  await page.waitForSelector('.sheet .model-chip');
+  assert.deepEqual(await page.$$eval('.sheet .model-chip', (els) => els.map((el) => el.textContent)), ['other-audio-model']);
+});
+
+test('account remarks are editable and refresh the account chips on mobile', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  await clickText(page, '.bottom-nav button', '设置');
+  await clickText(page, '.settings-tabs button', '账号');
+  await page.click('[aria-label="编辑账号备注 account-a"]');
+  await page.$eval('.sheet input', (el) => { el.focus(); el.select(); });
+  await page.keyboard.type('After-sales phone');
+  await clickText(page, '.sheet button', '保存备注');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
+  assert.deepEqual(scenario.accountPatch, { id: 'account-a', input: { name: 'After-sales phone' } });
+  await page.click('.settings-head [aria-label="返回"]');
+  assert.match(await page.$eval('.list-wrap .chips', (el) => el.textContent), /After-sales phone/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test('unsupported channel listing shows a stable explanation without claiming the list is empty', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 4);
+  await clickText(page, '.features-tabs button', '频道');
+  await page.waitForResponse((res) => res.url().includes('/api/channels?'));
+  await page.waitForNetworkIdle();
+  assert.match(await page.$eval('.channel-unavailable', (el) => el.textContent), /不支持.*频道/);
+  assert.equal(await page.$eval('.features-body', (el) => el.textContent.includes('还没有频道')), false);
+  assert.equal(await page.$('.toast.toast-err'), null);
+});
+
+test('a delayed conversation list cannot restore a deleted row or reopen its messages', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdList = hold;
+  t.after(() => hold.release.resolve());
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await hold.started.promise;
+  await page.click('.conv', { button: 'right' });
+  await page.waitForSelector('.sheet');
+  await clickText(page, '.sheet button', '删除会话记录');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 1);
+  scenario.holdList = null;
+  hold.release.resolve();
+  await page.waitForNetworkIdle();
+  assert.equal(await page.$$eval('.conv', (els) => els.length), 1);
+  assert.equal(await page.$('.chat-identity'), null);
+});
+
+test('an account remark update from another client refreshes its chip without reloading', async (t) => {
+  const page = await pageFor(t);
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'account.updated', account: { ...scenario.accounts[0], name: 'Renamed remotely' } }));
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips')?.textContent.includes('Renamed remotely'));
+});
+
+test('cancelling delete leaves keyboard opening and backdrop dismissal usable', async (t) => {
+  const page = await pageFor(t);
+  await page.click('.conv', { button: 'right' });
+  await page.waitForSelector('.sheet');
+  await page.click('.sheet-backdrop', { offset: { x: 2, y: 2 } });
+  assert.equal(await page.$('.sheet'), null);
+  await page.focus('.conv');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.chat-identity');
+  assert.match(await page.$eval('.chat-identity', (el) => el.textContent), /Customer A/);
+});
+
+test('a message response from a deleted conversation cannot reopen it or replace another chat', async (t) => {
+  const page = await pageFor(t);
+  const hold = { conversationId: 'chat-a', started: deferred(), release: deferred() };
+  scenario.holdMessages = hold;
+  t.after(() => hold.release.resolve());
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await hold.started.promise;
+  await page.click('.conv', { button: 'right' });
+  await page.waitForSelector('.sheet');
+  await clickText(page, '.sheet button', '删除会话记录');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 1);
+  await openChat(page, 'B');
+  hold.release.resolve();
+  await page.waitForNetworkIdle();
+  assert.match(await page.$eval('.chat-identity', (el) => el.textContent), /Customer B/);
+  const text = await page.$eval('.messages', (el) => el.textContent);
+  assert.match(text, /History B/);
+  assert.doesNotMatch(text, /History A/);
+});
+
+test('channel capability feedback stays with its account and a manual retry can recover the list', async (t) => {
+  const page = await pageFor(t);
+  scenario.channelLists = { 'account-b': [{ id: 'b@newsletter', name: 'Account B news' }] };
+  await rail(page, 4);
+  await clickText(page, '.features-tabs button', '频道');
+  await page.waitForSelector('.channel-unavailable');
+  await page.select('.features-account', 'account-b');
+  await page.waitForFunction(() => document.querySelector('.features-body')?.textContent.includes('Account B news'));
+  assert.equal(await page.$('.channel-unavailable'), null);
+  await page.select('.features-account', 'account-a');
+  await page.waitForSelector('.channel-unavailable');
+  scenario.channelLists['account-a'] = [{ id: 'a@newsletter', name: 'Account A recovered' }];
+  await clickText(page, '.channel-unavailable button', '重新检查');
+  await page.waitForFunction(() => document.querySelector('.features-body')?.textContent.includes('Account A recovered'));
+  assert.equal(await page.$('.channel-unavailable'), null);
+  assert.doesNotMatch(await page.$eval('.features-body', (el) => el.textContent), /Account B news/);
 });

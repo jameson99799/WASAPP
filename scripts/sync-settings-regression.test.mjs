@@ -1,0 +1,262 @@
+// Disposable SQLite + local gateway only. No real customer traffic.
+import assert from 'node:assert/strict';
+import { test, before, after } from 'node:test';
+import { createServer } from 'node:http';
+import { mkdtempSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import path from 'node:path';
+
+const tempRoot = path.join(process.env.LOCALAPPDATA || process.cwd(), 'Temp', 'opencode');
+mkdirSync(tempRoot, { recursive: true });
+process.env.DATA_DIR = mkdtempSync(path.join(tempRoot, 'wa-sync-settings-'));
+process.env.SEED_DEMO = '0';
+process.env.OPENWA_READ_INTERVAL_MS = '0';
+const service = await import('../server/dist/service.js');
+const { listChats, readSessionStatus } = await import('../server/dist/providers/openwa.js');
+const { getDb } = await import('../server/dist/db.js');
+const db = getDb();
+const require = createRequire(new URL('../server/package.json', import.meta.url));
+const app = require('fastify')();
+await (await import('../server/dist/routes.js')).registerRoutes(app);
+await app.ready();
+const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+let base;
+let serial = 0;
+const states = new Map();
+const jid = '15550006111@c.us';
+const gateway = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const parts = url.pathname.split('/').map(decodeURIComponent);
+  const state = states.get(parts[3]);
+  if (!state) { res.writeHead(404).end('{}'); return; }
+  const endpoint = parts.slice(4).join('/');
+  state.calls.push({ endpoint, method: req.method, query: url.search });
+  let status = 200;
+  let result = {};
+  if (endpoint === 'chats') result = state.chats ?? [{ id: jid, name: 'History customer', timestamp: 1700000000 }];
+  else if (endpoint === 'messages') {
+    if (state.holdMessages) { state.holdMessages.started.resolve(); await state.holdMessages.release.promise; }
+    result = { messages: url.searchParams.get('after') ? [] : (state.messages ?? [{ id: 'row-one', waMessageId: `message-${parts[3]}`, body: 'Historical text', timestamp: 1700000000 }]), total: state.messages?.length ?? 1 };
+  } else if (endpoint === 'channels') { status = state.channelStatus ?? 501; result = status === 200 ? [{ id: '123@newsletter', name: 'News' }] : { message: 'Not supported by this engine' }; }
+  else if (endpoint === 'contacts') result = [];
+  else if (endpoint === 'contacts/profile-pictures') result = { pictures: {} };
+  else if (endpoint.endsWith('profile-picture')) result = { url: null };
+  else if (endpoint.endsWith('/phone')) result = { phone: null };
+  else if (endpoint.startsWith('contacts/')) result = { id: parts[5], number: /@lid$/.test(parts[5]) ? '' : parts[5].split('@')[0] };
+  res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+});
+before(async () => { await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve)); base = `http://127.0.0.1:${gateway.address().port}/api`; });
+after(async () => { await app.close(); gateway.closeAllConnections(); await new Promise((resolve) => gateway.close(resolve)); db.close(); });
+function fixture(state = {}) {
+  const sessionId = `sync-settings-${++serial}`;
+  const config = { baseUrl: base, sessionId, apiKey: 'local-only-key' };
+  const account = service.createAccount({ name: sessionId, provider: 'openwa', config });
+  states.set(sessionId, Object.assign(state, { calls: [] }));
+  return { account, state, pa: { id: account.id, provider: 'openwa', config }, sessionId };
+}
+async function finished(job) {
+  if (job.status !== 'running') return;
+  await new Promise((resolve, reject) => {
+    const timer = setInterval(() => { if (job.status !== 'running') { clearInterval(timer); clearTimeout(deadline); resolve(); } }, 10);
+    const deadline = setTimeout(() => { clearInterval(timer); reject(new Error('Sync did not finish')); }, 5000);
+  });
+}
+
+test('Retry-After seconds are honored in full and shared by concurrent session reads', async (t) => {
+  let now = 2_000_000_000_000;
+  let first = true;
+  const starts = [];
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => { now += ms; queueMicrotask(callback); return { unref() {} }; });
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    starts.push({ url, at: now });
+    if (first) { first = false; return new Response('{}', { status: 429, headers: { 'Retry-After': '12' } }); }
+    return Response.json([]);
+  });
+  const pa = { id: 'fake-1', config: { baseUrl: 'http://cooldown-seconds.invalid/api' } };
+  await Promise.all([listChats(pa, 'one'), listChats({ ...pa, id: 'fake-2' }, 'two')]);
+  assert.ok(starts.slice(1).every((entry) => entry.at - starts[0].at >= 12000), JSON.stringify(starts));
+});
+
+test('Retry-After HTTP dates are honored instead of the short fallback', async (t) => {
+  let now = 2_000_000_000_000;
+  const initial = now;
+  let calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => { now += ms; queueMicrotask(callback); return { unref() {} }; });
+  t.mock.method(globalThis, 'fetch', async () => ++calls === 1
+    ? new Response('{}', { status: 429, headers: { 'Retry-After': new Date(initial + 20000).toUTCString() } }) : Response.json([]));
+  await listChats({ id: 'date', config: { baseUrl: 'http://cooldown-date.invalid/api' } }, 'date');
+  assert.ok(now - initial >= 20000, `Retried after only ${now - initial}ms`);
+});
+
+test('gateway read pacing covers different sessions while leaving other gateways independent', async (t) => {
+  process.env.OPENWA_READ_INTERVAL_MS = '40';
+  t.after(() => { process.env.OPENWA_READ_INTERVAL_MS = '0'; });
+  const starts = [];
+  t.mock.method(globalThis, 'fetch', async (url) => { starts.push({ url, at: performance.now() }); return Response.json([]); });
+  const pa = { id: 'pace', config: { baseUrl: 'http://paced.invalid/api' } };
+  await Promise.all([listChats(pa, 'one'), listChats(pa, 'two'), listChats({ id: 'independent', config: { baseUrl: 'http://separate.invalid/api' } }, 'three')]);
+  const shared = starts.filter((entry) => entry.url.includes('paced.invalid'));
+  assert.ok(shared[1].at - shared[0].at >= 35);
+  assert.ok(starts.findIndex((entry) => entry.url.includes('separate.invalid')) < starts.indexOf(shared[1]));
+});
+
+test('session status polling shares the history request allowance', async (t) => {
+  process.env.OPENWA_READ_INTERVAL_MS = '40';
+  t.after(() => { process.env.OPENWA_READ_INTERVAL_MS = '0'; });
+  const starts = [];
+  t.mock.method(globalThis, 'fetch', async () => { starts.push(performance.now()); return Response.json({ status: 'connected' }); });
+  const pa = { id: 'status', config: { baseUrl: 'http://status-pacing.invalid/api' } };
+  await Promise.all([listChats(pa, 'one'), readSessionStatus(pa, 'two')]);
+  assert.ok(Math.abs(starts[1] - starts[0]) >= 35);
+});
+
+test('exhausted gateway throttling is a structured rate-limit error', async (t) => {
+  t.mock.method(globalThis, 'setTimeout', (callback) => { queueMicrotask(callback); return { unref() {} }; });
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 429 }));
+  await assert.rejects(listChats({ id: 'rate', config: { baseUrl: 'http://throttled.invalid/api' } }, 'rate'), (e) => e.code === 'GATEWAY_RATE_LIMITED' && e.status === 429 && /限流/.test(e.message));
+});
+
+test('unsupported channel listing returns an explicit capability error without retrying', async () => {
+  const { account, state } = fixture();
+  const res = await app.inject({ method: 'GET', url: `/api/channels?accountId=${account.id}` });
+  assert.equal(res.statusCode, 501);
+  assert.equal(res.json().code, 'GATEWAY_UNSUPPORTED');
+  assert.match(res.json().error, /不支持.*频道/);
+  assert.equal(state.calls.filter((c) => c.endpoint === 'channels').length, 1);
+});
+
+test('full sync reuses its initial history page rather than requesting it twice', async () => {
+  const { account, state } = fixture();
+  const conv = service.ensureConversation(account.id, jid);
+  const job = await service.startFullConversationSync(conv.id);
+  await finished(job);
+  assert.equal(job.status, 'done');
+  assert.equal(service.listMessages(conv.id).length, 1);
+  assert.equal(state.calls.filter((c) => c.endpoint === 'messages' && !new URLSearchParams(c.query).get('after')).length, 1);
+});
+
+test('an empty unresolved LID history never probes a phone with the same digits', async () => {
+  const { account, state } = fixture({ messages: [] });
+  const privacy = '123456789012345@lid';
+  const conv = service.ensureConversation(account.id, privacy);
+  const job = await service.startFullConversationSync(conv.id);
+  await finished(job);
+  assert.equal(job.status, 'done');
+  assert.ok(state.calls.filter((c) => c.endpoint === 'messages').every((c) => new URLSearchParams(c.query).get('chatId') === privacy));
+});
+
+test('local-only deletion removes jobs and labels, preserves the contact and never calls WhatsApp', async () => {
+  const { account, state } = fixture();
+  const conv = service.ensureConversation(account.id, jid);
+  service.ingest(account.id, { waChatId: jid, text: 'Delete me', waMessageId: 'delete-local', timestamp: 1700000000 }, { silent: true, translate: false });
+  db.prepare('INSERT INTO sync_jobs VALUES (?,?,?)').run(conv.id, JSON.stringify({ conversationId: conv.id, status: 'error' }), Date.now());
+  const label = service.createLocalLabel(account.id, 'Local', 0);
+  service.addConversationLocalLabel(conv.id, label.id);
+  const response = await app.inject({ method: 'DELETE', url: `/api/conversations/${conv.id}?localOnly=true` });
+  assert.equal(response.statusCode, 200);
+  assert.equal(state.calls.length, 0, 'a local delete must not wait on or delete from the gateway');
+  assert.equal(db.prepare('SELECT 1 FROM sync_jobs WHERE conversation_id = ?').get(conv.id), undefined);
+  assert.equal(db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conv.id), undefined);
+  assert.equal(db.prepare('SELECT 1 FROM conversation_local_labels WHERE conversation_id = ?').get(conv.id), undefined);
+  assert.equal(service.listMessages(conv.id).length, 0);
+  assert.ok(db.prepare('SELECT id FROM contacts WHERE id = ?').get(conv.contact_id));
+});
+
+test('history discovery cannot restore a locally deleted conversation for this account', async () => {
+  const { account } = fixture();
+  const other = fixture().account;
+  const conv = service.ensureConversation(account.id, jid);
+  await app.inject({ method: 'DELETE', url: `/api/conversations/${conv.id}?localOnly=true` });
+  await service.discoverAccountChats(account.id);
+  assert.equal(service.listConversations(account.id).length, 0);
+  await service.discoverAccountChats(other.id);
+  assert.equal(service.listConversations(other.id).length, 1);
+  const restored = service.createConversationForContact(account.id, jid, 'Restored');
+  assert.ok(restored.id);
+});
+
+for (const mode of ['full', 'recent', 'account']) {
+  test(`deleting during ${mode} history fetch cannot resurrect the conversation`, async () => {
+    const hold = { started: deferred(), release: deferred() };
+    const { account, state } = fixture({ holdMessages: hold });
+    const conv = service.ensureConversation(account.id, jid);
+    const work = mode === 'full' ? service.startFullConversationSync(conv.id)
+      : mode === 'recent' ? service.syncConversationHistory(conv.id) : service.syncAccountHistory(account.id);
+    await hold.started.promise;
+    await app.inject({ method: 'DELETE', url: `/api/conversations/${conv.id}?localOnly=true` });
+    state.holdMessages = null;
+    hold.release.resolve();
+    const result = await work;
+    if (mode === 'full') await finished(result);
+    assert.equal(service.listConversations(account.id).length, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages WHERE account_id = ?').get(account.id).n, 0);
+    assert.equal(db.prepare('SELECT 1 FROM sync_jobs WHERE conversation_id = ?').get(conv.id), undefined);
+  });
+}
+
+test('an account remark is trimmed while session, credentials and history stay attached', async () => {
+  const { account } = fixture();
+  const before = service.accountRow(account.id);
+  const conv = service.ensureConversation(account.id, jid);
+  const res = await app.inject({ method: 'PATCH', url: `/api/accounts/${account.id}`, payload: { name: '  售后手机  ' } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().name, '售后手机');
+  assert.equal(service.accountRow(account.id).config_json, before.config_json);
+  assert.equal(service.conversationDto(conv.id).accountId, account.id);
+});
+
+test('blank and overlong account remarks are rejected without mutating the existing account', async () => {
+  const { account } = fixture();
+  for (const name of ['   ', 'x'.repeat(101)]) {
+    const res = await app.inject({ method: 'PATCH', url: `/api/accounts/${account.id}`, payload: { name } });
+    assert.equal(res.statusCode, 400);
+    assert.equal(service.accountRow(account.id).name, account.name);
+  }
+});
+
+test('a fresh live message restores the conversation without triggering a reimport of deleted history', async () => {
+  const { account, state } = fixture();
+  const conv = service.ensureConversation(account.id, jid);
+  await app.inject({ method: 'DELETE', url: `/api/conversations/${conv.id}?localOnly=true` });
+  service.ingest(account.id, { waChatId: jid, text: 'A new live message', waMessageId: 'fresh-after-delete', timestamp: Date.now() + 1 }, { translate: false });
+  const restored = service.listConversations(account.id)[0];
+  assert.ok(restored.id !== conv.id);
+  await new Promise((resolve) => setTimeout(resolve, 1800));
+  assert.deepEqual(service.listMessages(restored.id).map((m) => m.text), ['A new live message']);
+  assert.equal(state.calls.filter((c) => c.endpoint === 'messages').length, 0);
+});
+
+test('a new server process preserves deletion exclusions and cannot rediscover deleted history', async () => {
+  const { account } = fixture();
+  const conv = service.ensureConversation(account.id, jid);
+  await app.inject({ method: 'DELETE', url: `/api/conversations/${conv.id}?localOnly=true` });
+  const run = `
+    import assert from 'node:assert/strict';
+    const service = await import(${JSON.stringify(new URL('../server/dist/service.js', import.meta.url).href)});
+    const { getDb } = await import(${JSON.stringify(new URL('../server/dist/db.js', import.meta.url).href)});
+    service.restoreSyncJobs();
+    await service.discoverAccountChats(${JSON.stringify(account.id)});
+    assert.equal(service.listConversations(${JSON.stringify(account.id)}).length, 0);
+    assert.ok(getDb().prepare('SELECT 1 FROM deleted_conversations WHERE account_id = ?').get(${JSON.stringify(account.id)}));
+    getDb().close();
+  `;
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', run], { env: process.env, timeout: 7000 });
+});
+
+test('old webhook deliveries stay deleted and an unresolved LID with the same digits stays separate', async () => {
+  const { account } = fixture();
+  const conv = service.ensureConversation(account.id, jid);
+  await app.inject({ method: 'DELETE', url: `/api/conversations/${conv.id}?localOnly=true` });
+  const ignored = service.ingest(account.id, { waChatId: jid, text: 'Delayed old delivery', waMessageId: 'delayed-webhook', timestamp: 1700000000 }, { translate: false });
+  assert.equal(ignored, null);
+  const privacy = jid.replace('@c.us', '@lid');
+  const separate = service.ingest(account.id, { waChatId: privacy, text: 'Separate identity', waMessageId: 'privacy-after-delete', timestamp: 1700000000 }, { silent: true, translate: false });
+  assert.ok(separate);
+  assert.equal(service.listConversations(account.id).length, 1);
+  assert.equal(service.conversationDto(separate.conversationId).contact.waId, privacy.split('@')[0]);
+  assert.ok(db.prepare('SELECT 1 FROM deleted_conversations WHERE account_id = ? AND wa_chat_id = ?').get(account.id, jid));
+});

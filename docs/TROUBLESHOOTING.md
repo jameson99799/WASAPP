@@ -415,6 +415,35 @@ APK 为 0.9.36 / code 85；普通 `apksigner verify --verbose --print-certs` 退
 META-INF 元数据仍有与上版相同的告警；APK 内 12 个网页文件与 `web/dist` 的 SHA-256 一致。Android 真机安装和原生后台行为未验证。
 根 APK SHA-256：`BA9C71D419F67DC33F0F9DA967300EE69EF887C07DFDAE9AAED8E0DE53E26625`。
 
+### v0.9.37（同步限流 / 会话删除 / 设置交互）
+
+48. **网关额度由多个账号共同使用**：历史、联系人、头像和状态等 JSON 读取共用按网关 origin 隔离的串行队列，默认至少间隔 750ms。
+    429 的 `Retry-After` 支持秒数和 HTTP 日期，完整等待后再读；重试耗尽返回 `GATEWAY_RATE_LIMITED`。不同网关不会互相等待。
+    发送与媒体传输保持原来的路径；队列不能消除网关自身或其他客户端占用额度导致的 429，但会减少本系统的请求突发。
+49. **全量同步不应重复读取第一页**：探测历史所取的第一页直接用于导入，后续才继续分页。
+    未解析的 `@lid` 和群 JID 不能拆成同数字的手机号候选，避免查询其他身份的历史。
+50. **频道列表 501 是能力限制**：OpenWA 官方文档明确列出仅 whatsapp-web.js 支持频道列表。
+    页面按账号保留“不支持读取频道列表”的说明，可手动重新检查；不伪装为空列表、不循环自动重试，关注和创建仍使用各自接口。
+51. **删除需要挡住已在途的同步**：会话长按 3000ms、桌面右键或 Delete 打开确认；移动、滚动、松手和离开页面取消计时。
+    确认后仅删除客服台本地消息、标签关系、同步任务和会话，保留联系人及手机 WhatsApp 消息。
+    删除标记以账号和完整 JID 持久化；发现和历史导入跳过，旧列表、消息和搜索响应不能重新显示已删会话。
+    新实时消息或主动发起对话可以恢复会话；新消息恢复时不自动补回已删除的历史。
+52. **长按松手不能关闭刚打开的弹层**：只有本次手势从遮罩开始，点击遮罩才关闭 Sheet，防止长按结束时的合成点击把确认框关掉。
+    取消后键盘 Enter 仍可打开会话；删除失败保留会话并在确认框内显示错误，其他客户端通过删除广播关闭对应聊天并清缓存。
+53. **语音模型列表属于所选接口**：通过模型按钮打开可搜索列表，刷新、选择后单独保存语音设置。
+    切换接口清空旧选择，旧模型请求不得覆盖新接口；接口空列表或失败给出错误反馈，不修改翻译模型。
+54. **账号备注仅改本地名称**：设置 → 账号的编辑按钮只 PATCH `name`，去除首尾空格，限制 1–100 个字符。
+    会话绑定、凭据与历史保留；`account.updated` 广播将新备注同步到其他已打开页面的账号标签。
+
+官方依据：[OpenWA API specification](https://github.com/rmyndharis/OpenWA/blob/main/docs/06-api-specification.md)。
+本版验证：60 项服务端回归（18 项本轮新增）、42 项浏览器回归全部通过。
+独立 HTTP 服务使用临时 SQLite 和本地模型/网关 fixture，验证鉴权、真实日期及置顶、频道 501、语音模型落库、390px 手机长按删除、备注保存和账号隔离；桌面/手机截图已检查，无页面脚本异常及横向溢出。
+删除排除还通过独立新进程验证，确认服务重启后不会重新发现已删除历史。
+APK 0.9.37 / code 86 离线构建成功；普通 `apksigner verify --verbose --print-certs` 退出 0，v1/v2 签名通过，证书 SHA-256 为 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`，与 code 85 一致。
+META-INF 元数据仍有上版相同的告警；根 APK 与 Android 构建产物相同，包内 12 个网页文件与 `web/dist` 的 SHA-256 一致。
+`adb devices -l` 无连接设备，Android 真机覆盖安装、原生通知直达及后台行为未实机验证；没有向真实 WhatsApp 客户发送测试消息。
+根 APK SHA-256：`AD0A7F77F73DE4799BC0809A61EC06FE0E5FB8FAECBF831FF2349E9DF6BCC260`。
+
 ---
 
 ## 十、测试与验证方法
@@ -439,9 +468,10 @@ META-INF 元数据仍有与上版相同的告警；APK 内 12 个网页文件与
    - APK versionCode 递增。
 5. **自动回归**（从仓库根目录运行，先分别构建 server / web）：
    ```powershell
-   node --test --test-timeout=15000 scripts/audit-regression.test.mjs scripts/history-avatar-regression.test.mjs
+   $env:OPENWA_READ_INTERVAL_MS='0'
+   node --test --test-timeout=20000 scripts/audit-regression.test.mjs scripts/history-avatar-regression.test.mjs scripts/sync-settings-regression.test.mjs
    $env:PUPPETEER_MODULE='C:\Users\x9981\AppData\Local\Temp\shots\node_modules\puppeteer-core'
-   node --test --test-timeout=18000 scripts/ui-regression.test.mjs
+   node --test --test-timeout=20000 scripts/ui-regression.test.mjs
    ```
    服务端回归创建全新临时数据库；浏览器回归使用本地 API/WS fixture，无需运行 OpenWA。
 6. **签名 Webhook 验证**：仅对独立测试服务运行 `scripts/verify-webhook.mjs`，设置 `VERIFY_BASE`、`VERIFY_KEY`、`VERIFY_SECRET`。

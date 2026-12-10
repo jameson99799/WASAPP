@@ -33,6 +33,7 @@ const BULK_TOKENS = [
 interface FeatureData {
   statuses?: any[];
   channels?: any[];
+  channelUnavailable?: string;
   catalog?: { info: any; products: any[] };
   labels?: any[];
   bulk?: { contents?: any[]; variables?: any; contacts?: any[]; active?: any; records?: any[] };
@@ -149,6 +150,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
 
   // channels
   const [channels, setChannels] = useState<any[]>([]);
+  const [channelUnavailable, setChannelUnavailable] = useState('');
   const [channelForm, setChannelForm] = useState({ name: '', description: '' });
   const [inviteCode, setInviteCode] = useState('');
   const [channelView, setChannelView] = useState<{ name: string; messages: any[] } | null>(null);
@@ -223,7 +225,10 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
 
   function applyData(current: Tab, data: FeatureData) {
     if (current === 'status' && data.statuses) setStatuses(data.statuses);
-    else if (current === 'channels' && data.channels) setChannels(data.channels);
+    else if (current === 'channels') {
+      setChannels(data.channels ?? []);
+      setChannelUnavailable(data.channelUnavailable ?? '');
+    }
     else if (current === 'catalog' && data.catalog) {
       setCatalog(data.catalog.info);
       setProducts(data.catalog.products);
@@ -261,8 +266,14 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
           .slice()
           .sort((a, b) => tsMs(b.timestamp) - tsMs(a.timestamp));
       } else if (tab === 'channels') {
-        const list = await get<any[]>(`/channels?accountId=${encodeURIComponent(accountId)}`);
-        data.channels = Array.isArray(list) ? list : [];
+        try {
+          const list = await get<any[]>(`/channels?accountId=${encodeURIComponent(accountId)}`);
+          data.channels = Array.isArray(list) ? list : [];
+        } catch (e: any) {
+          if (e.code !== 'GATEWAY_UNSUPPORTED') throw e;
+          data.channels = [];
+          data.channelUnavailable = e.message;
+        }
       } else if (tab === 'catalog') {
         const [info, list] = await Promise.all([
           get<any>(`/catalog?accountId=${encodeURIComponent(accountId)}${catalogChat ? `&chatId=${encodeURIComponent(catalogChat)}` : ''}`).catch((e: any) => { throw e; }),
@@ -1376,7 +1387,13 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
               <span>我关注 / 创建的频道</span>
               {channels.length > 0 && <span className="badge-soft">{channels.length}</span>}
             </div>
-            {channels.map((channel) => (
+            {channelUnavailable && (
+              <div className="settings-card channel-unavailable" role="status">
+                <p>{channelUnavailable}</p>
+                <button className="btn btn-ghost" disabled={loading} onClick={() => void load({ force: true })}>重新检查</button>
+              </div>
+            )}
+            {!channelUnavailable && channels.map((channel) => (
               <div className="settings-card" key={channel.id}>
                 <div className="feature-row">
                   <button className="feature-main" onClick={() => void openChannel(channel)}>
@@ -1396,7 +1413,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 </div>
               </div>
             ))}
-            {!loading && channels.length === 0 && (
+            {!loading && !channelUnavailable && channels.length === 0 && (
               <div className="feature-empty">
                 <p>还没有频道</p>
                 <span className="muted">用上方邀请码关注一个频道，或创建一个自己的频道。</span>

@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS sync_jobs (
   payload TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deleted_conversations (
+  account_id TEXT NOT NULL,
+  wa_chat_id TEXT NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  PRIMARY KEY(account_id, wa_chat_id)
+);
 CREATE TABLE IF NOT EXISTS local_labels (
   id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,

@@ -73,6 +73,52 @@ async function putJson(account, path, body, timeoutMs = 30_000) {
 }
 /** Transient HTTP statuses OpenWA documents as retryable. */
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+// All sessions on a gateway share its read allowance. Keep at most one read
+// in flight so a 429 establishes the cooldown before another read starts.
+const gatewayReads = new Map();
+function retryDelay(res, fallback) {
+    const value = res.headers.get('retry-after');
+    if (!value)
+        return fallback;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds >= 0)
+        return seconds * 1000;
+    const date = Date.parse(value);
+    return Number.isFinite(date) ? Math.max(0, date - Date.now()) : fallback;
+}
+function gatewayError(status, path, retryAfterSeconds) {
+    const channelList = /\/channels(?:\?|$)/.test(path);
+    const code = status === 429 ? 'GATEWAY_RATE_LIMITED' : status === 501 ? 'GATEWAY_UNSUPPORTED' : 'GATEWAY_HTTP_ERROR';
+    const message = status === 429 ? 'WhatsApp 网关限流（429），已等待重试，请稍后继续同步'
+        : status === 501 ? (channelList ? '当前 WhatsApp 连接不支持读取频道列表，请在手机 WhatsApp 查看频道。' : '当前 WhatsApp 连接不支持此操作。')
+            : `${path.split('?')[0]} 返回 ${status}`;
+    return Object.assign(new Error(message), { code, status, retryAfterSeconds });
+}
+function scheduledRead(account, path, timeoutMs, attempt) {
+    const key = new URL(base(account)).origin;
+    let state = gatewayReads.get(key);
+    if (!state) {
+        state = { tail: Promise.resolve(), nextAt: 0, blockedUntil: 0 };
+        gatewayReads.set(key, state);
+    }
+    const queue = state;
+    const run = queue.tail.catch(() => { }).then(async () => {
+        const wait = Math.max(queue.nextAt, queue.blockedUntil) - Date.now();
+        if (wait > 0)
+            await sleep(wait);
+        const configured = Number(process.env.OPENWA_READ_INTERVAL_MS ?? 750);
+        const interval = Number.isFinite(configured) && configured >= 0 ? configured : 750;
+        queue.nextAt = Date.now() + interval;
+        const res = await fetch(`${base(account)}${path}`, { headers: headers(account), signal: AbortSignal.timeout(timeoutMs) });
+        const delay = retryDelay(res, Math.min(1000 * 2 ** attempt, 30_000));
+        if (res.status === 429)
+            queue.blockedUntil = Math.max(queue.blockedUntil, Date.now() + delay);
+        const data = await readJson(res);
+        return { res, data, delay };
+    });
+    queue.tail = run.catch(() => { });
+    return run;
+}
 /**
  * GET with retry/backoff. Covers the rate limiter (429), the retryable upstream
  * failures (502/503/504) and — briefly — `409 Conflict`, which OpenWA uses for
@@ -84,44 +130,39 @@ async function apiGet(account, path, timeoutMs = 30_000, retries = 5) {
     const maxConflictRetries = Math.min(retries, 2);
     let conflictAttempts = 0;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
-        let res;
+        let result;
         try {
-            res = await fetch(`${base(account)}${path}`, {
-                headers: headers(account),
-                signal: AbortSignal.timeout(timeoutMs),
-            });
+            result = await scheduledRead(account, path, timeoutMs, attempt);
         }
         catch (e) {
             lastError = e;
-            await sleep(400 * (attempt + 1));
+            if (attempt < retries)
+                await sleep(400 * (attempt + 1));
             continue;
         }
+        const { res, data, delay } = result;
         const retryable = RETRYABLE_STATUS.has(res.status) || (res.status === 409 && conflictAttempts < maxConflictRetries);
         if (retryable && attempt < retries) {
-            const retryAfter = Number(res.headers.get('retry-after'));
-            const hinted = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
-            const wait = hinted || (res.status === 409 ? 600 * (conflictAttempts + 1) : 700 * (attempt + 1));
             if (res.status === 409)
                 conflictAttempts += 1;
-            lastError = new Error(res.status === 429 ? 'OpenWA 限流（429）' : `OpenWA 暂时不可用（${res.status}）`);
-            await sleep(Math.min(Math.max(wait, 300), 8000));
+            lastError = gatewayError(res.status, path, Math.ceil(delay / 1000));
+            // 429 is waited by the shared queue, including other sessions. Do not
+            // shorten Retry-After (seconds or HTTP date) or sleep a second time here.
+            if (res.status !== 429)
+                await sleep(retryDelay(res, res.status === 409 ? 600 * conflictAttempts : 700 * (attempt + 1)));
             continue;
         }
         if (!res.ok)
-            throw new Error(`${path.split('?')[0]} 返回 ${res.status}`);
-        return readJson(res);
+            throw gatewayError(res.status, path, res.status === 429 ? Math.ceil(delay / 1000) : undefined);
+        return data;
     }
     throw lastError ?? new Error('OpenWA 请求失败');
 }
 /** Reads the session's current status from OpenWA. */
 export async function readSessionStatus(account, sessionId) {
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}`, {
-        headers: headers(account),
-        signal: AbortSignal.timeout(15_000),
-    });
+    const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0);
     if (!res.ok)
         return res.status === 404 ? 'disconnected' : 'error';
-    const data = await readJson(res);
     return String(data.status ?? data.state ?? 'unknown');
 }
 /**
@@ -150,12 +191,8 @@ export async function registerWebhook(account, sessionId, url, secret) {
         // only message.received, so the event list must be updated in place.
         let existingId = '';
         try {
-            const listRes = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
-                headers: headers(account),
-                signal: AbortSignal.timeout(15_000),
-            });
+            const { res: listRes, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/webhooks`, 15_000, 0);
             if (listRes.ok) {
-                const data = await readJson(listRes);
                 const list = Array.isArray(data) ? data : Array.isArray(data?.webhooks) ? data.webhooks : [];
                 // Compare origin+path only: our URL carries the (rotating) secret in the
                 // query string, and a strict match would register a second webhook —
@@ -462,12 +499,8 @@ export const openWaProvider = {
         if (isOnline(current)) {
             return { status: current, sessionId };
         }
-        const qrRes = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/qr`, {
-            headers: headers(account),
-            signal: AbortSignal.timeout(20_000),
-        });
+        const { res: qrRes, data: qr } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/qr`, 20_000, 0);
         if (qrRes.ok) {
-            const qr = await readJson(qrRes);
             return { status: String(qr.status ?? 'qr_ready'), qrCode: qr.qrCode, sessionId };
         }
         // No QR means either "not ready yet" or "already authenticated" (HTTP 400).

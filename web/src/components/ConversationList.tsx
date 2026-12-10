@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useEffect } from 'react';
 import type { Account, Conversation, ContactListItem } from '../types';
 import { get, post } from '../api';
@@ -39,6 +39,8 @@ interface Props {
   timeColor: string;
   /** After "new chat with a number", open + refresh the list. */
   onCreatedConversation?: (conv: Conversation) => void;
+  onDeleteConversation: (conv: Conversation) => Promise<void>;
+  registerBack?: (handler: () => boolean) => () => void;
 }
 
 type Filter = 'all' | 'unread' | 'groups';
@@ -47,7 +49,7 @@ export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
-    timeColor, onCreatedConversation,
+    timeColor, onCreatedConversation, onDeleteConversation, registerBack,
   } = props;
 
   // Re-render every 30s so the country clocks in the list stay current.
@@ -58,6 +60,53 @@ export function ConversationList(props: Props) {
   }, []);
 
   const [filter, setFilter] = useState<Filter>('all');
+  const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const hold = useRef<{ timer: number; x: number; y: number; id: string } | null>(null);
+  const suppressClick = useRef<string | null>(null);
+
+  function cancelHold() {
+    if (hold.current) window.clearTimeout(hold.current.timer);
+    hold.current = null;
+  }
+
+  function confirmDelete(conv: Conversation) {
+    cancelHold();
+    setDeleteError('');
+    setDeleteTarget(conv);
+  }
+
+  useEffect(() => {
+    const cancel = () => cancelHold();
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', cancel);
+    return () => {
+      cancelHold();
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', cancel);
+    };
+  }, []);
+  useEffect(() => { cancelHold(); }, [activeAccount, filter, query]);
+  useEffect(() => registerBack?.(() => {
+    if (!deleteTarget) return false;
+    if (!deleteBusy) setDeleteTarget(null);
+    return true;
+  }), [registerBack, deleteTarget, deleteBusy]);
+
+  async function removeConversation() {
+    if (!deleteTarget || deleteBusy) return;
+    setDeleteBusy(true);
+    setDeleteError('');
+    try {
+      await onDeleteConversation(deleteTarget);
+      setDeleteTarget(null);
+    } catch (e: any) {
+      setDeleteError(e.message || '删除失败，请重试');
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
   const visible = useMemo(() => {
     if (filter === 'unread') return conversations.filter((c) => c.unread > 0);
     if (filter === 'groups') return conversations.filter((c) => c.isGroup);
@@ -215,7 +264,7 @@ export function ConversationList(props: Props) {
         ))}
       </div>
 
-      <div className="conv-list">
+      <div className="conv-list" onScroll={cancelHold}>
         {query.trim() && searchResults.length > 0 && (
           <>
             <h4 className="tpl-cat">消息搜索结果</h4>
@@ -252,7 +301,42 @@ export function ConversationList(props: Props) {
             <button
               key={c.id}
               className={`conv ${activeId === c.id ? 'on' : ''}`}
-              onClick={() => onSelect(c)}
+              title="点击打开；长按 3 秒、右键或按 Delete 删除会话记录"
+              onPointerDown={(e) => {
+                cancelHold();
+                suppressClick.current = null;
+                if (!e.isPrimary || e.button !== 0) return;
+                hold.current = { x: e.clientX, y: e.clientY, id: c.id, timer: window.setTimeout(() => {
+                  suppressClick.current = c.id;
+                  confirmDelete(c);
+                }, 3000) };
+              }}
+              onPointerMove={(e) => {
+                const current = hold.current;
+                if (current && Math.hypot(e.clientX - current.x, e.clientY - current.y) > 10) {
+                  suppressClick.current = current.id;
+                  cancelHold();
+                }
+              }}
+              onPointerUp={cancelHold}
+              onPointerCancel={cancelHold}
+              onPointerLeave={cancelHold}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                if (e.nativeEvent instanceof PointerEvent && e.nativeEvent.pointerType === 'touch') return;
+                suppressClick.current = c.id;
+                confirmDelete(c);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Delete' || (e.shiftKey && e.key === 'F10')) {
+                  e.preventDefault();
+                  confirmDelete(c);
+                }
+              }}
+              onClick={(e) => {
+                if ((e.detail !== 0 && suppressClick.current === c.id) || deleteTarget) { e.preventDefault(); return; }
+                onSelect(c);
+              }}
             >
               <Avatar name={contactTitle(c.contact, c.isGroup)} size={49} src={c.contact.avatar} />
               <div className="conv-main">
@@ -287,6 +371,15 @@ export function ConversationList(props: Props) {
         })}
       </div>
 
+      <Sheet open={Boolean(deleteTarget)} title="删除会话记录" onClose={() => { if (!deleteBusy) setDeleteTarget(null); }}>
+        <div className="form">
+          <p>删除与「{deleteTarget ? contactTitle(deleteTarget.contact, deleteTarget.isGroup) : ''}」的会话记录？</p>
+          <p className="muted">将清除客服台中的聊天记录并从列表移除，保留联系人和手机 WhatsApp 中的消息。收到新消息或主动发起对话后，会话会重新显示。</p>
+          {deleteError && <p className="form-error" role="alert">{deleteError}</p>}
+          <button className="btn danger" disabled={deleteBusy} onClick={() => void removeConversation()}>{deleteBusy ? '删除中…' : '删除会话记录'}</button>
+          <button className="btn btn-ghost" disabled={deleteBusy} onClick={() => setDeleteTarget(null)}>取消</button>
+        </div>
+      </Sheet>
       <Sheet open={newChatOpen} title="新对话" onClose={() => setNewChatOpen(false)}>
         <div className="form">
           {openwaAccounts.length > 1 && (

@@ -486,6 +486,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .conv:hover { background: var(--wa-hover); }
 .conv.on { background: var(--wa-selected); }
+.conv { -webkit-touch-callout: none; user-select: none; touch-action: pan-y; }
 .conv .avatar { flex: none; border-radius: 50%; }
 .conv-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .conv-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -1588,6 +1589,12 @@ select.input {
 .card-actions { display: flex; align-items: center; gap: 4px; }
 .kv { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
 .kv span:last-child { color: var(--wa-text-2); text-align: right; }
+.asr-settings .kv { align-items: center; }
+.asr-settings .kv > span { flex: none; }
+.asr-settings .input { min-width: 0; max-width: 75%; }
+.asr-model-choice { display: flex; justify-content: space-between; gap: 8px; text-align: left; overflow-wrap: anywhere; }
+.card-title strong, .model-chip { overflow-wrap: anywhere; min-width: 0; }
+.model-chip { max-width: 100%; }
 
 /* ============================================================== 设置页 ==== */
 .settings-page {

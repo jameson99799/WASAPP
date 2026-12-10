@@ -97,6 +97,7 @@ export function updateAccountConfig(id: string, config: Record<string, any>, sta
 
 export function deleteAccount(id: string) {
   const db = getDb();
+  const conversations = db.prepare('SELECT id FROM conversations WHERE account_id = ?').all(id) as { id: string }[];
   // messages carries account_id directly — one DELETE, and the whole teardown
   // must be atomic so a mid-way failure can't leave half-deleted data.
   db.exec('BEGIN');
@@ -106,6 +107,8 @@ export function deleteAccount(id: string) {
       'DELETE FROM conversation_local_labels WHERE conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)',
     ).run(id);
     db.prepare('DELETE FROM local_labels WHERE account_id = ?').run(id);
+    db.prepare('DELETE FROM sync_jobs WHERE conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)').run(id);
+    db.prepare('DELETE FROM deleted_conversations WHERE account_id = ?').run(id);
     db.prepare('DELETE FROM conversations WHERE account_id = ?').run(id);
     db.prepare('DELETE FROM contacts WHERE account_id = ?').run(id);
     db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
@@ -118,6 +121,7 @@ export function deleteAccount(id: string) {
     }
     throw e;
   }
+  for (const conv of conversations) cancelDeletedSync(conv.id);
 }
 
 /**
@@ -597,6 +601,16 @@ function canonicalChatId(accountId: string, input: string): string {
   return id;
 }
 
+function historyDeletion(accountId: string, chatId: string): { deleted_at: number } | undefined {
+  return getDb().prepare('SELECT deleted_at FROM deleted_conversations WHERE account_id = ? AND wa_chat_id IN (?, ?) LIMIT 1')
+    .get(accountId, chatId.replace(/@s\.whatsapp\.net$/i, '@c.us'), canonicalChatId(accountId, chatId)) as { deleted_at: number } | undefined;
+}
+
+function restoreDeletedConversation(accountId: string, chatId: string): void {
+  getDb().prepare('DELETE FROM deleted_conversations WHERE account_id = ? AND wa_chat_id IN (?, ?)')
+    .run(accountId, chatId.replace(/@s\.whatsapp\.net$/i, '@c.us'), canonicalChatId(accountId, chatId));
+}
+
 /** Picks the newest row for a WhatsApp id, tolerating the short/long id forms. */
 function findMessageRow(accountId: string, waMessageId: string): { id: string; conversation_id: string; created_at: number; type: string } | undefined {
   const db = getDb();
@@ -639,13 +653,15 @@ function normalizedEventType(event: IncomingEvent): string {
 export function ingest(
   accountId: string,
   event: IncomingEvent,
-  opts: { silent?: boolean; translate?: boolean } = {},
+  opts: { silent?: boolean; translate?: boolean; history?: boolean } = {},
 ) {
   const db = getDb();
   const chatId = event.isGroup ? event.waChatId : canonicalChatId(accountId, event.waChatId);
   const rawAt = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
   // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.
   const at = rawAt < 1e12 ? rawAt * 1000 : rawAt;
+  const deletion = historyDeletion(accountId, chatId);
+  if (deletion && (opts.history || at <= deletion.deleted_at)) return null;
   if (event.waMessageId) {
     const dup = findMessageRow(accountId, event.waMessageId);
     if (dup) {
@@ -684,6 +700,7 @@ export function ingest(
   }
   // A revoke for a message we never ingested — nothing to do.
   if (event.revoked) return null;
+  if (deletion) restoreDeletedConversation(accountId, chatId);
 
   const existed = Boolean(
     db
@@ -774,7 +791,7 @@ export function ingest(
       });
   }
 
-  if (!opts.silent && !existed && accountRow(accountId)?.provider === 'openwa') {
+  if (!opts.silent && !existed && !deletion && accountRow(accountId)?.provider === 'openwa') {
     scheduleAutoSync(conv.id);
   }
 
@@ -870,7 +887,7 @@ function placeholderForType(type: string | undefined | null): string {  const t 
 
 export interface SyncJob {
   conversationId: string;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'error' | 'cancelled';
   total: number;
   fetched: number;
   inserted: number;
@@ -881,6 +898,16 @@ export interface SyncJob {
 
 const syncJobs = new Map<string, SyncJob>();
 const syncPromises = new Map<string, Promise<void>>();
+
+function cancelDeletedSync(conversationId: string): void {
+  const job = syncJobs.get(conversationId);
+  if (job?.status === 'running') {
+    job.status = 'cancelled';
+    job.finishedAt = Date.now();
+  }
+  syncJobs.delete(conversationId);
+  syncPromises.delete(conversationId);
+}
 
 /** Periodic housekeeping: expire translate cache rows and prune cache
  * directories / in-memory maps that would otherwise grow without bound. */
@@ -1060,6 +1087,7 @@ export async function discoverAccountChats(
     }
     const rawName = String(chat?.name ?? chat?.formattedTitle ?? chat?.contact?.name ?? chat?.pushName ?? '').trim();
     const name = rawName || waChatId.replace(/@.*$/, '');
+    if (historyDeletion(accountId, waChatId)) continue;
     const existed = db
       .prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
       .get(accountId, waChatId);
@@ -1176,6 +1204,7 @@ export function listSyncJobs(): SyncJob[] {
 }
 
 function updateSyncJob(job: SyncJob): void {
+  if (!getDb().prepare('SELECT 1 FROM conversations WHERE id = ?').get(job.conversationId)) return;
   syncJobs.set(job.conversationId, job);
   persistSyncJob(job);
   broadcast({ type: 'sync.progress', job });
@@ -1206,6 +1235,10 @@ export function restoreSyncJobs(): void {
       try {
         const job = JSON.parse(row.payload) as SyncJob;
         if (!job?.conversationId) continue;
+        if (!getDb().prepare('SELECT 1 FROM conversations WHERE id = ?').get(job.conversationId)) {
+          getDb().prepare('DELETE FROM sync_jobs WHERE conversation_id = ?').run(job.conversationId);
+          continue;
+        }
         if (job.status === 'running') {
           job.status = 'error';
           job.error = '服务重启，同步已中断，请重新同步';
@@ -1251,6 +1284,7 @@ export async function startFullConversationSync(conversationId: string): Promise
 
   const run = runFullConversationSync(conv, job)
     .catch((e) => {
+      if (syncJobs.get(conversationId) !== job) return;
       job.status = 'error';
       job.error = e?.message ?? String(e);
       job.finishedAt = Date.now();
@@ -1267,16 +1301,16 @@ export async function startFullConversationSync(conversationId: string): Promise
 
 async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Promise<void> {
   const db = getDb();
-  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const active = () => syncJobs.get(conv.id) === job && Boolean(db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conv.id));
   const account = accountRow(conv.account_id)!;
   const pa = toProviderAccount(account);
   const sessionId = String(pa.config.sessionId ?? '');
-  const { listMessagesPage, listContacts, getProfilePictures, getContactById, normalizeChatId } = await import(
-    './providers/openwa.js'
-  );
+  const { listMessagesPage } = await import('./providers/openwa.js');
+  if (!active()) return;
 
-  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id) as unknown as ContactRow;
-  const digits = String(contact?.wa_id ?? '').replace(/\D/g, '');
+  // Privacy/group ids are not phone numbers. Only try the equivalent phone
+  // dialect for a chat that is already a phone JID.
+  const digits = /@(?:c\.us|s\.whatsapp\.net)$/i.test(conv.wa_chat_id) ? conv.wa_chat_id.replace(/@.*$/, '') : '';
   const candidates = [
     conv.wa_chat_id,
     digits ? `${digits}@c.us` : '',
@@ -1286,14 +1320,16 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
   // Find the chat id that actually holds messages (phone vs @lid dialect).
   let chatId = candidates[0];
   let total = 0;
+  let initialPage: Awaited<ReturnType<typeof listMessagesPage>> | null = null;
   for (const candidate of candidates) {
     const page = await listMessagesPage(pa, sessionId, candidate, 100, 0);
+    if (!active()) return;
+    initialPage = page;
+    chatId = candidate;
+    total = page.total;
     if (page.messages.length > 0 || page.total > 0) {
-      chatId = candidate;
-      total = page.total;
       break;
     }
-    await sleep(250);
   }
 
   job.total = total;
@@ -1306,7 +1342,10 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
   let first = true;
   while (first || cursor || offset < total) {
     first = false;
-    const page = await listMessagesPage(pa, sessionId, chatId, 100, cursor ? 0 : offset, cursor);
+    if (!active()) return;
+    const page = initialPage ?? await listMessagesPage(pa, sessionId, chatId, 100, cursor ? 0 : offset, cursor);
+    initialPage = null;
+    if (!active()) return;
     if (page.messages.length === 0) break;
     let fresh = 0;
     for (const m of page.messages) {
@@ -1335,7 +1374,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
           revoked: Boolean(m?.revoked ?? m?.isRevoked),
           forwarded: Boolean(m?.isForwarded ?? Number(m?.forwardingScore ?? 0) > 0),
         },
-        { silent: true, translate: false },
+        { silent: true, translate: false, history: true },
       );
       if (result) job.inserted += 1;
     }
@@ -1351,9 +1390,10 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
     if (total === 0) total = offset;
     db.prepare('UPDATE conversations SET sync_fetched = ? WHERE id = ?').run(offset, conv.id);
     updateSyncJob(job);
-    await sleep(350);
     if (offset > 10000) break;
   }
+
+  if (!active()) return;
 
   // Refresh name / push name / avatar / number; for groups this also refreshes the picture.
   try {
@@ -1362,6 +1402,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
     /* best effort */
   }
 
+  if (!active()) return;
   job.status = 'done';
   job.finishedAt = Date.now();
   db.prepare('UPDATE conversations SET sync_status = ?, sync_total = ?, sync_fetched = ?, last_synced_at = ? WHERE id = ?').run(
@@ -2066,13 +2107,29 @@ export async function clearConversationMessages(conversationId: string) {
   return { ok: true };
 }
 
-export async function deleteConversationChat(conversationId: string) {
-  const { db, conv, provider, pa } = await providerContext(conversationId);
-  await provider.deleteChat?.(pa, conv.wa_chat_id).catch(() => {});
-  db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
-  db.prepare('DELETE FROM conversation_local_labels WHERE conversation_id = ?').run(conversationId);
-  db.prepare('DELETE FROM conversations WHERE id = ?').run(conversationId);
-  broadcast({ type: 'conversation.deleted', conversationId });
+export async function deleteConversationChat(conversationId: string, opts: { localOnly?: boolean } = {}) {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as ConversationRow | undefined;
+  if (!conv) throw new Error('会话不存在');
+  if (!opts.localOnly) {
+    const { provider, pa } = await providerContext(conversationId);
+    await provider.deleteChat?.(pa, conv.wa_chat_id).catch(() => {});
+  }
+  db.exec('BEGIN');
+  try {
+    const mark = db.prepare('INSERT INTO deleted_conversations (account_id, wa_chat_id, deleted_at) VALUES (?, ?, ?) ON CONFLICT(account_id, wa_chat_id) DO UPDATE SET deleted_at = excluded.deleted_at');
+    for (const id of new Set([conv.wa_chat_id, canonicalChatId(conv.account_id, conv.wa_chat_id)])) mark.run(conv.account_id, id, Date.now());
+    db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
+    db.prepare('DELETE FROM conversation_local_labels WHERE conversation_id = ?').run(conversationId);
+    db.prepare('DELETE FROM sync_jobs WHERE conversation_id = ?').run(conversationId);
+    db.prepare('DELETE FROM conversations WHERE id = ?').run(conversationId);
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  cancelDeletedSync(conversationId);
+  broadcast({ type: 'conversation.deleted', accountId: conv.account_id, conversationId });
   return { ok: true };
 }
 
@@ -3588,6 +3645,7 @@ export function createConversationForContact(accountId: string, waId: string, na
   if (!account) throw new Error('账号不存在');
   const digits = String(waId).trim();
   const chatId = digits.includes('@') ? digits : `${digits}@c.us`;
+  restoreDeletedConversation(accountId, chatId);
   const conv = ensureConversation(accountId, chatId, name || digits.replace(/@.*$/, ''), isGroup);
   return conversationDto(conv.id);
 }
@@ -4403,6 +4461,7 @@ export async function syncAccountHistory(
     const chatId = String(chat?.id ?? '');
     if (!chatId) continue;
     const waChatId = normalizeChatId(chatId);
+    if (historyDeletion(accountId, waChatId)) continue;
     const digits = waChatId.replace(/@.*$/, '');
     const contact =
       byId.get(chatId) ??
@@ -4434,6 +4493,7 @@ export async function syncAccountHistory(
     let maxAt = 0;
     try {
       const rows = await listMessagesForChat(pa, sessionId, chatId, perChat);
+      if (!db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conv.id)) continue;
       for (const m of rows) {
         const text = extractMessageText(m);
         if (!text) continue;
@@ -4455,7 +4515,7 @@ export async function syncAccountHistory(
             mimetype: m?.mimetype ? String(m.mimetype) : undefined,
             revoked: Boolean(m?.revoked ?? m?.isRevoked),
           },
-          { silent: true, translate: false },
+          { silent: true, translate: false, history: true },
         );
         if (result) inserted += 1;
       }
@@ -4519,6 +4579,7 @@ export async function syncConversationHistory(conversationId: string, limit = 10
 
   const { listMessagesForChat } = await import('./providers/openwa.js');
   const rows = await listMessagesForChat(pa, sessionId, conv.wa_chat_id, Math.min(Math.max(limit, 1), 100));
+  if (!db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) return { messages: 0 };
 
   let inserted = 0;
   for (const m of rows) {
@@ -4540,7 +4601,7 @@ export async function syncConversationHistory(conversationId: string, limit = 10
         mimetype: m?.mimetype ? String(m.mimetype) : undefined,
         revoked: Boolean(m?.revoked ?? m?.isRevoked),
       },
-      { silent: true, translate: false },
+      { silent: true, translate: false, history: true },
     );
     if (result) inserted += 1;
   }
