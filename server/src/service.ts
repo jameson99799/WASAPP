@@ -2527,7 +2527,14 @@ function bulkLog(recordId: string, level: 'info' | 'ok' | 'err', text: string) {
 
 export async function startBulkRun(
   accountId: string,
-  input: { conversationIds: string[]; contentIds: string[]; intervalMin: number; intervalMax: number },
+  input: {
+    conversationIds: string[];
+    contentIds: string[];
+    intervalMin: number;
+    intervalMax: number;
+    /** 自定义号码（纯数字，可带国家码）：在通讯录勾选之后依次发送。 */
+    customNumbers?: string[];
+  },
 ) {
   const db = getDb();
   const active = db.prepare("SELECT id FROM bulk_records WHERE account_id = ? AND status = 'running'").get(accountId) as any;
@@ -2542,7 +2549,7 @@ export async function startBulkRun(
   };
   const intervalMin = clampInterval(input.intervalMin, 5);
   const intervalMax = Math.max(clampInterval(input.intervalMax, intervalMin), intervalMin);
-  const targets = (input.conversationIds ?? [])
+  const convTargets = (input.conversationIds ?? [])
     .map((cid) =>
       db
         .prepare(
@@ -2550,8 +2557,19 @@ export async function startBulkRun(
         )
         .get(cid, accountId) as any,
     )
-    .filter(Boolean);
-  if (targets.length === 0) throw new Error('请先勾选要群发的会话');
+    .filter(Boolean)
+    .map((t) => ({ kind: 'conv' as const, ...t }));
+  // 自定义号码：不在通讯录/会话里的号码也能发。发送前会检查是否注册了
+  // WhatsApp，未注册的直接记一条失败（并发到日志），不打断整批任务。
+  const phoneTargets = Array.from(
+    new Set(
+      (input.customNumbers ?? [])
+        .map((n) => String(n).replace(/\D/g, ''))
+        .filter((d) => /^\d{7,20}$/.test(d)),
+    ),
+  ).map((digits) => ({ kind: 'phone' as const, digits, wa_chat_id: `${digits}@c.us`, name: `+${digits}` }));
+  const targets = [...convTargets, ...phoneTargets];
+  if (targets.length === 0) throw new Error('请先勾选要群发的会话，或在自定义号码里填写号码');
 
   const recordId = uid('br');
   db.prepare(
@@ -2623,7 +2641,34 @@ async function runBulkJob(
       const waitUsed = pendingWait;
       pendingWait = 0;
       try {
-        if (content.media_path && existsSync(content.media_path)) {
+        if (target.kind === 'phone') {
+          // 自定义号码：先确认已注册 WhatsApp，再直接通过网关发送
+          // （不落在会话列表里，发送结果只记录在群发记录/日志中）。
+          const check = await checkNumber(accountId, target.digits);
+          if (!check.onWhatsApp) throw new Error('该号码没有注册 WhatsApp');
+          if (check.waId) target.wa_chat_id = check.waId;
+          if (check.name) target.name = `${check.name}（+${target.digits}）`;
+          if (content.media_path && existsSync(content.media_path)) {
+            const buffer = readFileSync(content.media_path);
+            if (!provider.sendMedia) throw new Error('该账号不支持发送媒体');
+            await provider.sendMedia(pa, target.wa_chat_id, {
+              kind: (content.media_mime ?? '').startsWith('image/')
+                ? 'image'
+                : (content.media_mime ?? '').startsWith('video/')
+                  ? 'video'
+                  : (content.media_mime ?? '').startsWith('audio/')
+                    ? 'audio'
+                    : 'document',
+              base64: buffer.toString('base64'),
+              mimetype: content.media_mime || 'application/octet-stream',
+              filename: content.media_name || undefined,
+              caption: text || undefined,
+            });
+          } else {
+            if (!provider.sendText) throw new Error('该账号不支持发送文本');
+            await provider.sendText(pa, target.wa_chat_id, text);
+          }
+        } else if (content.media_path && existsSync(content.media_path)) {
           const buffer = readFileSync(content.media_path);
           await sendMediaMessage(accountId, target.id, {
             buffer,

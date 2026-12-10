@@ -166,6 +166,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const [bulkLog, setBulkLog] = useState<{ level: string; text: string; at: number }[]>([]);
   const [bulkCountdown, setBulkCountdown] = useState<any>(null);
   const [countdownTick, setCountdownTick] = useState(0);
+  // 自定义号码（不在通讯录里的号码也能群发）：每行一个号码 + 是否启用
+  const [bulkCustomEnabled, setBulkCustomEnabled] = useState(false);
+  const [bulkCustomText, setBulkCustomText] = useState('');
+  const bulkCustomKey = `wa_bulk_custom:${accountId}`;
   const bulkMediaInputRef = useRef<HTMLInputElement>(null);
   const bulkMediaTargetRef = useRef<any>(null);
   const bulkActiveIdRef = useRef<string | null>(null);
@@ -238,6 +242,17 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         ]);
         setBulkActive(active ?? null);
         setBulkRecords(Array.isArray(records) ? records : []);
+        // 自定义号码列表保存在本机（每个账号一份）
+        try {
+          const raw = localStorage.getItem(bulkCustomKey);
+          if (raw) {
+            const saved = JSON.parse(raw) as { enabled?: boolean; text?: string };
+            setBulkCustomEnabled(Boolean(saved.enabled));
+            setBulkCustomText(typeof saved.text === 'string' ? saved.text : '');
+          }
+        } catch {
+          /* ignore */
+        }
       } else if (tab === 'profile') {
         const stored = await get<{ name: string; status: string }>(
           `/profile?accountId=${encodeURIComponent(accountId)}`,
@@ -770,13 +785,12 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
 
   function addPickedEmojis() {
     const additions = Array.from(bulkEmojiPicked).filter((em) => !(bulkVars.emojis ?? []).includes(em));
+    setBulkEmojiPicked(new Set());
     if (additions.length === 0) {
-      setBulkEmojiPicked(new Set());
       setBulkEmojiPickerOpen(false);
       return;
     }
     setBulkVars((prev: any) => ({ ...prev, emojis: [...(prev.emojis ?? []), ...additions] }));
-    setBulkEmojiPicked(new Set());
     setBulkEmojiPickerOpen(false);
     // 保存交给统一的变量保存按钮（即时生效也行）
     void (async () => {
@@ -809,18 +823,35 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     setBulkVars((prev: any) => ({ ...prev, emojis: (prev.emojis ?? []).filter((_: string, i: number) => i !== index) }));
   }
 
+  const bulkCustomCount = useMemo(
+    () =>
+      bulkCustomEnabled
+        ? bulkCustomText
+            .split('\n')
+            .map((line) => line.replace(/\D/g, ''))
+            .filter((d) => /^\d{7,20}$/.test(d)).length
+        : 0,
+    [bulkCustomEnabled, bulkCustomText],
+  );
+
   async function startBulkRun() {
     const enabled = bulkContents.filter((c) => c.enabled !== false);
     if (enabled.length === 0) {
       onToast('err', '请先在「内容」里添加并勾选内容');
       return;
     }
-    if (bulkTargets.length === 0) {
-      onToast('err', '请先勾选要群发的会话');
+    if (bulkTargets.length === 0 && bulkCustomCount === 0) {
+      onToast('err', '请先勾选要群发的会话，或启用自定义号码');
+      return;
+    }
+    if (bulkCustomEnabled && bulkCustomCount === 0) {
+      onToast('err', '自定义号码已启用，但没有一行有效号码');
       return;
     }
     const confirmed = window.confirm(
-      `即将向 ${bulkTargets.length} 个联系人依次发送（内容 ${enabled.length} 条轮流，间隔 ${bulkInterval[0]}-${bulkInterval[1]} 秒随机）。\n\n群发是 WhatsApp 风控重点，建议只发给同意接收的客户。\n\n确定继续？`,
+      `即将依次发送：通讯录勾选 ${bulkTargets.length} 人 + 自定义号码 ${bulkCustomCount} 个` +
+        `（内容 ${enabled.length} 条轮流，间隔 ${bulkInterval[0]}-${bulkInterval[1]} 秒随机）。\n\n` +
+        '群发是 WhatsApp 风控重点，建议只发给同意接收的客户。\n\n确定继续？',
     );
     if (!confirmed) return;
     setBulkBusy(true);
@@ -829,6 +860,12 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         accountId,
         conversationIds: bulkTargets,
         contentIds: enabled.map((c) => c.id),
+        customNumbers: bulkCustomEnabled
+          ? bulkCustomText
+              .split('\n')
+              .map((line) => line.replace(/\D/g, ''))
+              .filter((d) => /^\d{7,20}$/.test(d))
+          : [],
         intervalMin: bulkInterval[0],
         intervalMax: bulkInterval[1],
       });
@@ -873,6 +910,15 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       onToast('err', e.message);
     }
   }
+
+  // 自定义号码列表自动保存到本机（每个账号一份）
+  useEffect(() => {
+    try {
+      localStorage.setItem(bulkCustomKey, JSON.stringify({ enabled: bulkCustomEnabled, text: bulkCustomText }));
+    } catch {
+      /* ignore */
+    }
+  }, [bulkCustomEnabled, bulkCustomText, bulkCustomKey]);
 
   // 群发实时日志/进度：通过 window 上的 WS 事件订阅（App 分发）。
   useEffect(() => {
@@ -1644,6 +1690,29 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                   <p className="field-hint">每条消息之间的等待时间在最小~最大之间随机；发送节奏越慢越安全。</p>
                 </div>
                 <div className="settings-card">
+                  <div className="card-head">
+                    <div className="card-title"><strong>自定义号码（可选）</strong></div>
+                    <label className="bulk-content-check">
+                      <input
+                        type="checkbox"
+                        checked={bulkCustomEnabled}
+                        onChange={(e) => setBulkCustomEnabled(e.target.checked)}
+                      />
+                      <span className="badge-soft">{bulkCustomEnabled ? '启用' : '未启用'}</span>
+                    </label>
+                  </div>
+                  <textarea
+                    className="input textarea bulk-custom-numbers"
+                    rows={6}
+                    value={bulkCustomText}
+                    onChange={(e) => setBulkCustomText(e.target.value)}
+                    placeholder={'每行一个号码，例如：\n+8615206537767\n+8615553478959\n空行会自动忽略'}
+                  />
+                  <p className="field-hint">
+                    发送顺序：先通讯录勾选的好友，再发送这里启用的号码（空行忽略）。发送前会检查号码是否注册 WhatsApp：未注册的记一条失败，不影响后面。
+                  </p>
+                </div>
+                <div className="settings-card">
                   <div className="feature-action-row">
                     <input
                       className="input"
@@ -1682,10 +1751,12 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                   )}
                   <button
                     className="btn btn-primary btn-block"
-                    disabled={bulkTargets.length === 0 || bulkBusy || Boolean(bulkActive)}
+                    disabled={bulkTargets.length === 0 && bulkCustomCount === 0 || bulkBusy || Boolean(bulkActive)}
                     onClick={() => void startBulkRun()}
                   >
-                    {bulkActive ? '已有任务进行中…' : `开始群发（${bulkTargets.length} 人）`}
+                    {bulkActive
+                      ? '已有任务进行中…'
+                      : `开始群发（${bulkTargets.length + bulkCustomCount} 人）`}
                   </button>
                 </div>
               </>
@@ -1957,7 +2028,16 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         )}
       </Sheet>
 
-      <Sheet open={bulkEmojiPickerOpen} title={'选择表情（可多选）'} onClose={() => setBulkEmojiPickerOpen(false)} tall>
+      <Sheet
+        open={bulkEmojiPickerOpen}
+        title={'选择表情（可多选）'}
+        onClose={() => {
+          // 关面板时如果还有未添加的选中表情，自动入库（手机上按钮可能被键盘/滚动挡住）
+          if (bulkEmojiPicked.size > 0) addPickedEmojis();
+          else setBulkEmojiPickerOpen(false);
+        }}
+        tall
+      >
         <div className="emoji-pick-sheet">
           <div className="emoji-tabs">
             {emojiCatalogData.map((cat) => (
@@ -1988,7 +2068,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
               </button>
             ))}
           </div>
-          <div className="feature-action-row">
+          <div className="bulk-emoji-footer">
             <span className="muted small">已选 {bulkEmojiPicked.size} 个</span>
             <button className="btn btn-primary" disabled={bulkEmojiPicked.size === 0} onClick={addPickedEmojis}>
               添加到表情库
