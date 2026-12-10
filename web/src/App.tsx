@@ -302,6 +302,9 @@ export default function App() {
   useEffect(() => {
     if (!token) return;
     void refreshAll().catch((e) => showToast('err', e.message));
+    // 登录后启动 Android 前台保活服务：进程不被杀，WebSocket 持续在线，
+    // 后台也能继续收到新消息通知（像微信一样）；退出登录时停止。
+    void setKeepAlive(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
@@ -379,7 +382,11 @@ export default function App() {
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
-            notify(conv?.contact.name ?? '新消息', humanizeMessageText(msg.translation || msg.text));
+            notify(
+              conv?.contact.name ?? '新消息',
+              humanizeMessageText(msg.translation || msg.text),
+              msg.id,
+            );
           }
           debouncedRefreshList();
         } else if (evt.type === 'conversation.updated') {
@@ -633,7 +640,7 @@ export default function App() {
     }
   }
 
-  function notify(title: string, body: string) {
+  function notify(title: string, body: string, seed?: string) {
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification(title, { body, icon: '/icon.svg' });
@@ -643,10 +650,26 @@ export default function App() {
     } catch {
       /* ignore */
     }
-    void notifyNative(title, body);
+    void notifyNative(title, body, seed);
   }
 
-  async function notifyNative(title: string, body: string) {
+  /** 稳定的通知 ID：同一消息重复通知时覆盖自己，不同消息不会互相顶掉。 */
+  function notificationId(seed: string): number {
+    let hash = 0;
+    for (let i = 0; i < seed.length; i += 1) hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+    return Math.abs(hash) % 2147483646 + 1;
+  }
+
+  function cleanNotifyBody(body: string): string {
+    // 错误码/异常堆栈/控制字符都不应该出现在通知栏。
+    return String(body ?? '')
+      .replace(/[ --]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 280);
+  }
+
+  async function notifyNative(title: string, body: string, seed?: string) {
     try {
       const { Capacitor } = await import('@capacitor/core');
       if (!Capacitor.isNativePlatform()) return;
@@ -665,9 +688,9 @@ export default function App() {
       await LocalNotifications.schedule({
         notifications: [
           {
-            id: Math.floor(Date.now() % 2147483647),
-            title,
-            body,
+            id: notificationId(seed ?? `${title}-${body}`),
+            title: String(title ?? '新消息').slice(0, 60),
+            body: cleanNotifyBody(body),
             channelId: 'wa-messages',
             smallIcon: 'ic_stat_wa',
             iconColor: '#5b5bd6',
@@ -681,7 +704,22 @@ export default function App() {
     }
   }
 
+  /** Android 前台保活服务（自定义 KeepAlive 插件）：后台继续收消息。 */
+  async function setKeepAlive(on: boolean) {
+    try {
+      const { Capacitor } = await import('@capacitor/core');
+      if (!Capacitor.isNativePlatform()) return;
+      const plugin = (Capacitor as any).Plugins?.KeepAlive;
+      if (!plugin) return;
+      if (on) await plugin.start().catch(() => {});
+      else await plugin.stop().catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+
   function logout() {
+    void setKeepAlive(false).catch(() => {});
     setToken(null);
     setTokenState('');
     setActiveConv(null);

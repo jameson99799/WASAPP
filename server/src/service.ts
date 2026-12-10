@@ -2142,12 +2142,62 @@ export async function removeConversationLabel(conversationId: string, labelId: s
   return { ok: true };
 }
 
+/**
+ * 读取 WhatsApp 动态，并把 OpenWA 的原始结构归一化成稳定 DTO：
+ * kind(text/image/video/voice) + 文本 + 时间 + 联系人姓名/头像（从本地通讯录解析）。
+ * OpenWA 各版本字段不一致（type/_data.body/from 等），这里做容错映射。
+ */
 export async function getStatuses(accountId: string) {
   const account = accountRow(accountId);
   if (!account) return [];
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
-  return (await provider.getStatuses?.(pa)) ?? [];
+  const raw = (await provider.getStatuses?.(pa)) ?? [];
+  if (!Array.isArray(raw)) return [];
+  const db = getDb();
+  const lookup = db.prepare(
+    'SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id = ? OR wa_id LIKE ? OR lid = ?) LIMIT 1',
+  );
+  const items = raw
+    .map((s: any) => {
+      const rawId = String(s?.id ?? s?._id ?? '');
+      const type = String(s?.type ?? s?.messageType ?? s?._data?.type ?? '').toLowerCase();
+      let kind: 'text' | 'image' | 'video' | 'voice' = 'text';
+      if (/image|photo|picture/.test(type)) kind = 'image';
+      else if (/video/.test(type)) kind = 'video';
+      else if (/audio|voice|ptt/.test(type)) kind = 'voice';
+      const text = String(s?.caption ?? s?.body ?? s?.text ?? s?._data?.body ?? s?.content ?? '').trim();
+      const from = String(
+        s?.from?._id ?? s?.from?.id ?? s?.from ?? s?.wid ?? s?.senderId ?? s?.author ?? '',
+      )
+        .split('@')[0]
+        .replace(/:\d+$/, '');
+      const isOwn = Boolean(s?.fromMe ?? s?.self ?? s?._data?.fromMe ?? /^true_/.test(rawId));
+      const contact = from ? (lookup.get(accountId, `${from}@c.us`, `${from}@%`, `${from}@lid`) as { name?: string; avatar?: string } | undefined) : undefined;
+      return {
+        id: rawId || `${from}-${s?.t ?? ''}`,
+        kind,
+        text,
+        timestamp: toMillis(s?.t) ?? toMillis(s?.timestamp) ?? toMillis(s?._data?.t) ?? 0,
+        from: from || '',
+        contactName: contact?.name || (isOwn ? '我' : from || '联系人'),
+        contactAvatar: contact?.avatar ?? null,
+        isOwn,
+      };
+    })
+    .filter((s: any) => s.id);
+  // 未匹配到通讯录的号码再补一次按数字的查询（wa_id 可能带lid）。
+  for (const item of items) {
+    if (item.contactName && item.contactName !== item.from) continue;
+    const digits = item.from.replace(/\D/g, '');
+    if (!digits) continue;
+    const row = db
+      .prepare('SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id LIKE ? OR lid = ?) LIMIT 1')
+      .get(accountId, `${digits}@%`, `${digits}@lid`) as { name?: string; avatar?: string } | undefined;
+    if (row?.name) item.contactName = row.name;
+    if (row?.avatar) item.contactAvatar = row.avatar;
+  }
+  return items;
 }
 
 export async function sendStatusText(accountId: string, text: string) {

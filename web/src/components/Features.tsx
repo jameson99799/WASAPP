@@ -10,6 +10,8 @@ interface Props {
   onAccountChange: (id: string) => void;
   onClose: () => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
+  /** Android hardware back: register a handler that returns true when it consumed the event. */
+  registerBack?: (handler: () => boolean) => () => void;
 }
 
 type Tab = 'status' | 'channels' | 'catalog' | 'labels' | 'bulk' | 'profile';
@@ -62,6 +64,17 @@ function timeText(value: unknown): string {
   return at ? new Date(at).toLocaleString('zh-CN', { hour12: false }) : '';
 }
 
+/** WhatsApp 动态的相对时间（几分钟前 / 几小时前 / 今天 14:30）。 */
+function statusTime(value: unknown): string {
+  const at = tsMs(value);
+  if (!at) return '';
+  const diff = Date.now() - at;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return new Date(at).toLocaleString('zh-CN', { hour12: false });
+}
+
 function typeLabel(type: unknown): string {
   const t = String(type || 'text').toLowerCase();
   return (
@@ -77,7 +90,7 @@ function typeLabel(type: unknown): string {
   )[t] || t;
 }
 
-export function Features({ accounts, conversations, activeAccount, onAccountChange, onClose, onToast }: Props) {
+export function Features({ accounts, conversations, activeAccount, onAccountChange, onClose, onToast, registerBack }: Props) {
   const openwa = accounts.filter((a) => a.provider === 'openwa');
   const accountId = openwa.find((a) => a.id === activeAccount)?.id ?? openwa[0]?.id ?? '';
   const accountConversations = conversations.filter((c) => c.accountId === accountId);
@@ -223,6 +236,57 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     setAssignLabel(null);
     setLabelForm({ id: '', name: '', color: 0 });
   }, [accountId]);
+
+  /* ------------------------------------------------ WhatsApp 式动态查看 --- */
+  const [story, setStory] = useState<{ key: string; items: any[]; index: number } | null>(null);
+
+  const myStatuses = statuses.filter((s) => s.isOwn);
+  const groupedStatuses = useMemo(() => {
+    const map = new Map<string, any[]>();
+    for (const s of statuses) {
+      if (s.isOwn) continue;
+      const key = s.from || s.contactName || s.id;
+      const list = map.get(key) ?? [];
+      list.push(s);
+      map.set(key, list);
+    }
+    return Array.from(map.entries())
+      .map(([key, items]) => ({ key, items, latest: Math.max(...items.map((i) => tsMs(i.timestamp))) }))
+      .sort((a, b) => b.latest - a.latest);
+  }, [statuses]);
+
+  const storyItem = story ? story.items[story.index] ?? null : null;
+
+  // 换标签页/账号时关闭查看器，避免盖在别的页签上。
+  useEffect(() => {
+    setStory(null);
+  }, [tab, accountId]);
+
+  // 文字/图片自动 5 秒下一条；视频/语音由播放结束事件驱动（onEnded）。
+  useEffect(() => {
+    if (!story || !storyItem) return;
+    if (storyItem.kind === 'video' || storyItem.kind === 'voice') return;
+    const timer = window.setTimeout(() => {
+      setStory((prev) =>
+        prev ? (prev.index + 1 < prev.items.length ? { ...prev, index: prev.index + 1 } : null) : null,
+      );
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [story?.key, story?.index, storyItem?.id]);
+
+  // 安卓返回键：先关动态查看器。
+  const storyRef = useRef(story);
+  storyRef.current = story;
+  useEffect(() => {
+    if (!registerBack) return;
+    return registerBack(() => {
+      if (storyRef.current) {
+        setStory(null);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBack]);
 
   /* ------------------------------------------------------------- status --- */
 
@@ -745,42 +809,39 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
               </div>
             </div>
 
-            <div className="feature-section-title">
-              <span>已发送的动态</span>
-              {statuses.length > 0 && <span className="badge-soft">{statuses.length}</span>}
-            </div>
-            {statuses.map((status) => (
-              <div className="settings-card status-card" key={status.id}>
-                <div className="card-head">
-                  <div className="card-title">
-                    <Avatar
-                      name={status.contact?.name || status.contact?.pushName || '?'}
-                      size={34}
-                      src={status.contact?.avatar || status.contact?.profilePicUrl}
-                    />
-                    <strong>{status.contact?.name || status.contact?.pushName || status.contact?.id || '联系人'}</strong>
-                    <span className="badge-soft">{typeLabel(status.type)}</span>
-                  </div>
-                  <div className="row-actions">
-                    <span className="muted small">{timeText(status.timestamp)}</span>
-                    <button className="btn-mini danger" onClick={() => void deleteStatus(status)}>
-                      删除
-                    </button>
-                  </div>
-                </div>
-                {status.caption && <p>{status.caption}</p>}
-                {(!status.type || status.type === 'text') && status.text && <p>{status.text}</p>}
-                {status.text && status.type && status.type !== 'text' && <p>{status.text}</p>}
-                {['image', 'video', 'voice', 'audio'].includes(String(status.type)) && (
-                  <div className="status-media">
-                    {status.type === 'image' && <img src={statusMediaUrl(status)} alt="动态图片" />}
-                    {status.type === 'video' && <video controls src={statusMediaUrl(status)} />}
-                    {(status.type === 'voice' || status.type === 'audio') && (
-                      <audio controls src={statusMediaUrl(status)} />
-                    )}
-                  </div>
-                )}
+            {/* WhatsApp 式动态：我的动态 + 最近更新，点开进入全屏查看器 */}
+            {myStatuses.length > 0 && (
+              <button className="status-row" onClick={() => setStory({ key: 'me', items: myStatuses, index: 0 })}>
+                <Avatar name="我" size={46} src={myStatuses[myStatuses.length - 1]?.contactAvatar} />
+                <span className="status-row-main">
+                  <strong>我的动态</strong>
+                  <span className="muted small">{statusTime(myStatuses[myStatuses.length - 1]?.timestamp)}</span>
+                </span>
+                <span className="badge-soft">{myStatuses.length}</span>
+              </button>
+            )}
+            {groupedStatuses.length > 0 && (
+              <div className="feature-section-title">
+                <span>最近更新</span>
+                <span className="badge-soft">{groupedStatuses.length}</span>
               </div>
+            )}
+            {groupedStatuses.map((group) => (
+              <button
+                key={group.key}
+                className="status-row"
+                onClick={() => setStory({ key: group.key, items: group.items, index: 0 })}
+              >
+                <Avatar name={group.items[0].contactName} size={46} src={group.items[0].contactAvatar} />
+                <span className="status-row-main">
+                  <strong>{group.items[0].contactName}</strong>
+                  <span className="muted small">
+                    {statusTime(group.latest)}
+                    {group.items.length > 1 ? ` · ${group.items.length} 条` : ''}
+                  </span>
+                </span>
+                <span className="badge-soft">{typeLabel(group.items[0].kind)}</span>
+              </button>
             ))}
             {!loading && statuses.length === 0 && (
               <div className="feature-empty">
@@ -1218,6 +1279,54 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
           )}
         </div>
       </Sheet>
+
+      {/* WhatsApp 式动态查看器：顶部进度段 + 头部信息 + 媒体/文字 + 左右点击切换 */}
+      {story && storyItem && (
+        <div className="story-viewer" role="dialog" aria-modal="true">
+          <div className="story-progress">
+            {story.items.map((item, i) => (
+              <i key={item.id || i} className={i < story.index ? 'done' : i === story.index ? 'on' : ''} />
+            ))}
+          </div>
+          <div className="story-head">
+            <button className="story-close" onClick={() => setStory(null)} aria-label="关闭">
+              ✕
+            </button>
+            <Avatar name={storyItem.contactName} size={32} src={storyItem.contactAvatar} />
+            <span className="story-name">{storyItem.contactName}</span>
+            <span className="story-time">{statusTime(storyItem.timestamp)}</span>
+          </div>
+          <div className="story-stage">
+            {storyItem.kind === 'image' && <img src={statusMediaUrl(storyItem)} alt="动态图片" />}
+            {storyItem.kind === 'video' && (
+              <video
+                src={statusMediaUrl(storyItem)}
+                autoPlay
+                playsInline
+                controls={false}
+                onEnded={() =>
+                  setStory((prev) =>
+                    prev ? (prev.index + 1 < prev.items.length ? { ...prev, index: prev.index + 1 } : null) : null,
+                  )
+                }
+              />
+            )}
+            {storyItem.kind === 'voice' && <audio src={statusMediaUrl(storyItem)} autoPlay controls />}
+            {storyItem.kind === 'text' && <div className="story-text">{storyItem.text || '（无内容）'}</div>}
+            <button className="story-zone left" onClick={() => setStory((prev) => (prev && prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev))} aria-label="上一条" />
+            <button
+              className="story-zone right"
+              onClick={() =>
+                setStory((prev) => (prev ? (prev.index + 1 < prev.items.length ? { ...prev, index: prev.index + 1 } : null) : null))
+              }
+              aria-label="下一条"
+            />
+          </div>
+          {storyItem.caption && storyItem.kind !== 'text' && (
+            <div className="story-caption">{storyItem.caption}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

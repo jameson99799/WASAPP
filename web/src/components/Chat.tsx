@@ -1955,6 +1955,15 @@ export function Chat({ conversation, messages, templates, conversations, setting
               <p>{t.body}</p>
             </button>
           ))}
+          {supportsTemplate && templates.length > 0 && (
+            <button className="tpl-item ghost" onClick={() => { setTplOpen(false); void openTemplates(); }}>
+              <div className="tpl-item-head">
+                <strong>发送 WhatsApp 官方模板消息</strong>
+                <span className="mini-tag">Business</span>
+              </div>
+              <p className="muted">需要商家账号已配置的模板（变量替换后直发）</p>
+            </button>
+          )}
         </div>
       </Sheet>
 
@@ -1986,8 +1995,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <button onClick={() => { setAttachOpen(false); setRichMode('poll'); }}>
             <span>📊</span>投票
           </button>
-          <button onClick={() => { setAttachOpen(false); void openTemplates(); }}>
-            <span>📄</span>模板消息
+          <button onClick={() => { setAttachOpen(false); setTplOpen(true); }}>
+            <span>📄</span>话术模板
           </button>
         </div>
       </Sheet>

@@ -2329,6 +2329,102 @@ select.input-inline { display: block; }
 
 /* ===================================================== WhatsApp 功能页 ==== */
 /* Rendered in the main pane (not the 383px list column) so the forms have room. */
+
+/* WhatsApp 式动态列表：头像带绿环，行式布局（不再是嵌媒体的大卡片）。 */
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+}
+.status-row:hover { background: var(--wa-hover); }
+.status-row .avatar {
+  flex: none;
+  border: 2.5px solid var(--wa-green);
+  border-radius: 50%;
+  padding: 2px;
+  box-sizing: border-box;
+}
+.status-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.status-row-main strong { font-size: 14.5px; color: var(--wa-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 动态全屏查看器（黑底，同 WhatsApp） */
+.story-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  background: #0b141a;
+  color: #e9edef;
+  animation: fade-in 0.14s ease;
+}
+.story-progress { display: flex; gap: 4px; padding: 8px 10px 0; flex: none; }
+.story-progress i {
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(233, 237, 239, 0.35);
+  overflow: hidden;
+}
+.story-progress i.on { background: #e9edef; }
+.story-progress i.done { background: rgba(233, 237, 239, 0.75); }
+.story-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px 10px;
+  flex: none;
+}
+.story-close { border: 0; background: transparent; color: #e9edef; font-size: 18px; padding: 4px 8px; }
+.story-name { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.story-time { flex: none; font-size: 12px; color: rgba(233, 237, 239, 0.7); }
+.story-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.story-stage img, .story-stage video { max-width: 100%; max-height: 100%; object-fit: contain; }
+.story-text {
+  max-width: min(560px, 88%);
+  padding: 24px 20px;
+  border-radius: 12px;
+  background: #111b21;
+  color: #e9edef;
+  font-size: 16px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.story-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 33%;
+  border: 0;
+  background: transparent;
+}
+.story-zone.left { left: 0; }
+.story-zone.right { right: 0; width: 67%; }
+.story-caption {
+  flex: none;
+  padding: 10px 14px 16px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: rgba(233, 237, 239, 0.92);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .features-page {
   position: relative;
   z-index: 1;
