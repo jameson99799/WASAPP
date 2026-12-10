@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { config } from './config.js';
 import { consumeWsTicket, verifyToken } from './auth.js';
 import { registerRoutes } from './routes.js';
-import { ensureWebhooks, restoreSyncJobs, startMaintenance } from './service.js';
+import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024 });
@@ -143,7 +143,7 @@ app.addHook('onSend', async (_req, reply, payload) => {
   reply.header('X-Content-Type-Options', 'nosniff');
   reply.header('X-Frame-Options', 'SAMEORIGIN');
   reply.header('Referrer-Policy', 'no-referrer');
-  reply.header('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  reply.header('Permissions-Policy', 'geolocation=(self), microphone=(), camera=()');
   if (!reply.getHeader('Content-Security-Policy')) {
     reply.header(
       'Content-Security-Policy',
@@ -165,6 +165,12 @@ app.addHook('onSend', async (_req, reply, payload) => {
 });
 
 restoreSyncJobs();
+recoverInterruptedBulkRuns();
+// A default access key / token secret means anybody who reads the repo can log
+// in. Warn loudly instead of failing (the local dev flow relies on the default).
+if (!process.env.ACCESS_KEY || !process.env.TOKEN_SECRET) {
+  app.log.warn('ACCESS_KEY / TOKEN_SECRET 未在 .env 中设置，正在使用默认值；公网部署请务必修改（settings 里的访问密钥优先于 .env）。');
+}
 
 await app.listen({ port: config.port, host: config.host });
 app.log.info(`WA 客服台 API ready: http://localhost:${config.port}  (access key: ${(config.accessKey ?? '').slice(0, 3)}***)`);

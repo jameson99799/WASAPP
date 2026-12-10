@@ -178,7 +178,7 @@ export function ConversationList(props: Props) {
               onClick={() => onAccountChange(a.id)}
               title={`${a.name} · ${a.status}`}
             >
-              <span className={`dot ${/connect|ready|online|open|auth/i.test(a.status) ? 'dot-on' : 'dot-off'}`} />
+              <span className={`dot ${/^(connected|ready|online|open|authenticated)$/i.test(a.status) ? 'dot-on' : 'dot-off'}`} />
               {a.name}
             </button>
           ))}

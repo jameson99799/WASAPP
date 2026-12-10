@@ -6,6 +6,8 @@ import { Avatar, Field, IconPlus, IconRefresh, IconSearch, Sheet } from './ui';
 
 interface Props {
   accounts: Account[];
+  activeAccount: string;
+  onAccountChange: (id: string) => void;
   onOpen: (contact: ContactListItem) => void;
   /** From the "check number" sheet straight into the conversation. */
   onOpenConversationFromCheck?: (conv: Conversation) => void;
@@ -19,7 +21,13 @@ let cachedContacts: ContactListItem[] | null = null;
 let contactsCachedAt = 0;
 const CONTACTS_TTL = 60_000;
 
-export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Props) {
+export function Contacts(props: Props) {
+  const accountId = props.accounts.find((a) => a.provider === 'openwa' && a.id === props.activeAccount)?.id
+    ?? props.accounts.find((a) => a.provider === 'openwa')?.id ?? '';
+  return <AccountContacts key={accountId} {...props} accountId={accountId} />;
+}
+
+function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAccountChange, accountId }: Props & { accountId: string }) {
   const [contacts, setContacts] = useState<ContactListItem[]>(() => cachedContacts ?? []);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
@@ -37,9 +45,11 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
   const [joinBusy, setJoinBusy] = useState(false);
   const [blockedOpen, setBlockedOpen] = useState(false);
   const [blocked, setBlocked] = useState<any[]>([]);
+  const [blockedError, setBlockedError] = useState('');
+  const [blockedLoading, setBlockedLoading] = useState(false);
   const [joinError, setJoinError] = useState('');
 
-  const openwaAccountId = () => accounts.find((a) => a.provider === 'openwa')?.id || '';
+  const openwaAccountId = () => accountId;
 
   async function previewJoin() {
     const code = joinCode.trim().replace(/^.*chat\.whatsapp\.com\//, '');
@@ -72,16 +82,20 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
 
   async function openBlocked() {
     setBlockedOpen(true);
+    setBlockedError('');
+    setBlockedLoading(true);
     try {
       setBlocked(await get<any[]>(`/contacts/blocked?accountId=${encodeURIComponent(openwaAccountId())}`));
     } catch (e: any) {
       setBlocked([]);
-      setJoinError(e.message);
+      setBlockedError(e.message);
+    } finally {
+      setBlockedLoading(false);
     }
   }
 
   async function checkNumber() {
-    const accountId = accounts.find((a) => a.provider === 'openwa')?.id || '';
+    const accountId = openwaAccountId();
     const number = checkInput.replace(/\D/g, '');
     if (!accountId || !number) {
       setCheckError('请输入完整手机号（含国家码）');
@@ -105,7 +119,7 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
     if (!res?.onWhatsApp || !res.waId) return;
     try {
       const conv = await post<Conversation>('/conversations', {
-        accountId: accounts.find((a) => a.provider === 'openwa')?.id || '',
+        accountId: openwaAccountId(),
         waId: res.waId,
         name: res.name || res.number,
       });
@@ -164,7 +178,7 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
   const people = filtered.filter((c) => !c.isGroup);
 
   async function createGroup() {
-    const accountId = groupForm.accountId || accounts.find((a) => a.provider === 'openwa')?.id || '';
+    const accountId = groupForm.accountId || openwaAccountId();
     const participants = groupForm.participants.split(/[\s,;]+/).map((p) => p.trim()).filter(Boolean);
     if (!accountId || !groupForm.name.trim() || participants.length === 0) return;
     try {
@@ -204,6 +218,11 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
       </div>
 
       <div className="kv contact-tools">
+        {accounts.filter((a) => a.provider === 'openwa').length > 1 && (
+          <select className="input input-inline" aria-label="通讯录操作账号" value={accountId} onChange={(e) => onAccountChange(e.target.value)}>
+            {accounts.filter((a) => a.provider === 'openwa').map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        )}
         <button className="btn-mini" onClick={() => setJoinOpen(true)}>用邀请码加入群组</button>
         <button className="btn-mini" onClick={openBlocked}>黑名单</button>
       </div>
@@ -261,7 +280,7 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
           <Field label="账号">
             <select
               className="input"
-              value={groupForm.accountId || accounts.find((a) => a.provider === 'openwa')?.id || ''}
+              value={groupForm.accountId || accountId}
               onChange={(e) => setGroupForm({ ...groupForm, accountId: e.target.value })}
             >
               {accounts.filter((a) => a.provider === 'openwa').map((account) => (
@@ -314,7 +333,9 @@ export function Contacts({ accounts, onOpen, onOpenConversationFromCheck }: Prop
 
       <Sheet open={blockedOpen} title="黑名单" onClose={() => setBlockedOpen(false)}>
         <div className="form">
-          {blocked.length === 0 && <p className="muted">黑名单为空</p>}
+          {blockedLoading && <p className="muted">正在读取黑名单…</p>}
+          {blockedError && <p className="form-error">{blockedError}</p>}
+          {!blockedLoading && !blockedError && blocked.length === 0 && <p className="muted">黑名单为空</p>}
           {blocked.map((id) => (
             <div className="kv" key={String(id)}>
               <span>{formatPhone(String(id)) || String(id)}</span>

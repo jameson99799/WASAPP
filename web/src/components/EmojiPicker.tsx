@@ -199,7 +199,14 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
       if (panelRef.current && !panelRef.current.contains(event.target as Node)) onClose();
     };
     document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [open, onClose]);
 
   useEffect(() => {

@@ -3,6 +3,7 @@ import { del, get, getApiBase, patch, post, put } from '../api';
 import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
 import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
+import { copyToClipboard } from '../clipboard';
 import {
   Avatar, Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
@@ -26,8 +27,8 @@ type AiForm = {
 const emptyAi: AiForm = { name: '', url: '', apiKey: '', model: '', systemPrompt: '', temperature: 0.2, isDefault: false };
 
 function isOnlineStatus(status: string): boolean {
-  const v = (status || '').toLowerCase();
-  return ['connected', 'ready', 'authenticated', 'online', 'open'].some((k) => v.includes(k));
+  const v = (status || '').trim().toLowerCase();
+  return ['connected', 'ready', 'authenticated', 'online', 'open'].includes(v);
 }
 
 function statusLabel(status: string): string {
@@ -450,8 +451,8 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   }
 
   async function copyText(text: string) {
-    await navigator.clipboard.writeText(text).catch(() => {});
-    onToast('ok', '已复制');
+    const copied = await copyToClipboard(text);
+    onToast(copied ? 'ok' : 'err', copied ? '已复制' : '复制失败，请长按选择文字复制');
   }
 
   async function enableNotifications() {
@@ -561,6 +562,24 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       onToast('ok', '账号已删除');
     } catch (e: any) {
       onToast('err', e.message ?? '删除失败');
+    }
+  }
+
+  /** Unlink the device but keep the account row and its chat history. */
+  async function unlinkAccount(acc: Account) {
+    if (
+      !window.confirm(
+        `退出登录「${acc.name}」？\n\n会在这条手机的 WhatsApp「已关联的设备」里移除本客服台，本机聊天记录会保留。\n想重新使用请重新扫码登录。`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await post(`/accounts/${acc.id}/logout`);
+      await onRefresh();
+      onToast('ok', '已退出登录，聊天记录已保留');
+    } catch (e: any) {
+      onToast('err', e.message ?? '退出失败');
     }
   }
 
@@ -691,7 +710,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               <div key={acc.id} className="settings-card">
                 <div className="card-head">
                   <div className="card-title">
-                    <span className={`dot ${acc.status === 'connected' ? 'dot-on' : 'dot-off'}`} />
+                    <span className={`dot ${isOnlineStatus(acc.status) ? 'dot-on' : 'dot-off'}`} />
                     <strong>{acc.name}</strong>
                     <span className="badge-soft">{providerLabel[acc.provider] ?? acc.provider}</span>
                   </div>
@@ -704,6 +723,15 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                     <button className="btn-mini" onClick={() => connect(acc)}>
                       <IconQr size={14} /> 连接
                     </button>
+                    {acc.provider === 'openwa' && isOnlineStatus(acc.status) && (
+                      <button
+                        className="btn-mini danger"
+                        title="解绑设备，保留本机聊天记录"
+                        onClick={() => void unlinkAccount(acc)}
+                      >
+                        <IconLogout size={14} /> 退出登录
+                      </button>
+                    )}
                     <button className="icon-btn" title="刷新状态" onClick={() => refreshStatus(acc)}>
                       <IconRefresh size={16} />
                     </button>
@@ -721,8 +749,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                         <button
                           className="icon-btn"
                           onClick={async () => {
-                            await navigator.clipboard.writeText(webhookUrls[acc.id]).catch(() => {});
-                            onToast('ok', 'Webhook 地址已复制');
+                            await copyText(webhookUrls[acc.id]);
                           }}
                         >
                           <IconCopy size={15} />

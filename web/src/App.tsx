@@ -25,10 +25,8 @@ function sameConversation(a: Conversation, b: Conversation): boolean {
   if (a.contact.id === b.contact.id) return true;
   const ad = a.contact.waId.replace(/\D/g, '');
   const bd = b.contact.waId.replace(/\D/g, '');
-  if (ad && bd && (ad === bd || (ad.length >= 10 && bd.length >= 10 && ad.slice(-10) === bd.slice(-10)))) return true;
-  const an = a.contact.name.trim();
-  const bn = b.contact.name.trim();
-  return Boolean(an && bn && an === bn && !/^[+\d\s()-]+$/.test(an));
+  // Display names and matching phone suffixes are not customer identities.
+  return Boolean(ad && bd && ad === bd);
 }
 
 export default function App() {
@@ -146,6 +144,7 @@ export default function App() {
   const conversationsRef = useRef<Conversation[]>([]);
   const messagesRef = useRef<Message[]>([]);
   const messagesCache = useRef<Map<string, Message[]>>(new Map());
+  const messageRequests = useRef<Map<string, object>>(new Map());
   const listRequestRef = useRef(0);
   const listRefreshTimer = useRef<number | null>(null);
   const accountRef = useRef('');
@@ -185,14 +184,7 @@ export default function App() {
         const listLast = exact.lastMessage?.createdAt ?? 0;
         const chatLast = messagesRef.current[messagesRef.current.length - 1]?.createdAt ?? 0;
         if (listLast > chatLast) {
-          const fetchId = openRequestRef.current;
-          void get<Message[]>(`/conversations/${exact.id}/messages?limit=200`)
-            .then((messages) => {
-              if (openRequestRef.current !== fetchId) return;
-              cacheMessages(exact.id, messages);
-              setMessages(messages);
-            })
-            .catch(() => {});
+          void refreshConversationMessages(exact.id).catch(() => {});
         }
       } else {
         // A duplicate conversation was merged: follow the surviving row with the same contact.
@@ -205,15 +197,9 @@ export default function App() {
               c.contact.waId === current.contact.waId),
         );
         if (twin) {
-          const fetchId = openRequestRef.current;
+          activeRef.current = twin;
           setActiveConv(twin);
-          void get<Message[]>(`/conversations/${twin.id}/messages?limit=200`)
-            .then((messages) => {
-              if (openRequestRef.current !== fetchId) return;
-              cacheMessages(twin.id, messages);
-              setMessages(messages);
-            })
-            .catch(() => {});
+          void refreshConversationMessages(twin.id).catch(() => {});
         } else {
           setActiveConv((prev) => (prev ? list.find((c) => c.id === prev.id) ?? prev : prev));
         }
@@ -235,6 +221,7 @@ export default function App() {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
+      messageRequests.current.delete(oldest);
     }
   }, []);
 
@@ -248,16 +235,35 @@ export default function App() {
     }, 400);
   }, [refreshConversations]);
 
-  const refreshActiveMessages = useCallback(async () => {
-    const conv = activeRef.current;
-    if (!conv) return;
-    const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=200`);
-    cacheMessages(conv.id, list);
-    setMessages(list);
-  }, [cacheMessages]);
+  async function refreshConversationMessages(id: string) {
+    const request = {};
+    messageRequests.current.set(id, request);
+    const baseline = new Map((activeRef.current?.id === id ? messagesRef.current : messagesCache.current.get(id) ?? []).map((m) => [m.id, m]));
+    const tokenAtStart = getToken();
+    const list = await get<Message[]>(`/conversations/${id}/messages?limit=200`);
+    if (messageRequests.current.get(id) !== request || getToken() !== tokenAtStart) return;
+    updateConversationMessages(id, (current) => {
+      const fresh = new Map(list.map((m) => [m.id, m]));
+      const currentIds = new Set(current.map((m) => m.id));
+      const olderThanWindow = list.length >= 200 ? list[0].createdAt : -Infinity;
+      // A response is a snapshot taken before later WS edits, new messages or
+      // optimistic sends. Preserve those changes when applying that snapshot.
+      for (const m of current) {
+        if (baseline.get(m.id) !== m || m.status === 'pending' || m.createdAt < olderThanWindow) fresh.set(m.id, m);
+      }
+      for (const id of baseline.keys()) if (!currentIds.has(id)) fresh.delete(id);
+      return Array.from(fresh.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    });
+  }
+
+  const refreshActiveMessages = useCallback(async (conversationId?: string) => {
+    const id = conversationId ?? activeRef.current?.id;
+    if (id) await refreshConversationMessages(id);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     const filter = accountRef.current;
+    const requestId = ++listRequestRef.current;
     const [accs, convs, cfgs, tpls, st] = await Promise.all([
       get<Account[]>('/accounts'),
       get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`),
@@ -266,7 +272,7 @@ export default function App() {
       get<SettingsInfo>('/settings'),
     ]);
     setAccounts(accs);
-    setConversations(convs);
+    if (requestId === listRequestRef.current && filter === accountRef.current) setConversations(convs);
     setAiConfigs(cfgs);
     setTemplates(tpls);
     setSettings(st);
@@ -290,20 +296,25 @@ export default function App() {
     const tick = async () => {
       if (document.hidden) return;
       try {
+        const baseline = new Map(messagesRef.current.map((m) => [m.id, m]));
         const latest = await get<Message[]>(`/conversations/${activeConv.id}/messages?limit=120`);
-        if (cancelled) return;
-        setMessages((prev) => {
+        if (cancelled || activeRef.current?.id !== activeConv.id) return;
+        updateConversationMessages(activeConv.id, (prev) => {
           const map = new Map(prev.map((m) => [m.id, m]));
-          for (const message of latest) map.set(message.id, message);
+          let changed = false;
+          for (const message of latest) {
+            const current = map.get(message.id);
+            if (!current && baseline.has(message.id)) continue;
+            if (current && current !== baseline.get(message.id)) continue;
+            if (JSON.stringify(map.get(message.id)) !== JSON.stringify(message)) {
+              map.set(message.id, message);
+              changed = true;
+            }
+          }
+          if (!changed) return prev;
           const merged = Array.from(map.values()).sort(
             (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
           );
-          // Bail out when nothing changed: re-sorting identical content still
-          // produces a new array reference and re-renders 800 bubbles.
-          if (merged.length === prev.length && merged[merged.length - 1]?.id === prev[prev.length - 1]?.id) {
-            return prev;
-          }
-          cacheMessages(activeConv.id, merged);
           return merged;
         });
       } catch {
@@ -399,22 +410,18 @@ export default function App() {
           const target = conversationsRef.current.find((c) => c.id === evt.conversationId);
           const belongsToActive =
             Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
-          if (belongsToActive && active) {
-            setMessages((prev) => {
-              const next =
+          const conversationId = belongsToActive && active ? active.id : evt.conversationId;
+          const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
+          if (belongsToActive || messagesCache.current.has(conversationId)) {
+            updateConversationMessages(conversationId, (prev) => {
+              return (
                 evt.type === 'message.updated'
-                  ? prev.map((m) => (m.id === msg.id ? msg : m))
+                  ? prev.map((m) => (m.id === msg.id ? scopedMessage : m))
                   : prev.some((m) => m.id === msg.id)
                     ? prev
-                    : [...prev, msg];
-              cacheMessages(active.id, next);
-              return next;
+                    : [...prev, scopedMessage]
+              );
             });
-          } else {
-            const cached = messagesCache.current.get(evt.conversationId);
-            if (cached && !cached.some((m) => m.id === msg.id)) {
-              cacheMessages(evt.conversationId, [...cached, msg]);
-            }
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
@@ -521,18 +528,18 @@ export default function App() {
 
   async function openConversation(conv: Conversation) {
     const requestId = ++openRequestRef.current;
+    activeRef.current = conv;
     setActiveConv(conv);
     setTab('chats');
     const cached = messagesCache.current.get(conv.id);
+    messagesRef.current = cached ?? [];
     setMessages(cached ?? []);
     try {
       // 200 recent messages is the first paint window; older pages load on
       // scroll-up ("load earlier"). 800 used to drag a megabyte-plus payload
       // over mobile links and delayed the chat 10-20s.
-      const list = await get<Message[]>(`/conversations/${conv.id}/messages?limit=200`);
+      await refreshConversationMessages(conv.id);
       if (requestId !== openRequestRef.current) return;
-      cacheMessages(conv.id, list);
-      setMessages(list);
     } catch (e: any) {
       if (requestId === openRequestRef.current) showToast('err', e.message);
     }
@@ -567,45 +574,41 @@ export default function App() {
     }
   }
 
+  function updateConversationMessages(id: string, update: (messages: Message[]) => Message[]) {
+    const visible = activeRef.current?.id === id;
+    const current = visible ? messagesRef.current : messagesCache.current.get(id) ?? [];
+    const scoped = current.every((m) => m.conversationId === id) ? current : current.filter((m) => m.conversationId === id);
+    const next = update(scoped);
+    if (next === current) return;
+    cacheMessages(id, next);
+    if (visible) {
+      messagesRef.current = next;
+      setMessages(next);
+    }
+  }
+
   function onSent(message: Message) {
-    setMessages((prev) => {
-      const next = prev.some((m) => m.id === message.id) ? prev : [...prev, message];
-      cacheMessages(message.conversationId, next);
-      return next;
-    });
+    updateConversationMessages(message.conversationId, (prev) => prev.some((m) => m.id === message.id) ? prev : [...prev, message]);
     debouncedRefreshList();
   }
 
   function onMessageUpdated(message: Message) {
-    setMessages((prev) => {
-      const next = prev.map((m) => (m.id === message.id ? message : m));
-      cacheMessages(message.conversationId, next);
-      return next;
-    });
+    updateConversationMessages(message.conversationId, (prev) => prev.map((m) => (m.id === message.id ? message : m)));
   }
 
   /** Optimistic send reconciliation: swap the pending bubble for the server row. */
   function onReplaceMessage(tempId: string, message: Message) {
-    setMessages((prev) => {
+    updateConversationMessages(message.conversationId, (prev) => {
       const withoutTemp = prev.filter((m) => m.id !== tempId);
       const next = withoutTemp.some((m) => m.id === message.id)
         ? withoutTemp.map((m) => (m.id === message.id ? message : m))
         : [...withoutTemp, message];
-      cacheMessages(message.conversationId, next);
       return next;
     });
   }
 
-  function onDiscardMessage(tempId: string) {
-    setMessages((prev) => {
-      // Cache the list under the temp bubble's own conversation: the operator may
-      // have switched chats while the send was failing.
-      const temp = prev.find((m) => m.id === tempId);
-      const next = prev.filter((m) => m.id !== tempId);
-      const convId = temp?.conversationId ?? activeRef.current?.id;
-      if (convId) cacheMessages(convId, next);
-      return next;
-    });
+  function onDiscardMessage(tempId: string, conversationId: string) {
+    updateConversationMessages(conversationId, (prev) => prev.filter((m) => m.id !== tempId));
   }
 
   /** Infinite scroll-up: one older page, merged into the chat. */
@@ -617,18 +620,11 @@ export default function App() {
       `/conversations/${conv.id}/messages/page?before=${first.createdAt}&beforeId=${encodeURIComponent(first.id)}&limit=60`,
     );
     if (!res.messages || res.messages.length === 0) return { added: 0, hasMore: false };
-    setMessages((prev) => {
+    updateConversationMessages(conv.id, (prev) => {
       const map = new Map<string, Message>();
       for (const m of res.messages) map.set(m.id, m);
       for (const m of prev) map.set(m.id, m);
       const merged = Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-      // The operator may have switched chats while this page was in flight;
-      // merging it into the new chat would show chat A's history in chat B.
-      if (activeRef.current?.id !== conv.id) {
-        cacheMessages(conv.id, merged);
-        return prev;
-      }
-      cacheMessages(conv.id, merged);
       return merged;
     });
     return { added: res.messages.length, hasMore: res.hasMore };
@@ -903,6 +899,8 @@ export default function App() {
           ) : tab === 'contacts' ? (
             <Contacts
               accounts={accounts}
+              activeAccount={activeAccount}
+              onAccountChange={setActiveAccount}
               onOpen={openContactItem}
               onOpenConversationFromCheck={async (conv) => {
                 await refreshConversations();
@@ -944,9 +942,11 @@ export default function App() {
               onAccountChange={setActiveAccount}
               onClose={() => setTab('chats')}
               onToast={showToast}
+              registerBack={registerBack}
             />
           ) : activeConv ? (
             <Chat
+              key={activeConv.id}
               conversation={activeConv}
               messages={messages}
               templates={templates}
@@ -958,13 +958,13 @@ export default function App() {
               onReplaceMessage={onReplaceMessage}
               onDiscardMessage={onDiscardMessage}
               onMessageUpdated={onMessageUpdated}
-              onRefreshMessages={refreshActiveMessages}
+              onRefreshMessages={() => refreshActiveMessages(activeConv.id)}
               onConversationUpdated={async (updated) => {
-                setActiveConv(updated);
+                if (activeRef.current?.id === updated.id) setActiveConv(updated);
                 await refreshConversations();
               }}
               onConversationDeleted={async () => {
-                setActiveConv(null);
+                if (activeRef.current?.id === activeConv.id) setActiveConv(null);
                 await refreshConversations();
               }}
               onPinToggle={async () => {
@@ -972,7 +972,7 @@ export default function App() {
                   const updated = await patch<Conversation>(`/conversations/${activeConv.id}`, {
                     pinned: !activeConv.pinned,
                   });
-                  setActiveConv(updated);
+                  if (activeRef.current?.id === updated.id) setActiveConv(updated);
                   await refreshConversations();
                 } catch (e: any) {
                   showToast('err', e.message);

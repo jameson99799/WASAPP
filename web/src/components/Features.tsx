@@ -4,6 +4,7 @@ import type { Account, Conversation } from '../types';
 import { formatPhone } from '../contact';
 import { Avatar, Field, Sheet } from './ui';
 import { emojiCatalog } from './EmojiPicker';
+import { copyToClipboard } from '../clipboard';
 
 interface Props {
   accounts: Account[];
@@ -34,7 +35,7 @@ interface FeatureData {
   channels?: any[];
   catalog?: { info: any; products: any[] };
   labels?: any[];
-  bulk?: { contents?: any[]; variables?: any };
+  bulk?: { contents?: any[]; variables?: any; contacts?: any[]; active?: any; records?: any[] };
   profile?: { name: string; status: string };
 }
 const FEATURE_TTL = 60_000;
@@ -103,7 +104,24 @@ function typeLabel(type: unknown): string {
   )[t] || t;
 }
 
-export function Features({ accounts, conversations, activeAccount, onAccountChange, onClose, onToast, registerBack }: Props) {
+export function Features(props: Props) {
+  const [tab, setTab] = useState<Tab>('status');
+  const accountId = props.accounts.find((a) => a.provider === 'openwa' && a.id === props.activeAccount)?.id
+    ?? props.accounts.find((a) => a.provider === 'openwa')?.id ?? '';
+  // Every form, selection and in-flight update belongs to one account instance.
+  return <AccountFeatures key={accountId} {...props} tab={tab} setTab={setTab} />;
+}
+
+function readBulkCustom(accountId: string): { enabled: boolean; text: string } {
+  try {
+    const saved = JSON.parse(localStorage.getItem(`wa_bulk_custom:${accountId}`) || '{}');
+    return { enabled: saved?.enabled === true, text: typeof saved?.text === 'string' ? saved.text : '' };
+  } catch {
+    return { enabled: false, text: '' };
+  }
+}
+
+function AccountFeatures({ accounts, conversations, activeAccount, onAccountChange, onClose, onToast, registerBack, tab, setTab }: Props & { tab: Tab; setTab: (tab: Tab) => void }) {
   const openwa = accounts.filter((a) => a.provider === 'openwa');
   const accountId = openwa.find((a) => a.id === activeAccount)?.id ?? openwa[0]?.id ?? '';
   const accountConversations = conversations.filter((c) => c.accountId === accountId);
@@ -120,7 +138,6 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     return `${raw}@${conv?.isGroup ? 'g.us' : 'c.us'}`;
   };
 
-  const [tab, setTab] = useState<Tab>('status');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -167,8 +184,9 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const [bulkCountdown, setBulkCountdown] = useState<any>(null);
   const [countdownTick, setCountdownTick] = useState(0);
   // 自定义号码（不在通讯录里的号码也能群发）：每行一个号码 + 是否启用
-  const [bulkCustomEnabled, setBulkCustomEnabled] = useState(false);
-  const [bulkCustomText, setBulkCustomText] = useState('');
+  const [savedCustom] = useState(() => readBulkCustom(accountId));
+  const [bulkCustomEnabled, setBulkCustomEnabled] = useState(savedCustom.enabled);
+  const [bulkCustomText, setBulkCustomText] = useState(savedCustom.text);
   const bulkCustomKey = `wa_bulk_custom:${accountId}`;
   // 通讯录全量（689 个好友）：群发可从通讯录勾选（没有会话的联系人走号码直发）
   const [bulkContacts, setBulkContacts] = useState<any[]>([]);
@@ -177,7 +195,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const bulkMediaInputRef = useRef<HTMLInputElement>(null);
   const bulkMediaTargetRef = useRef<any>(null);
   const bulkActiveIdRef = useRef<string | null>(null);
-  bulkActiveIdRef.current = bulkActive?.id ?? null;
+  if (bulkActive?.id) bulkActiveIdRef.current = bulkActive.id;
 
   // profile
   const [profile, setProfile] = useState({ name: '', status: '' });
@@ -191,7 +209,17 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
    * 结果立即渲染（stale-while-revalidate），60 秒内不重复请求；手动点刷新
    * 才强制拉取。否则每次切到功能页都要白等网关。
    */
-  const cacheKey = `${accountId}:${tab}`;
+  const cacheKey = `${accountId}:${tab}${tab === 'catalog' ? `:${catalogChat}` : ''}`;
+  const loadRequestRef = useRef(0);
+
+  useEffect(() => () => { loadRequestRef.current++; }, []);
+
+  function mergeBulkContents(contents: any[]) {
+    setBulkContents((prev) => contents.map((item) => {
+      const local = prev.find((p) => p.id === item.id);
+      return local && bulkDirtyRef.current.has(item.id) ? { ...item, body: local.body, enabled: local.enabled } : item;
+    }));
+  }
 
   function applyData(current: Tab, data: FeatureData) {
     if (current === 'status' && data.statuses) setStatuses(data.statuses);
@@ -201,20 +229,27 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       setProducts(data.catalog.products);
     } else if (current === 'labels' && data.labels) setLabels(data.labels);
     else if (current === 'bulk' && data.bulk) {
-      setBulkContents(Array.isArray(data.bulk.contents) ? data.bulk.contents : []);
+      mergeBulkContents(Array.isArray(data.bulk.contents) ? data.bulk.contents : []);
       if (data.bulk.variables) setBulkVars(data.bulk.variables);
+      if (data.bulk.contacts) setBulkContacts(data.bulk.contacts);
+      if (data.bulk.records) setBulkRecords(data.bulk.records);
+      if ('active' in data.bulk) setBulkActive(data.bulk.active ?? null);
     } else if (current === 'profile' && data.profile) setProfile(data.profile);
   }
 
   async function load(opts: { force?: boolean; background?: boolean } = {}) {
     if (!accountId) return;
+    const requestId = ++loadRequestRef.current;
     const { force = false, background = false } = opts;
     const key = cacheKey;
     if (!force) {
       const cached = featureCache.get(key);
       if (cached) {
         applyData(tab, cached.data);
-        if (Date.now() - cached.at < FEATURE_TTL) return;
+        if (Date.now() - cached.at < FEATURE_TTL) {
+          setLoading(false);
+          return;
+        }
       }
     }
     if (!background) setLoading(true);
@@ -239,72 +274,40 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         data.labels = Array.isArray(list) ? list : [];
       } else if (tab === 'bulk') {
         const cfg = await get<any>(`/bulk/config?accountId=${encodeURIComponent(accountId)}`);
-        data.bulk = cfg ?? { contents: [], variables: {} };
         const [active, records, contacts] = await Promise.all([
           get<any>(`/bulk/active?accountId=${encodeURIComponent(accountId)}`).catch(() => null),
           get<any[]>(`/bulk/records?accountId=${encodeURIComponent(accountId)}&limit=50`).catch(() => []),
           get<any[]>(`/contacts?accountId=${encodeURIComponent(accountId)}`).catch(() => []),
         ]);
-        setBulkActive(active ?? null);
-        setBulkRecords(Array.isArray(records) ? records : []);
-        setBulkContacts(
-          (Array.isArray(contacts) ? contacts : [])
+        data.bulk = { ...cfg, active: active ?? null, records: Array.isArray(records) ? records : [],
+          contacts: (Array.isArray(contacts) ? contacts : [])
             .filter((c: any) => !c.isGroup)
             .filter((c: any, index: number, all: any[]) => {
               const digits = String(c.waId ?? '').replace(/\D/g, '');
               return digits && all.findIndex((x) => String(x.waId ?? '').replace(/\D/g, '') === digits) === index;
             }),
-        );
-        // 自定义号码列表保存在本机（每个账号一份）
-        try {
-          const raw = localStorage.getItem(bulkCustomKey);
-          if (raw) {
-            const saved = JSON.parse(raw) as { enabled?: boolean; text?: string };
-            setBulkCustomEnabled(Boolean(saved.enabled));
-            setBulkCustomText(typeof saved.text === 'string' ? saved.text : '');
-          }
-        } catch {
-          /* ignore */
-        }
+        };
       } else if (tab === 'profile') {
         const stored = await get<{ name: string; status: string }>(
           `/profile?accountId=${encodeURIComponent(accountId)}`,
         );
         data.profile = { name: stored?.name ?? '', status: stored?.status ?? '' };
       }
+      if (requestId !== loadRequestRef.current) return;
       featureCache.set(key, { at: Date.now(), data });
       applyData(tab, data);
     } catch (e: any) {
-      onToast('err', e.message);
+      if (requestId === loadRequestRef.current) onToast('err', e.message);
     } finally {
-      if (!background) setLoading(false);
+      if (!background && requestId === loadRequestRef.current) setLoading(false);
     }
   }
 
   useEffect(() => {
-    const cached = featureCache.get(cacheKey);
-    if (cached) {
-      // Paint the cached copy immediately; refresh behind it when stale.
-      applyData(tab, cached.data);
-      if (Date.now() - cached.at < FEATURE_TTL) return;
-      void load({ background: true });
-      return;
-    }
     void load();
+    return () => { loadRequestRef.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, accountId]);
-
-  useEffect(() => {
-    setBulkTargets([]);
-    setBulkSearch('');
-    setBulkActive(null);
-    setBulkCountdown(null);
-    setBulkView('contents');
-    setCatalogChat('');
-    setTargetConversation('');
-    setAssignLabel(null);
-    setLabelForm({ id: '', name: '', color: 0 });
-  }, [accountId]);
 
   /* ------------------------------------------------ WhatsApp 式动态查看 --- */
   const [story, setStory] = useState<{ key: string; items: any[]; index: number } | null>(null);
@@ -647,13 +650,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       const server = Array.isArray(cfg?.contents) ? cfg.contents : [];
       if (cfg?.variables) setBulkVars(cfg.variables);
       // 有正在编辑（未保存）的内容时，保留本地正文，避免刷新把输入闪掉。
-      setBulkContents((prev) =>
-        server.map((s: any) => {
-          const local = prev.find((p) => p.id === s.id);
-          const dirty = bulkDirtyRef.current.has(s.id);
-          return dirty && local ? { ...s, body: local.body ?? s.body } : s;
-        }),
-      );
+      mergeBulkContents(server);
+      featureCache.set(`${accountId}:bulk`, { at: Date.now(), data: { bulk: {
+        ...featureCache.get(`${accountId}:bulk`)?.data.bulk, ...cfg,
+      } } });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -683,8 +683,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         ...extra,
       });
       await refreshBulkConfig();
+      return true;
     } catch (e: any) {
       onToast('err', e.message);
+      return false;
     } finally {
       setBulkBusy(false);
     }
@@ -695,6 +697,8 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     setBulkBusy(true);
     try {
       await del(`/bulk/contents/${encodeURIComponent(item.id)}?accountId=${encodeURIComponent(accountId)}`);
+      bulkDirtyRef.current.delete(item.id);
+      bulkEditVersions.current.delete(item.id);
       await refreshBulkConfig();
     } catch (e: any) {
       onToast('err', e.message);
@@ -707,17 +711,25 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   // 保存改为手动（每条内容一个“保存”按钮），不再自动保存/闪烁。
   const bulkTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
   const bulkDirtyRef = useRef<Set<string>>(new Set());
+  const bulkEditVersions = useRef<Map<string, number>>(new Map());
+
+  function markBulkDirty(contentId: string) {
+    bulkDirtyRef.current.add(contentId);
+    bulkEditVersions.current.set(contentId, (bulkEditVersions.current.get(contentId) ?? 0) + 1);
+  }
 
   function updateBulkBody(contentId: string, body: string) {
-    bulkDirtyRef.current.add(contentId);
+    markBulkDirty(contentId);
     setBulkContents((prev) => prev.map((c) => (c.id === contentId ? { ...c, body } : c)));
   }
 
   /** 显式保存某条内容（保存按钮）：提交当前正文与启用状态。 */
   async function saveBulkContent(item: any) {
     const current = bulkContents.find((c) => c.id === item.id) ?? item;
-    await persistBulkContent(current);
-    bulkDirtyRef.current.delete(item.id);
+    const editVersion = bulkEditVersions.current.get(item.id);
+    if (await persistBulkContent(current) && editVersion === bulkEditVersions.current.get(item.id)) {
+      bulkDirtyRef.current.delete(item.id);
+    }
   }
 
   function insertBulkToken(contentId: string, token: string) {
@@ -889,6 +901,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   }
 
   async function startBulkRun() {
+    if (bulkDirtyRef.current.size > 0) {
+      onToast('err', '有未保存的群发内容，请先保存再开始发送');
+      return;
+    }
     const enabled = bulkContents.filter((c) => c.enabled !== false);
     if (enabled.length === 0) {
       onToast('err', '请先在「内容」里添加并勾选内容');
@@ -959,7 +975,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     setBulkBusy(true);
     try {
       await post('/bulk/stop', { accountId, recordId: bulkActive.id });
-      setBulkActive(null);
+      setBulkActive((prev: any) => prev ? { ...prev, stopping: true } : prev);
       setBulkCountdown(null);
       onToast('ok', '已请求停止，正在等待当前发送完成…');
     } catch (e: any) {
@@ -988,6 +1004,29 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   }, [bulkCustomEnabled, bulkCustomText, bulkCustomKey]);
 
   // 群发实时日志/进度：通过 window 上的 WS 事件订阅（App 分发）。
+  async function refreshBulkRuntime() {
+    const [active, records] = await Promise.all([
+      get<any>(`/bulk/active?accountId=${encodeURIComponent(accountId)}`),
+      get<any[]>(`/bulk/records?accountId=${encodeURIComponent(accountId)}&limit=50`),
+    ]);
+    setBulkActive(active ?? null);
+    setBulkRecords(Array.isArray(records) ? records : []);
+    const cached = featureCache.get(`${accountId}:bulk`);
+    if (cached?.data.bulk) cached.data.bulk = { ...cached.data.bulk, active, records };
+  }
+
+  useEffect(() => {
+    if (tab !== 'bulk') return;
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending || document.hidden) return;
+      pending = true;
+      try { await refreshBulkRuntime(); } catch { /* retry on the next tick */ }
+      finally { pending = false; }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [tab, accountId]);
+
   useEffect(() => {
     const handler = (e: Event) => {
       const evt = (e as CustomEvent).detail;
@@ -1007,9 +1046,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
           prev && prev.id === evt.recordId ? { ...prev, ok: evt.ok, failed: evt.failed, total: evt.total, done: evt.done, status: evt.status } : prev,
         );
         if (evt.status && evt.status !== 'running' && evt.recordId === bulkActiveIdRef.current) {
-          setBulkActive((prev: any) => (prev && prev.id === evt.recordId ? { ...prev, status: evt.status } : prev));
+          setBulkActive((prev: any) => (prev && prev.id === evt.recordId ? null : prev));
           setBulkCountdown(null);
           void refreshBulkConfig().catch(() => {});
+          void refreshBulkRuntime().catch(() => {});
         }
       }
     };
@@ -1106,8 +1146,8 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
 
   async function copyCallLink() {
     if (!callLink) return;
-    await navigator.clipboard.writeText(callLink).catch(() => {});
-    onToast('ok', '链接已复制');
+    const copied = await copyToClipboard(callLink);
+    onToast(copied ? 'ok' : 'err', copied ? '链接已复制' : '复制失败，请长按选择链接复制');
   }
 
   if (openwa.length === 0) {
@@ -1563,7 +1603,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                           type="checkbox"
                           checked={c.enabled !== false}
                           onChange={(e) => {
-                            bulkDirtyRef.current.add(c.id);
+                            markBulkDirty(c.id);
                             setBulkContents((prev) => prev.map((x) => (x.id === c.id ? { ...x, enabled: e.target.checked } : x)));
                           }}
                         />

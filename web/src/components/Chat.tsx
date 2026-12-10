@@ -1,13 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+﻿import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { del, get, getApiBase, getToken, patch, post, put } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
 import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
-import { filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
+import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
 import { openSaved, saveMedia } from '../mediaSave';
 import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
+import { copyToClipboard } from '../clipboard';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
@@ -27,7 +28,7 @@ interface Props {
   onBack: () => void;
   onSent: (message: Message) => void;
   onReplaceMessage: (tempId: string, message: Message) => void;
-  onDiscardMessage: (tempId: string) => void;
+  onDiscardMessage: (tempId: string, conversationId: string) => void;
   onMessageUpdated: (message: Message) => void;
   onRefreshMessages: () => Promise<void>;
   onConversationUpdated: (conversation: Conversation) => Promise<void>;
@@ -173,7 +174,24 @@ export function Chat({ conversation, messages, templates, conversations, setting
 
   useEffect(() => {
     activeConvIdRef.current = conversation.id;
+    return () => { activeConvIdRef.current = ''; };
   }, [conversation.id]);
+
+  function restoreFailedDraft(original: string, reply: typeof replyTo, translated?: string) {
+    if (activeConvIdRef.current === conversation.id) {
+      // Keep anything typed while the send was in flight.
+      setText((current) => current || original);
+      if (translated) setPreview(translated);
+      setReplyTo(reply);
+    } else {
+      try {
+        const key = `wa_draft:${conversation.id}`;
+        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ text: original }));
+      } catch {
+        /* storage unavailable */
+      }
+    }
+  }
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -626,8 +644,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
   }
 
   async function copyMessage(message: Message) {
-    await navigator.clipboard.writeText(message.text).catch(() => {});
-    onToast('ok', '已复制');
+    await copyText(message.text);
+  }
+
+  async function copyText(text: string) {
+    const copied = await copyToClipboard(text);
+    onToast(copied ? 'ok' : 'err', copied ? '已复制' : '复制失败，请长按选择文字复制');
   }
 
   async function deleteMsg(message: Message) {
@@ -1047,9 +1069,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
       });
       onReplaceMessage(tempId, message);
     } catch (e: any) {
-      onDiscardMessage(tempId);
-      setText(sentText);
-      setReplyTo(reply);
+      onDiscardMessage(tempId, conversation.id);
+      restoreFailedDraft(sentText, reply);
       setError(e.message ?? '发送失败');
       onToast('err', e.message ?? '发送失败');
     } finally {
@@ -1154,10 +1175,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
       });
       onReplaceMessage(tempId, message);
     } catch (e: any) {
-      onDiscardMessage(tempId);
-      setText(original);
-      setPreview(sentText);
-      setReplyTo(reply);
+      onDiscardMessage(tempId, conversation.id);
+      restoreFailedDraft(original, reply, sentText);
       setError(e.message ?? '发送失败');
       onToast('err', e.message ?? '发送失败');
     } finally {
@@ -2036,7 +2055,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                     className={`chip${tplCat === c.name ? ' on' : ''}`}
                     onClick={() => setTplCat(c.name)}
                   >
-                    {c.name} <span className="chip-count">{c.count}</span>
+                    {categoryLabel(c.name)} <span className="chip-count">{c.count}</span>
                   </button>
                 ))}
               </div>
@@ -2045,7 +2064,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           {templates.length === 0 && <p className="muted">还没有话术，去「设置 → 话术」添加，或导入 WhatsApp 插件备份</p>}
           {tplGroups.map((group) => (
             <div key={group.name} className="tpl-section">
-              <h4 className="tpl-cat">{group.name} <span className="chip-count">{group.items.length}</span></h4>
+              <h4 className="tpl-cat">{categoryLabel(group.name)} <span className="chip-count">{group.items.length}</span></h4>
               {group.items.map((t, index) => (
                 <button
                   key={t.id}
@@ -2060,7 +2079,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 >
                   <div className="tpl-item-head">
                     <strong>{index + 1}. {templateHeading(t)}</strong>
-                    <span className="mini-tag">{t.category}</span>
+                    <span className="mini-tag">{categoryLabel(t.category)}</span>
                   </div>
                   <p className="tpl-item-en">{t.body || t.bodyZh || ''}</p>
                   {/* 中文对照只在与标题不同时显示，避免导入的模板出现两遍中文 */}
@@ -2137,8 +2156,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
               </Field>
               <button
                 className="btn btn-ghost btn-block"
-                onClick={() =>
-                  navigator.geolocation?.getCurrentPosition(
+                onClick={() => {
+                  if (!navigator.geolocation || !window.isSecureContext) {
+                    onToast('err', '当前环境无法定位，请手动填写经纬度；网页定位需要 HTTPS');
+                    return;
+                  }
+                  navigator.geolocation.getCurrentPosition(
                     (pos) =>
                       setRichForm((prev) => ({
                         ...prev,
@@ -2146,8 +2169,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
                         lng: String(pos.coords.longitude),
                       })),
                     () => onToast('err', '无法获取当前位置，请手动填写'),
-                  )
-                }
+                    { timeout: 15000 },
+                  );
+                }}
               >
                 使用当前位置
               </button>
@@ -2274,8 +2298,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 onClick={async () => {
                   const phone = formatPhone(conversation.contact.waId);
                   if (!phone) return;
-                  await navigator.clipboard.writeText(phone.replace(/\s/g, '')).catch(() => {});
-                  onToast('ok', '号码已复制');
+                  await copyText(phone.replace(/\s/g, ''));
                 }}
               >
                 <span>📋</span>
@@ -2418,7 +2441,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 {invite && (
                   <div className="kv">
                     <input className="input input-inline" readOnly value={invite} />
-                    <button className="icon-btn" onClick={() => navigator.clipboard.writeText(invite)}>
+                    <button className="icon-btn" onClick={() => void copyText(invite)}>
                       <IconCopy size={15} />
                     </button>
                   </div>
@@ -2575,8 +2598,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                     onClick={async () => {
                       const phone = memberView.number ? formatPhone(memberView.number) : '';
                       if (!phone) return;
-                      await navigator.clipboard.writeText(phone.replace(/\s/g, '')).catch(() => {});
-                      onToast('ok', '号码已复制');
+                      await copyText(phone.replace(/\s/g, ''));
                     }}
                   >
                     <span>📋</span>

@@ -276,22 +276,15 @@ export async function startSession(account: ProviderAccount, sessionId: string):
  */
 export async function logoutSession(account: ProviderAccount, sessionId: string): Promise<void> {
   if (!sessionId) return;
-  try {
-    // `logout` unlinks the device; `stop` only parks the engine. Fall back to
-    // `stop` when the gateway has no logout route (older builds).
-    const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/logout`, {
-      method: 'POST',
-      headers: headers(account),
-      signal: AbortSignal.timeout(25_000),
-    });
-    if (res.ok) return;
-    await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/stop`, {
-      method: 'POST',
-      headers: headers(account),
-      signal: AbortSignal.timeout(20_000),
-    });
-  } catch {
-    /* best effort: the local account row is removed regardless */
+  // Only logout confirms an unlink. Stopping the engine leaves the device linked.
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/logout`, {
+    method: 'POST',
+    headers: headers(account),
+    signal: AbortSignal.timeout(25_000),
+  });
+  const result = await readJson(res);
+  if (!res.ok || result?.success === false) {
+    throw new Error(`退出 WhatsApp 登录失败（${res.status}）：${JSON.stringify(result).slice(0, 160)}`);
   }
 }
 export async function fetchPairingCode(
@@ -964,23 +957,15 @@ export const openWaProvider: WhatsAppProvider = {
   async listLabels(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/labels`, 15_000, 1);
-      return Array.isArray(data) ? data : [];
-    } catch {
-      return [];
-    }
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/labels`, 15_000, 1);
+    return Array.isArray(data) ? data : [];
   },
 
   async getChatLabels(account: ProviderAccount, chatId: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/labels/chat/${encodeURIComponent(chatId)}`, 15_000, 1);
-      return Array.isArray(data) ? data : [];
-    } catch {
-      return [];
-    }
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/labels/chat/${encodeURIComponent(chatId)}`, 15_000, 1);
+    return Array.isArray(data) ? data : [];
   },
 
   async addChatLabel(account: ProviderAccount, chatId: string, labelId: string) {
@@ -1002,12 +987,8 @@ export const openWaProvider: WhatsAppProvider = {
   async getStatuses(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status`, 30_000, 1);
-      return Array.isArray(data?.statuses) ? data.statuses : Array.isArray(data) ? data : [];
-    } catch {
-      return [];
-    }
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status`, 30_000, 1);
+    return Array.isArray(data?.statuses) ? data.statuses : Array.isArray(data) ? data : [];
   },
 
   async sendStatusText(account: ProviderAccount, text: string) {
@@ -1131,12 +1112,8 @@ export const openWaProvider: WhatsAppProvider = {
   async getChannels(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/channels`, 30_000, 1);
-      return Array.isArray(data) ? data : Array.isArray(data?.channels) ? data.channels : [];
-    } catch {
-      return [];
-    }
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/channels`, 30_000, 1);
+    return Array.isArray(data) ? data : Array.isArray(data?.channels) ? data.channels : [];
   },
 
   async createChannel(account: ProviderAccount, name: string, description?: string) {
@@ -1167,17 +1144,13 @@ export const openWaProvider: WhatsAppProvider = {
   async getChannelMessages(account: ProviderAccount, channelId: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const data = await apiGet(
-        account,
-        `/sessions/${encodeURIComponent(sessionId)}/channels/${encodeURIComponent(channelId)}/messages?limit=50`,
-        30_000,
-        1,
-      );
-      return Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [];
-    } catch {
-      return [];
-    }
+    const data = await apiGet(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/channels/${encodeURIComponent(channelId)}/messages?limit=50`,
+      30_000,
+      1,
+    );
+    return Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [];
   },
 
   async subscribeChannel(account: ProviderAccount, inviteCode: string) {
@@ -1578,12 +1551,8 @@ export const openWaProvider: WhatsAppProvider = {
   async listProviderTemplates(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/templates`, 20_000, 1);
-      return Array.isArray(data) ? data : Array.isArray(data?.templates) ? data.templates : [];
-    } catch {
-      return [];
-    }
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/templates`, 20_000, 1);
+    return Array.isArray(data) ? data : Array.isArray(data?.templates) ? data.templates : [];
   },
 
   async sendProviderTemplate(
@@ -1638,30 +1607,26 @@ export const openWaProvider: WhatsAppProvider = {
   async searchGlobal(account: ProviderAccount, query: string, limit = 50) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    try {
-      const qs = new URLSearchParams({
-        q: query,
-        sessionId,
-        limit: String(Math.min(Math.max(limit, 1), 100)),
-      });
-      const data = await apiGet(account, `/search?${qs}`, 25_000, 1);
-      const hits = Array.isArray(data?.hits) ? data.hits : Array.isArray(data) ? data : [];
-      // Map OpenWA's SearchHit onto the stored-message shape the UI reads.
-      return hits.map((hit: any) => ({
-        id: String(hit?.messageId ?? hit?.id ?? ''),
-        waMessageId: String(hit?.waMessageId ?? ''),
-        chatId: String(hit?.chatId ?? ''),
-        body: String(hit?.body ?? ''),
-        snippet: String(hit?.snippet ?? ''),
-        type: String(hit?.type ?? 'text'),
-        direction: String(hit?.direction ?? ''),
-        from: String(hit?.from ?? ''),
-        timestamp: Number(hit?.timestamp ?? 0),
-        score: Number(hit?.score ?? 0),
-      }));
-    } catch {
-      return [];
-    }
+    const qs = new URLSearchParams({
+      q: query,
+      sessionId,
+      limit: String(Math.min(Math.max(limit, 1), 100)),
+    });
+    const data = await apiGet(account, `/search?${qs}`, 25_000, 1);
+    const hits = Array.isArray(data?.hits) ? data.hits : Array.isArray(data) ? data : [];
+    // Map OpenWA's SearchHit onto the stored-message shape the UI reads.
+    return hits.map((hit: any) => ({
+      id: String(hit?.messageId ?? hit?.id ?? ''),
+      waMessageId: String(hit?.waMessageId ?? ''),
+      chatId: String(hit?.chatId ?? ''),
+      body: String(hit?.body ?? ''),
+      snippet: String(hit?.snippet ?? ''),
+      type: String(hit?.type ?? 'text'),
+      direction: String(hit?.direction ?? ''),
+      from: String(hit?.from ?? ''),
+      timestamp: Number(hit?.timestamp ?? 0),
+      score: Number(hit?.score ?? 0),
+    }));
   },
 
   parseWebhook(_account: ProviderAccount, payload: any): IncomingEvent | null {

@@ -52,6 +52,11 @@ export function showZhLine(t: ChatTemplate): boolean {
   return !(zh === title || zh.startsWith(title));
 }
 
+/** 空分类统一显示为「未分组」，避免标签栏出现一个空白 chip。 */
+export function categoryLabel(name: string): string {
+  return (name ?? '').trim() || '未分组';
+}
+
 /**
  * 过滤话术。有搜索词时跨所有分类搜索（分类标签栏不参与过滤），
  * 没有搜索词时按选中的分类过滤（'all' = 全部）。

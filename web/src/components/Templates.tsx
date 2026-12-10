@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+﻿import { useRef, useState } from 'react';
+import { copyToClipboard } from '../clipboard';
 import { del, patch, post } from '../api';
 import type { ChatTemplate } from '../types';
-import { filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
+import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
 import { Field, IconCopy, IconEdit, IconPlus, IconSearch, IconTrash, IconUpload, Sheet } from './ui';
 
 interface Props {
@@ -166,7 +167,7 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
                 className={`chip${activeCat === c.name && !searching ? ' on' : ''}`}
                 onClick={() => { setActiveCat(c.name); setQuery(''); }}
               >
-                {c.name} <span className="chip-count">{c.count}</span>
+                {categoryLabel(c.name)} <span className="chip-count">{c.count}</span>
               </button>
             ))}
           </div>
@@ -181,7 +182,7 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
       <div className="tpl-list tpl-scroll">
         {groups.map((group) => (
           <div key={group.name} className="tpl-section">
-            <h4 className="tpl-cat">{group.name} <span className="chip-count">{group.items.length}</span></h4>
+            <h4 className="tpl-cat">{categoryLabel(group.name)} <span className="chip-count">{group.items.length}</span></h4>
             {group.items.map((t, index) => (
               <div key={t.id} className="tpl-card">
                 <div className="tpl-card-head">
@@ -191,8 +192,8 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
                       className="icon-btn"
                       title="复制英文（发送用）"
                       onClick={async () => {
-                        await navigator.clipboard.writeText(t.body).catch(() => {});
-                        onToast('ok', '已复制英文内容');
+                        const copied = await copyToClipboard(t.body);
+                        onToast(copied ? 'ok' : 'err', copied ? '已复制英文内容' : '复制失败，请长按选择文字复制');
                       }}
                     >
                       <IconCopy size={16} />

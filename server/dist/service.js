@@ -114,17 +114,21 @@ export function deleteAccount(id) {
  * showing a linked device, and the gateway kept a Baileys/Chromium engine alive
  * for a number nobody was watching any more.
  */
-export async function logoutAccount(id) {
+export async function logoutAccount(id, bestEffort = false) {
     const row = accountRow(id);
-    if (!row)
-        return;
+    if (!row) {
+        if (bestEffort)
+            return;
+        throw new Error('账号不存在');
+    }
     const pa = toProviderAccount(row);
     try {
         const provider = await providerFor(pa);
         await provider.logout?.(pa);
     }
-    catch {
-        /* best effort — the local delete must still succeed */
+    catch (error) {
+        if (!bestEffort)
+            throw error;
     }
 }
 export function connectAccount(id) {
@@ -2217,7 +2221,7 @@ export function getBulkConfig(accountId) {
     const contents = getDb()
         .prepare('SELECT id, body, media_name, media_mime, enabled, created_at FROM bulk_contents WHERE account_id = ? ORDER BY created_at ASC')
         .all(accountId);
-    return { contents, variables: loadBulkVariables(accountId) };
+    return { contents: contents.map((row) => ({ ...row, enabled: Boolean(row.enabled) })), variables: loadBulkVariables(accountId) };
 }
 export async function saveBulkContent(accountId, input) {
     const db = getDb();
@@ -2270,15 +2274,16 @@ export async function saveBulkContent(accountId, input) {
     }
     if (existing) {
         db.prepare('UPDATE bulk_contents SET body = ?, enabled = ?, media_name = ?, media_mime = ?, media_path = ? WHERE id = ?')
-            .run(String(input.body ?? existing.body ?? ''), input.enabled === false ? 0 : 1, mediaName, mediaMime, mediaPath, id);
+            .run(String(input.body ?? existing.body ?? ''), input.enabled === undefined ? existing.enabled : input.enabled ? 1 : 0, mediaName, mediaMime, mediaPath, id);
     }
     else {
         db.prepare('INSERT INTO bulk_contents (id, account_id, body, media_name, media_mime, media_path, enabled, created_at) VALUES (?,?,?,?,?,?,?,?)')
             .run(id, accountId, String(input.body ?? ''), mediaName, mediaMime, mediaPath, input.enabled === false ? 0 : 1, Date.now());
     }
-    return db
+    const saved = db
         .prepare('SELECT id, body, media_name, media_mime, enabled, created_at FROM bulk_contents WHERE id = ?')
         .get(id);
+    return { ...saved, enabled: Boolean(saved.enabled) };
 }
 export function deleteBulkContent(accountId, id) {
     const row = getDb().prepare('SELECT * FROM bulk_contents WHERE id = ? AND account_id = ?').get(id, accountId);
@@ -2344,6 +2349,15 @@ const bulkCheckCache = new Map();
 function bulkLog(recordId, level, text) {
     broadcast({ type: 'bulk.log', recordId, level, text, at: Date.now() });
 }
+/**
+ * A run lives only in this process (`bulkJobs`); after a restart or a crash the
+ * record row still says `running` but nothing is sending. That stale row used to
+ * block every later run with "已有群发任务正在进行" until the operator deleted it,
+ * which the UI cannot do. Mark them stopped on boot so the account is usable.
+ */
+export function recoverInterruptedBulkRuns() {
+    getDb().prepare("UPDATE bulk_records SET status = 'stopped', finished_at = ? WHERE status = 'running'").run(Date.now());
+}
 export async function startBulkRun(accountId, input) {
     const db = getDb();
     const active = db.prepare("SELECT id FROM bulk_records WHERE account_id = ? AND status = 'running'").get(accountId);
@@ -2356,11 +2370,11 @@ export async function startBulkRun(accountId, input) {
         throw new Error('请先在「内容」里添加并勾选至少一条内容');
     const clampInterval = (value, fallback) => {
         const n = Math.trunc(Number(value));
-        return Number.isFinite(n) ? Math.min(Math.max(n, 1), 3600) : fallback;
+        return Number.isFinite(n) ? Math.min(Math.max(n, 5), 500) : fallback;
     };
     const intervalMin = clampInterval(input.intervalMin, 5);
     const intervalMax = Math.max(clampInterval(input.intervalMax, intervalMin), intervalMin);
-    const convTargets = (input.conversationIds ?? [])
+    const convTargets = Array.from(new Set(input.conversationIds ?? []))
         .map((cid) => db
         .prepare('SELECT c.id, c.wa_chat_id, k.name FROM conversations c LEFT JOIN contacts k ON k.id = c.contact_id WHERE c.id = ? AND c.account_id = ?')
         .get(cid, accountId))
@@ -2368,9 +2382,10 @@ export async function startBulkRun(accountId, input) {
         .map((t) => ({ kind: 'conv', ...t }));
     // 自定义号码：不在通讯录/会话里的号码也能发。发送前会检查是否注册了
     // WhatsApp，未注册的直接记一条失败（并发到日志），不打断整批任务。
+    const coveredPhones = new Set(convTargets.filter((t) => !String(t.wa_chat_id).endsWith('@g.us')).map((t) => String(t.wa_chat_id).split('@')[0].replace(/\D/g, '')));
     const phoneTargets = Array.from(new Set((input.customNumbers ?? [])
         .map((n) => String(n).replace(/\D/g, ''))
-        .filter((d) => /^\d{7,20}$/.test(d)))).map((digits) => {
+        .filter((d) => /^\d{7,20}$/.test(d) && !coveredPhones.has(d)))).map((digits) => {
         const customName = input.customNames?.[digits];
         return {
             kind: 'phone',
@@ -2441,6 +2456,17 @@ async function runBulkJob(accountId, recordId, flag, targets, contents, interval
                     if (!check || Date.now() - check.at > 24 * 60 * 60 * 1000) {
                         const result = await checkNumber(accountId, target.digits);
                         check = { onWhatsApp: result.onWhatsApp, waId: result.waId, name: result.name, at: Date.now() };
+                        // Sweep expired rows before growing the map: an operator who bulk
+                        // checks thousands of numbers over weeks would otherwise keep every
+                        // positive result in memory until the next restart.
+                        if (bulkCheckCache.size > 5000) {
+                            const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+                            for (const [key, value] of bulkCheckCache)
+                                if (value.at < cutoff)
+                                    bulkCheckCache.delete(key);
+                            if (bulkCheckCache.size > 8000)
+                                bulkCheckCache.clear();
+                        }
                         bulkCheckCache.set(checkKey, check);
                     }
                     if (!check.onWhatsApp)
@@ -2600,7 +2626,7 @@ export function getBulkActive(accountId) {
 export function listBulkRecords(accountId, limit = 50) {
     return getDb()
         .prepare('SELECT * FROM bulk_records WHERE account_id = ? ORDER BY started_at DESC LIMIT ?')
-        .all(accountId, Math.min(Math.max(Number(limit) || 50, 1), 200));
+        .all(accountId, Math.min(Math.max(Math.trunc(Number(limit)) || 50, 1), 200));
 }
 export function getBulkRecord(accountId, recordId) {
     const row = getDb().prepare('SELECT * FROM bulk_records WHERE id = ? AND account_id = ?').get(recordId, accountId);
@@ -4183,7 +4209,7 @@ export async function translateConversationMessages(conversationId, limit = 200)
     // "translation" bubble). LIKE treats brackets literally; the previous
     // GLOB pattern needed escaping and matched everything.
     "SELECT * FROM messages WHERE conversation_id = ? AND type = 'text' AND text NOT LIKE '[%]' AND (translation IS NULL OR translation = '') ORDER BY created_at DESC LIMIT ?")
-        .all(conversationId, Math.min(Math.max(limit, 1), 500));
+        .all(conversationId, Math.min(Math.max(Math.trunc(limit) || 200, 1), 500));
     let translated = 0;
     let failed = 0;
     let firstError = null;

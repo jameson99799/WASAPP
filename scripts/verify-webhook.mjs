@@ -1,7 +1,8 @@
 // Verifies the webhook signature path + edited / reaction / revoked handling
 // against a real OpenWA-provider account (no gateway needed: these events are
 // applied from the payload alone).
-import { createHmac } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
 
 const BASE = process.env.VERIFY_BASE ?? 'http://127.0.0.1:8791';
 const SECRET = process.env.VERIFY_SECRET ?? '0123456789abcdef';
@@ -19,24 +20,30 @@ if (!account) {
   account = await fetch(`${BASE}/api/accounts`, {
     method: 'POST',
     headers: H,
-    body: JSON.stringify({ name: '验证账号', provider: 'openwa', config: { baseUrl: 'http://10.0.0.1/api', apiKey: 'x' } }),
+    body: JSON.stringify({ name: '验证账号', provider: 'openwa', config: { baseUrl: 'http://127.0.0.1:1', apiKey: 'x' } }),
   }).then((r) => r.json());
   console.log('created openwa account', account.id);
 }
 
 const chatId = '5511987654321@c.us';
-await fetch(`${BASE}/api/dev/simulate`, {
-  method: 'POST',
-  headers: H,
-  body: JSON.stringify({ accountId: account.id, text: '原始文本', waChatId: chatId }),
+const waMessageId = `verify-${randomUUID()}`;
+const incoming = await deliver({
+  event: 'message.received',
+  data: { id: waMessageId, chatId, body: '原始文本', type: 'text' },
 });
+assert.equal(incoming.status, 200, JSON.stringify(incoming.body));
+assert.ok(incoming.body.messageId, 'signed incoming event must store a message');
 const convs = await fetch(`${BASE}/api/conversations?accountId=${account.id}`, { headers: H }).then((r) => r.json());
-const conv = convs.find((c) => c.contact.waId === '5511987654321') ?? convs[0];
+const conv = convs.find((c) => c.contact.waId === '5511987654321');
+assert.ok(conv, 'signed incoming event must create a conversation in the OpenWA account');
 const read = () => fetch(`${BASE}/api/conversations/${conv.id}/messages`, { headers: H }).then((r) => r.json());
 
 let rows = await read();
-const last = rows[rows.length - 1];
-console.log('simulated:', last.waMessageId, '|', last.text, '| status:', last.status);
+const last = rows.find((m) => m.waMessageId === waMessageId);
+assert.ok(last);
+const initialCount = rows.length;
+const current = () => rows.find((m) => m.waMessageId === waMessageId);
+console.log('signed incoming:', last.waMessageId, '|', last.text, '| status:', last.status);
 
 async function deliver(payload, { sign = true, secret = SECRET } = {}) {
   const body = JSON.stringify(payload);
@@ -46,42 +53,51 @@ async function deliver(payload, { sign = true, secret = SECRET } = {}) {
   return { status: res.status, body: await res.json().catch(() => ({})) };
 }
 
-console.log('bad signature     ->', (await deliver({ event: 'message.edited', data: {} }, { secret: 'wrong-secret-0000' })).status);
-console.log('no signature      ->', (await deliver({ event: 'message.edited', data: {} }, { sign: false })).status);
+assert.equal((await deliver({ event: 'message.edited', data: {} }, { secret: 'wrong-secret-0000' })).status, 401);
+assert.equal((await deliver({ event: 'message.edited', data: {} }, { sign: false })).status, 401);
+console.log('bad / missing signatures rejected');
 
-console.log('edit              ->', await deliver({
+assert.equal((await deliver({
   event: 'message.edited',
   data: { messageId: last.waMessageId, chatId, body: '编辑后的文本' },
-}));
+})).status, 200);
 rows = await read();
-console.log('  rows', rows.length, '| text:', rows[rows.length - 1].text);
+assert.equal(rows.length, initialCount);
+assert.equal(current().text, '编辑后的文本');
+console.log('edit updates the existing message');
 
-console.log('reaction          ->', await deliver({
+assert.equal((await deliver({
   event: 'message.reaction',
   data: { messageId: last.waMessageId, chatId, reaction: '👍', senderId: '62811@c.us' },
-}));
+})).status, 200);
 rows = await read();
-console.log('  rows', rows.length, '| reaction:', rows[rows.length - 1].reaction);
+assert.equal(rows.length, initialCount);
+assert.equal(current().reaction, '👍');
 
-console.log('reaction removed  ->', await deliver({
+assert.equal((await deliver({
   event: 'message.reaction',
   data: { messageId: last.waMessageId, chatId, reaction: '', senderId: '62811@c.us' },
-}));
+})).status, 200);
 rows = await read();
-console.log('  reaction:', rows[rows.length - 1].reaction);
+assert.ok(!current().reaction);
+console.log('reactions can be added and removed');
 
-console.log('revokedId revoke  ->', await deliver({
+assert.equal((await deliver({
   event: 'message.revoked',
   data: { id: 'true_x@c.us_NOTIFICATION', revokedId: last.waMessageId, chatId, type: 'revoked', body: '' },
-}));
+})).status, 200);
 rows = await read();
 const revoked = rows.find((m) => m.waMessageId === last.waMessageId);
-console.log('  rows', rows.length, '| type:', revoked?.type, '| text:', revoked?.text);
+assert.equal(rows.length, initialCount);
+assert.equal(revoked?.type, 'revoked');
+console.log('revokedId revokes the original message without a duplicate');
 
-console.log('session.status    ->', await deliver({ event: 'session.status', data: { status: 'connected' } }));
+assert.equal((await deliver({ event: 'session.status', data: { status: 'connected' } })).status, 200);
 accounts = await fetch(`${BASE}/api/accounts`, { headers: H }).then((r) => r.json());
-console.log('  account status:', accounts.find((a) => a.id === account.id)?.status);
+assert.equal(accounts.find((a) => a.id === account.id)?.status, 'connected');
 
-console.log('ack delivered     ->', await deliver({ event: 'message.ack', data: { messageId: last.waMessageId, status: 'delivered' } }));
+assert.equal((await deliver({ event: 'message.ack', data: { messageId: last.waMessageId, status: 'delivered' } })).status, 200);
 rows = await read();
-console.log('  status:', rows.find((m) => m.waMessageId === last.waMessageId)?.status);
+assert.equal(current().status, 'delivered');
+console.log('session status and delivery receipt updated');
+console.log('ALL PASS');

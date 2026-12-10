@@ -190,13 +190,23 @@ function findMessageByWaId(db: any, accountId: string, waId: string): any {
 
 function fail(reply: FastifyReply, error: any) {
   const code = String(error?.code ?? '');
+  const message = String(error?.message ?? error ?? '');
+  // OpenWA/Claude/OpenAI can be unreachable or time out. Those are "the upstream
+  // is down", not "your request was wrong": answer 502 (and let the web app show
+  // a Chinese hint) instead of leaking a generic Fastify 500 / bare English
+  // "Internal Server Error" into a toast.
+  const network = /ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|UND_ERR|fetch failed|socket hang up|aborted|network/i.test(
+    `${message} ${code}`,
+  );
   // An upstream AI/ASR failure must not leak its own 401/403 to the client:
   // the web app treats 401 as "session expired" and would log the user out.
   const status = code.startsWith('AI_') || code.startsWith('ASR_')
     ? (ERROR_STATUS[code] ?? 502)
-    : (ERROR_STATUS[code] ?? 400);
+    : (ERROR_STATUS[code] ?? (network ? 502 : 400));
   return reply.code(status).send({
-    error: error?.message ?? String(error),
+    error: network && !code.startsWith('AI_') && !code.startsWith('ASR_') && !message.includes('网关')
+      ? `无法连接 WhatsApp 网关，请确认 OpenWA 是否在运行（${message.slice(0, 120)}）`
+      : message,
     code: error?.code,
   });
 }
@@ -218,24 +228,35 @@ function aiDto(row: AiConfigRow) {
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- auth ----------
   // Brute-force guard for the access key: 5 failures per IP → 15-minute lockout.
-  const loginFails = new Map<string, { fails: number; until: number }>();
+  const loginFails = new Map<string, { fails: number; until: number; expiresAt: number }>();
+  let nextLoginCleanup = 0;
   app.post('/api/auth/login', async (req, reply) => {
+    const now = Date.now();
     const ip = req.ip ?? 'unknown';
-    const entry = loginFails.get(ip);
-    if (entry && entry.until > Date.now()) {
-      const wait = Math.ceil((entry.until - Date.now()) / 1000);
+    if ((loginFails.size >= 1000 && now >= nextLoginCleanup) || loginFails.size >= 10000) {
+      for (const [key, value] of loginFails) if (value.expiresAt <= now) loginFails.delete(key);
+      nextLoginCleanup = now + 60_000;
+    }
+    let entry = loginFails.get(ip);
+    if (entry && entry.expiresAt <= now) {
+      loginFails.delete(ip);
+      entry = undefined;
+    }
+    if (entry && entry.until > now) {
+      const wait = Math.ceil((entry.until - now) / 1000);
       return reply.code(429).send({ error: `失败次数过多，请 ${wait} 秒后再试` });
     }
     const body = (req.body ?? {}) as any;
     if (!checkAccessKey(String(body.key ?? ''))) {
       const fails = (entry?.fails ?? 0) + 1;
-      loginFails.set(ip, { fails, until: fails >= 5 ? Date.now() + 15 * 60 * 1000 : 0 });
+      if (!entry && loginFails.size >= 10000) {
+        return reply.code(429).send({ error: '登录请求过多，请稍后再试' });
+      }
+      const until = fails >= 5 ? now + 15 * 60 * 1000 : 0;
+      loginFails.set(ip, { fails, until, expiresAt: until || entry?.expiresAt || now + 15 * 60 * 1000 });
       return reply.code(401).send({ error: '访问密钥不正确' });
     }
     if (entry) loginFails.delete(ip);
-    if (loginFails.size > 1000) {
-      for (const [key, value] of loginFails) if (value.until < Date.now()) loginFails.delete(key);
-    }
     return { token: issueToken() };
   });
 
@@ -327,7 +348,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const id = String((req.params as any).id);
       // Unlink the device on the gateway first, otherwise the WhatsApp session
       // keeps running (and shows up on the phone's linked devices) forever.
-      await logoutAccount(id);
+      await logoutAccount(id, true);
       deleteAccount(id);
       return { ok: true };
     } catch (e) {
@@ -1595,9 +1616,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/labels', async (req) => {
-    const accountId = String((req.query as any).accountId ?? '');
-    return accountId ? listLabels(accountId) : [];
+  app.get('/api/labels', async (req, reply) => {
+    try {
+      const accountId = String((req.query as any).accountId ?? '');
+      return accountId ? await listLabels(accountId) : [];
+    } catch (e) {
+      return fail(reply, e);
+    }
   });
 
   app.get('/api/conversations/:id/labels', async (req, reply) => {
@@ -1625,7 +1650,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- status / channels / catalog / profile / calls ----------
-  app.get('/api/status', async (req) => getStatuses(String((req.query as any).accountId ?? '')));
+  app.get('/api/status', async (req, reply) => {
+    try {
+      return await getStatuses(String((req.query as any).accountId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
   app.post('/api/status/text', async (req, reply) => {
     try {
       return await sendStatusText(String((req.body as any)?.accountId ?? ''), String((req.body as any)?.text ?? ''));
@@ -1693,7 +1724,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/channels', async (req) => getChannels(String((req.query as any).accountId ?? '')));
+  app.get('/api/channels', async (req, reply) => {
+    try {
+      return await getChannels(String((req.query as any).accountId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
   app.post('/api/channels', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
@@ -1720,9 +1757,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return fail(reply, e);
     }
   });
-  app.get('/api/channels/:channelId/messages', async (req) =>
-    getChannelMessages(String((req.query as any).accountId ?? ''), (req.params as any).channelId),
-  );
+  app.get('/api/channels/:channelId/messages', async (req, reply) => {
+    try {
+      return await getChannelMessages(String((req.query as any).accountId ?? ''), (req.params as any).channelId);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
   app.post('/api/channels/subscribe', async (req, reply) => {
     try {
       return await subscribeChannel(String((req.body as any)?.accountId ?? ''), String((req.body as any)?.inviteCode ?? ''));
@@ -1731,8 +1772,26 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/catalog', async (req) => getCatalog(String((req.query as any).accountId ?? ''), String((req.query as any).chatId ?? '') || undefined));
-  app.get('/api/catalog/products', async (req) => getCatalogProducts(String((req.query as any).accountId ?? ''), String((req.query as any).chatId ?? '') || undefined));
+  app.get('/api/catalog', async (req, reply) => {
+    try {
+      return await getCatalog(
+        String((req.query as any).accountId ?? ''),
+        String((req.query as any).chatId ?? '') || undefined,
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+  app.get('/api/catalog/products', async (req, reply) => {
+    try {
+      return await getCatalogProducts(
+        String((req.query as any).accountId ?? ''),
+        String((req.query as any).chatId ?? '') || undefined,
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   // ---------- bulk（群发） ----------
   app.get('/api/bulk/config', async (req) => getBulkConfig(String((req.query as any).accountId ?? '')));
@@ -1742,8 +1801,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const body = (req.body ?? {}) as any;
       return await saveBulkContent(String(body.accountId ?? ''), {
         id: body.id ? String(body.id) : undefined,
-        body: String(body.body ?? ''),
-        enabled: body.enabled !== false,
+        body: body.body === undefined ? undefined : String(body.body),
+        enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
         mediaBase64: body.mediaBase64 ? String(body.mediaBase64) : undefined,
         mediaMime: body.mediaMime ? String(body.mediaMime) : undefined,
         mediaName: body.mediaName ? String(body.mediaName) : undefined,
@@ -1929,7 +1988,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- contacts: blocked / save / delete / search ----------
-  app.get('/api/contacts/blocked', async (req) => getBlockedContacts(String((req.query as any).accountId ?? '')));
+  app.get('/api/contacts/blocked', async (req, reply) => {
+    try {
+      return await getBlockedContacts(String((req.query as any).accountId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.put('/api/contacts/:contactId', async (req, reply) => {
     try {
@@ -1953,10 +2018,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/search/remote', async (req) => {
-    const q = String((req.query as any).q ?? '').trim();
-    if (!q) return [];
-    return searchGlobal(String((req.query as any).accountId ?? ''), q, Number((req.query as any).limit) || 50);
+  app.get('/api/search/remote', async (req, reply) => {
+    try {
+      const q = String((req.query as any).q ?? '').trim();
+      if (!q) return [];
+      return await searchGlobal(String((req.query as any).accountId ?? ''), q, Number((req.query as any).limit) || 50);
+    } catch (e) {
+      return fail(reply, e);
+    }
   });
 
   // ---------- group extras ----------
@@ -2014,7 +2083,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- channel extras ----------
-  app.get('/api/channels/:channelId', async (req) => getChannel(String((req.query as any).accountId ?? ''), String((req.params as any).channelId)));
+  app.get('/api/channels/:channelId', async (req, reply) => {
+    try {
+      return await getChannel(
+        String((req.query as any).accountId ?? ''),
+        String((req.params as any).channelId),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.post('/api/channels/:channelId/admins/demote', async (req, reply) => {
     try {
@@ -2060,9 +2138,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/labels/:labelId/chats', async (req) =>
-    getLabelChats(String((req.query as any).accountId ?? ''), String((req.params as any).labelId)),
-  );
+  app.get('/api/labels/:labelId/chats', async (req, reply) => {
+    try {
+      return await getLabelChats(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.put('/api/labels/:labelId', async (req, reply) => {
     try {
@@ -2147,7 +2229,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- provider templates ----------
-  app.get('/api/provider-templates', async (req) => listProviderTemplates(String((req.query as any).accountId ?? '')));
+  app.get('/api/provider-templates', async (req, reply) => {
+    try {
+      return await listProviderTemplates(String((req.query as any).accountId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.post('/api/conversations/:id/template', async (req, reply) => {
     try {
@@ -2174,7 +2262,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- status detail ----------
-  app.get('/api/status/:id', async (req) => getStatusDetail(String((req.query as any).accountId ?? ''), String((req.params as any).id)));
+  app.get('/api/status/:id', async (req, reply) => {
+    try {
+      return await getStatusDetail(
+        String((req.query as any).accountId ?? ''),
+        String((req.params as any).id),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   // ---------- presence / profile picture / pin chat / media convert ----------
   app.put('/api/presence', async (req, reply) => {
@@ -2277,7 +2374,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.34',
+    version: '0.9.35',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
