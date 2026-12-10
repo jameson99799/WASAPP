@@ -972,6 +972,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true };
   });
 
+  /** 清空全部话术（“全部清除重新导入”）：只动 templates 表。 */
+  app.delete('/api/templates', async () => {
+    const info = getDb().prepare('DELETE FROM templates').run() as { changes?: number };
+    return { cleared: Number(info?.changes ?? 0) };
+  });
+
   /**
    * 从浏览器扩展的备份 JSON 直接导入话术（只导入 tabs.groupType === 'script' 的
    * 话术内容，其余（翻译设置/缓存/UI 偏好）全部忽略）。也接受已转换的 items。
@@ -989,12 +995,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       items.push({ title: t, category: c, body: b || zh, bodyZh: zh, lang, sort });
     };
     if (Array.isArray(payload?.tabs)) {
+      let tabIndex = 0;
       for (const tab of payload.tabs) {
+        // 标签分组的顺序 = 备份里 tab 的先后顺序（插件导出顺序），
+        // sort 按 tab 分段，前端据此稳定地渲染分组页。
+        const sortBase = tabIndex * 10000;
+        tabIndex += 1;
         const groupType = String(tab?.groupType ?? '').toLowerCase();
         // 只导入话术（script）；其他 tab 类型一律忽略
         if (groupType && groupType !== 'script') continue;
         const category = String(tab?.name ?? '').trim() || '导入';
-        let sort = 100;
+        let sort = sortBase + 10;
         const messages = Array.isArray(tab?.messages) ? tab.messages : [];
         for (const m of messages) {
           const original = String(m?.original ?? '').replace(/\r/g, '').trim();
@@ -2266,7 +2277,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.33',
+    version: '0.9.34',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

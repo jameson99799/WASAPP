@@ -4,6 +4,7 @@ import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant,
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
 import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
+import { filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
 import { openSaved, saveMedia } from '../mediaSave';
 import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
@@ -12,7 +13,7 @@ import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
 import { MessageList } from './MessageList';
 import {
-  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
+  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSearch, IconSend, IconSpark, IconX,
   Sheet, timeOf,
 } from './ui';
 
@@ -62,6 +63,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [translating, setTranslating] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [tplOpen, setTplOpen] = useState(false);
+  const [tplQuery, setTplQuery] = useState('');
+  const [tplCat, setTplCat] = useState('all');
   const [contactOpen, setContactOpen] = useState(false);
   const [savingContact, setSavingContact] = useState(false);
   const [contactForm, setContactForm] = useState({ name: '', language: 'en', targetLang: 'zh', note: '' });
@@ -739,6 +742,13 @@ export function Chat({ conversation, messages, templates, conversations, setting
     } catch (e: any) {
       onToast('err', e.message);
     }
+  }
+
+  function openTplPanel() {
+    // 每次打开都回到“全部 + 空搜索”，避免上次的过滤条件把话术藏起来
+    setTplQuery('');
+    setTplCat('all');
+    setTplOpen(true);
   }
 
   async function openTemplates() {
@@ -1678,6 +1688,10 @@ export function Chat({ conversation, messages, templates, conversations, setting
     });
   };
 
+  const tplCats = templateCategories(templates);
+  const tplFiltered = filterTemplates(templates, tplQuery, tplCat);
+  const tplGroups = groupTemplates(tplFiltered);
+
   return (
     <section className="chat">
       <header className="chat-head">
@@ -1931,7 +1945,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
               accept={attachMode === 'sticker' ? 'image/*' : attachMode === 'album' ? 'image/*' : undefined}
               onChange={pickFile}
             />
-            <button className="icon-btn composer-tpl" title="话术" aria-label="话术模板" onClick={() => setTplOpen(true)}>
+            <button className="icon-btn composer-tpl" title="话术" aria-label="话术模板" onClick={openTplPanel}>
               <IconBook />
             </button>
             <textarea
@@ -1995,29 +2009,69 @@ export function Chat({ conversation, messages, templates, conversations, setting
       </footer>
 
       <Sheet open={tplOpen} title="话术模板" onClose={() => setTplOpen(false)} tall>
-        <div className="tpl-list">
-          {templates.length === 0 && <p className="muted">还没有话术，去「设置 → 话术」添加，或导入 WhatsApp 插件备份</p>}
-          {templates.map((t, index) => (
-            <button
-              key={t.id}
-              className="tpl-item"
-              onClick={() => {
-                // 插件习惯：发送英文原文
-                setText(t.body || t.bodyZh || '');
-                setPreview(null);
-                setTplOpen(false);
-                setTimeout(() => { taRef.current?.focus(); grow(); }, 50);
-              }}
-            >
-              <div className="tpl-item-head">
-                <strong>{index + 1}. {t.title}</strong>
-                <span className="mini-tag">{t.category}</span>
+        <div className="tpl-sheet">
+          {templates.length > 0 && (
+            <>
+              <div className="search">
+                <IconSearch size={16} />
+                <input
+                  value={tplQuery}
+                  onChange={(e) => { setTplQuery(e.target.value); setTplCat('all'); }}
+                  placeholder="搜索全部话术（中文 / English，支持模糊匹配）"
+                />
+                {tplQuery && (
+                  <button className="icon-btn tiny" onClick={() => setTplQuery('')} title="清除搜索">✕</button>
+                )}
               </div>
-              <p className="tpl-item-en">{t.body || t.bodyZh || ''}</p>
-              {/* 中文对照只在与标题不同时显示，避免导入的模板出现两遍中文 */}
-              {t.bodyZh && t.bodyZh !== t.title ? <p className="tpl-item-zh">{t.bodyZh}</p> : null}
-            </button>
+              <div className="chips tpl-chips">
+                <button
+                  className={`chip${tplCat === 'all' ? ' on' : ''}`}
+                  onClick={() => setTplCat('all')}
+                >
+                  全部 <span className="chip-count">{templates.length}</span>
+                </button>
+                {tplCats.map((c) => (
+                  <button
+                    key={c.name}
+                    className={`chip${tplCat === c.name ? ' on' : ''}`}
+                    onClick={() => setTplCat(c.name)}
+                  >
+                    {c.name} <span className="chip-count">{c.count}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          {templates.length === 0 && <p className="muted">还没有话术，去「设置 → 话术」添加，或导入 WhatsApp 插件备份</p>}
+          {tplGroups.map((group) => (
+            <div key={group.name} className="tpl-section">
+              <h4 className="tpl-cat">{group.name} <span className="chip-count">{group.items.length}</span></h4>
+              {group.items.map((t, index) => (
+                <button
+                  key={t.id}
+                  className="tpl-item"
+                  onClick={() => {
+                    // 插件习惯：发送英文原文
+                    setText(t.body || t.bodyZh || '');
+                    setPreview(null);
+                    setTplOpen(false);
+                    setTimeout(() => { taRef.current?.focus(); grow(); }, 50);
+                  }}
+                >
+                  <div className="tpl-item-head">
+                    <strong>{index + 1}. {templateHeading(t)}</strong>
+                    <span className="mini-tag">{t.category}</span>
+                  </div>
+                  <p className="tpl-item-en">{t.body || t.bodyZh || ''}</p>
+                  {/* 中文对照只在与标题不同时显示，避免导入的模板出现两遍中文 */}
+                  {showZhLine(t) ? <p className="tpl-item-zh">{t.bodyZh}</p> : null}
+                </button>
+              ))}
+            </div>
           ))}
+          {templates.length > 0 && tplFiltered.length === 0 && (
+            <p className="muted">没有匹配的话术，换个关键词试试</p>
+          )}
           {supportsTemplate && templates.length > 0 && (
             <button className="tpl-item ghost" onClick={() => { setTplOpen(false); void openTemplates(); }}>
               <div className="tpl-item-head">
@@ -2058,7 +2112,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
           <button onClick={() => { setAttachOpen(false); setRichMode('poll'); }}>
             <span>📊</span>投票
           </button>
-          <button onClick={() => { setAttachOpen(false); setTplOpen(true); }}>
+          <button onClick={() => { setAttachOpen(false); openTplPanel(); }}>
             <span>📄</span>话术模板
           </button>
         </div>
@@ -2243,7 +2297,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
               </button>
               <button
                 onClick={() => {
-                  setTplOpen(true);
+                  openTplPanel();
                 }}
               >
                 <span>💬</span>

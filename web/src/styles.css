@@ -1967,6 +1967,21 @@ select.input {
 .tpl-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .tpl-item p { margin-top: 4px; font-size: 13px; color: var(--wa-text-2); white-space: pre-wrap; line-height: 1.45; }
 
+/* 话术搜索 / 标签分组页（对齐 WhatsApp 插件的标签页） */
+.tpl-page .search { margin: 10px 12px 8px; }
+.tpl-chips { padding: 0 12px 8px; }
+.tpl-chips .chip { height: 28px; padding: 0 11px; font-size: 12.5px; }
+.chip-count { font-size: 11px; opacity: 0.65; font-variant-numeric: tabular-nums; }
+.icon-btn.tiny { width: 24px; height: 24px; flex: none; padding: 0; font-size: 12px; color: var(--wa-text-2); }
+.tpl-hint { padding: 0 14px 6px; font-size: 12.5px; text-align: left; }
+.tpl-page .tpl-list { padding-top: 2px; }
+/* 聊天内话术面板：搜索框与分组标签靠上，分组标题轻量化 */
+.tpl-sheet .search { margin: 0 0 8px; }
+.tpl-sheet .tpl-chips { padding: 0 0 8px; }
+.tpl-sheet .tpl-section { padding: 0 0 6px; border-bottom: 0; }
+.tpl-sheet .tpl-cat { padding: 8px 2px 6px; background: transparent; }
+.tpl-sheet .tpl-item { margin-bottom: 6px; }
+
 /* ============================================================ 功能页 ==== */
 .feature-row {
   display: flex;
