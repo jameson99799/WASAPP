@@ -737,6 +737,25 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .pill-lang { background: var(--wa-green-soft); color: var(--wa-green-dark); }
 
+/* 草稿翻译语言下拉（原 EN 徽章改为可选）：外观贴近徽章，但有原生下拉箭头。 */
+.pill-lang-select {
+  appearance: auto;
+  border: 0;
+  cursor: pointer;
+  max-width: 92px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 11px;
+  background: var(--wa-green-soft);
+  color: var(--wa-green-dark);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill-lang-select option { color: var(--wa-text); background: var(--wa-panel); }
+
 /* 消息区 */
 .messages {
   flex: 1;
@@ -2275,8 +2294,7 @@ select.input {
   .list-title h1 { font-size: 20px; }
 }
 
-/* Language select was stealing input width on a phone; the draft language is
- * still settable from the desktop toolbar and auto-translate keeps working. */
+/* 输入框里的语言下拉在窄屏让位给文字（≤440px）；草稿语言改由右上角下拉控制。 */
 @media (max-width: 440px) {
   .composer-input .lang-select { display: none; }
 }

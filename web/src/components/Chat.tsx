@@ -12,7 +12,7 @@ import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
 import { MessageList } from './MessageList';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSend, IconSpark, IconX,
-  LangPill, Sheet, timeOf,
+  Sheet, timeOf,
 } from './ui';
 
 interface Props {
@@ -1584,7 +1584,31 @@ export function Chat({ conversation, messages, templates, conversations, setting
           </div>
         </button>
         <div className="wa-actions">
-          <LangPill code={conversation.contact.language} />
+          {/* 草稿翻译语言下拉框（原先是只读的 EN 徽章，手机上没法改语言）。
+              与输入框里的语言选择共用同一份 draftLang 设置。 */}
+          <select
+            className="pill-lang pill-lang-select"
+            title="草稿翻译语言（右上角下拉可切换）"
+            aria-label="草稿翻译语言"
+            value={currentDraft}
+            onChange={async (e) => {
+              const value = e.target.value;
+              try {
+                const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
+                await onConversationUpdated(updated);
+              } catch (err: any) {
+                onToast('err', err.message);
+              }
+            }}
+          >
+            <option value="">自动</option>
+            {draftChoices.map((code) => (
+              <option key={code} value={code}>
+                {code === 'contact' ? '跟随对方' : langZh(code)}
+              </option>
+            ))}
+            {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
+          </select>
           <button className="icon-btn sync-btn" title="同步全部历史消息" aria-label="同步历史" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
             {syncJob?.status === 'running' ? <span className="spinner" /> : <IconRefresh />}
           </button>
