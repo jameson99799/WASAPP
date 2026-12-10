@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS translate_cache (
 );
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sync_jobs (
   conversation_id TEXT PRIMARY KEY,
@@ -251,6 +252,8 @@ function migrate(db: DatabaseSync): void {
   add('bulk_record_items', 'wait', 'INTEGER NOT NULL DEFAULT 0');
   // v0.9.27: 话术双语文案（对齐 WhatsApp 插件：英文发送 + 中文对照显示）
   add('templates', 'body_zh', 'TEXT');
+  // v0.9.31: settings 补 updated_at（通讯录每日自动刷新的计时用）
+  add('settings', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
 
   // Indexes on columns added above must be created *after* the ALTER TABLEs,
   // otherwise a fresh database fails with "no such column".

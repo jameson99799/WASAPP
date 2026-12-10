@@ -13,6 +13,14 @@ export function getSetting(key: string, fallback = ''): string {
   return row?.value ?? fallback;
 }
 
+export function setSetting(key: string, value: string): void {
+  getDb()
+    .prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    )
+    .run(key, value, Date.now());
+}
+
 /**
  * Base URL OpenWA should call back on. Prefers the address saved in the app
  * (设置 → 手机端连接) so a user who never set PUBLIC_BASE_URL still gets a
@@ -971,6 +979,26 @@ export function runMaintenance(): void {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     void import('./openwa-media.js').then((m) => m.trimMediaCaches()).catch(() => {});
+  } catch {
+    /* best effort */
+  }
+  try {
+    // 通讯录自动刷新：每 24 小时从 OpenWA 拉一次最新通讯录（每账号独立计时）。
+    // 失败/未连接不记账（下个周期再试），成功后写入时间戳。
+    const accounts = listAccounts().filter((a) => a.provider === 'openwa');
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const account of accounts) {
+      const key = `dirSyncAt:${account.id}`;
+      const last = Number(getSetting(key, '0'));
+      if (last > cutoff) continue;
+      void refreshAccountDirectory(account.id)
+        .then(() => {
+          setSetting(key, String(Date.now()));
+        })
+        .catch(() => {
+          /* 未连接/网关不可达：下个维护周期再试 */
+        });
+    }
   } catch {
     /* best effort */
   }
