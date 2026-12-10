@@ -3,7 +3,7 @@ import { del, get, getApiBase, getToken, patch, post, put } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
-import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
+import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf, findParticipant } from '../contact';
 import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
 import { openSaved, saveMedia } from '../mediaSave';
 import { Capacitor } from '@capacitor/core';
@@ -21,6 +21,8 @@ import {
 interface Props {
   conversation: Conversation;
   messages: Message[];
+  messagesLoading?: boolean;
+  messagesError?: string;
   templates: ChatTemplate[];
   conversations: Conversation[];
   settings: SettingsInfo;
@@ -51,7 +53,7 @@ interface SyncJobInfo {
   error?: string;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
+export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   /**
@@ -99,6 +101,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [labels, setLabels] = useState<any[]>([]);
   const [chatLabels, setChatLabels] = useState<any[]>([]);
   const [details, setDetails] = useState<ConversationDetails | null>(null);
+  const [detailsRetry, setDetailsRetry] = useState(0);
   const [presence, setPresence] = useState<{ state: string; lastSeen: number | null; groupOnlineCount: number | null } | null>(
     null,
   );
@@ -438,12 +441,17 @@ export function Chat({ conversation, messages, templates, conversations, setting
     if (!conversation.isGroup) return;
     let cancelled = false;
     let timer: number | null = null;
+    let force = detailsRetry > 0;
+    let requestId = 0;
     const load = async (attempt: number) => {
+      const request = ++requestId;
+      const suffix = force ? '?refresh=1' : '';
+      force = false;
       try {
-        const d = await get<ConversationDetails>(`/conversations/${conversation.id}/details`);
-        if (cancelled) return;
+        const d = await get<ConversationDetails>(`/conversations/${conversation.id}/details${suffix}`);
+        if (cancelled || request !== requestId) return;
         setDetails(d);
-        if (d.isGroup && d.participants.length === 0 && attempt < 4) {
+        if (d.refreshing || (d.isGroup && d.participants.length === 0 && !d.error && attempt < 4)) {
           timer = window.setTimeout(() => void load(attempt + 1), 1600);
         }
       } catch {
@@ -452,12 +460,21 @@ export function Chat({ conversation, messages, templates, conversations, setting
         }
       }
     };
+    const onDetails = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail?.type === 'conversation.details' && detail.conversationId === conversation.id) {
+        if (timer) window.clearTimeout(timer);
+        void load(0);
+      }
+    };
+    window.addEventListener('wa-ws', onDetails);
     void load(0);
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
+      window.removeEventListener('wa-ws', onDetails);
     };
-  }, [conversation.id, conversation.isGroup]);
+  }, [conversation.id, conversation.isGroup, detailsRetry]);
 
   useEffect(() => {
     const convId = conversation.id;
@@ -1537,43 +1554,37 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
-  /** Shows one message's translation (fetching it when missing); toggles off. */
-  function toggleTranslation(messageId: string, force = false) {
+  function revealTranslation(messageId: string) {
     setShownTranslations((prev) => {
       const next = new Set(prev);
-      if (!force && next.has(messageId)) {
-        next.delete(messageId);
-        return next;
-      }
       next.add(messageId);
       return next;
     });
   }
 
   async function translateOne(messageId: string, force = false) {
-    toggleTranslation(messageId, force);
     if (translating.includes(messageId)) return;
+    const previous = messages.find((m) => m.id === messageId);
+    revealTranslation(messageId);
     setTranslating((prev) => [...prev, messageId]);
     try {
       const updated = await post<Message>(`/messages/${messageId}/translate`, { noCache: force });
       onMessageUpdated(updated);
-      if (force) onToast('ok', '已重新翻译');
+      if (force) {
+        const oldText = previous?.transcript ? previous.transcriptTranslation : previous?.translation;
+        const newText = updated.transcript ? updated.transcriptTranslation : updated.translation;
+        onToast('ok', oldText === newText ? '已重新请求翻译，结果与上次相同' : '已重新翻译');
+      }
     } catch (e: any) {
       onToast('err', e.message);
-      // Nothing to show if the request failed — hide the placeholder again.
-      toggleTranslation(messageId, force);
     } finally {
       setTranslating((prev) => prev.filter((id) => id !== messageId));
     }
   }
 
-  /**
-   * Voice bubbles carry their translation inside the transcription. "译" on a
-   * voice message reveals it (transcribing first when there is nothing yet).
-   */
+  /** Voice translation uses the existing transcript; ASR has its own action. */
   function showVoiceTranslation(m: Message) {
-    toggleTranslation(m.id, true);
-    if (!m.transcriptTranslation) void transcribe(m);
+    void translateOne(m.id, shownTranslations.has(m.id));
   }
 
   async function openContact() {
@@ -1645,31 +1656,10 @@ export function Chat({ conversation, messages, templates, conversations, setting
         ? `~${p.pushName}`
         : formatPhone(p.number || '') || p.waId;
   const participantOf = (message: Message) => {
-    const ids = Array.from(
-      new Set([message.senderPhone, message.senderId].map((value) => digitsOf(value)).filter(Boolean)),
-    );
-    if (ids.length === 0) {
-      const name = String(message.senderName ?? '').trim();
-      return name
-        ? participants.find((p) => p.name === name || p.pushName === name) ?? null
-        : null;
-    }
-    return (
-      participants.find((p) =>
-        ids.some(
-          (id) =>
-            (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
-            (p.lid && digitsOf(p.lid) === id) ||
-            (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
-            (p.waId && digitsOf(p.waId) === id),
-        ),
-      ) ?? null
-    );
+    return findParticipant(message, participants);
   };
   const senderInfo = (message: Message) => {
-    const ids = Array.from(
-      new Set([message.senderPhone, message.senderId].map((value) => digitsOf(value)).filter(Boolean)),
-    );
+    const ids = [message.senderId, message.senderPhone].filter(Boolean) as string[];
     const participant = participantOf(message);
     const phone =
       participant?.number ||
@@ -1813,6 +1803,12 @@ export function Chat({ conversation, messages, templates, conversations, setting
       {typing && Date.now() - lastOwnTypingAt.current > 1200 && (
         <div className="typing-indicator">{conversation.contact.name} 正在输入…</div>
       )}
+      {conversation.isGroup && details?.error && (
+        <div className="sync-banner" role="alert">
+          <span>{details.error}</span>
+          <button className="btn-mini" onClick={() => setDetailsRetry((n) => n + 1)}>重新读取成员</button>
+        </div>
+      )}
 
       {syncJob && (syncJob.status === 'running' || syncJob.status === 'done' || syncJob.status === 'error') && (
         <div className="sync-banner">
@@ -1843,6 +1839,14 @@ export function Chat({ conversation, messages, templates, conversations, setting
         }}
       >
         <div className="messages-content" ref={contentRef}>
+        {messagesError ? (
+          <div className="sync-banner message-load-error" role="alert">
+            <span>{messagesError}</span>
+            <button className="btn-mini" disabled={messagesLoading} onClick={() => void onRefreshMessages().catch(() => {})}>重新加载</button>
+          </div>
+        ) : messages.length === 0 && (
+          <div className="load-earlier done" role="status">{messagesLoading ? '正在加载消息…' : '暂无消息'}</div>
+        )}
         {loadingEarlier && (
           <div className="load-earlier done">
             <span className="spinner" /> 正在加载更早消息…

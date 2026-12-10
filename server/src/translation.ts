@@ -292,8 +292,11 @@ async function requestTranslation(
   return cleanTranslation(stripThinkingContent(typeof content === 'string' ? content : JSON.stringify(content)));
 }
 
-function cacheKey(configId: string, target: string, text: string): string {
-  return createHash('sha256').update(`${configId}|${target}|${text}`).digest('hex');
+function cacheKey(cfg: AiConfigRow, target: string, text: string): string {
+  return createHash('sha256').update(JSON.stringify([
+    2, cfg.id, chatUrl(cfg.url), cfg.model, cfg.temperature ?? 0.2,
+    promptFor(cfg, target), target, text,
+  ])).digest('hex');
 }
 
 export async function translateText(input: {
@@ -307,7 +310,7 @@ export async function translateText(input: {
   if (!cfg) throw Object.assign(new Error('尚未配置 AI 翻译接口，请先到设置中添加'), { code: 'NO_AI_CONFIG' });
   if (!cfg.url || !cfg.model) throw Object.assign(new Error(`AI 配置「${cfg.name}」缺少接口地址或模型`), { code: 'AI_CONFIG_INCOMPLETE' });
 
-  const key = cacheKey(cfg.id, input.target, text);
+  const key = cacheKey(cfg, input.target, text);
   if (input.useCache !== false && !input.noCache) {
     const hit = db().prepare('SELECT translated FROM translate_cache WHERE key = ?').get(key) as { translated: string } | undefined;
     if (hit) return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
@@ -358,7 +361,7 @@ export async function streamTranslateText(
   if (!cfg.url || !cfg.model) {
     throw Object.assign(new Error(`AI 配置「${cfg.name}」缺少接口地址或模型`), { code: 'AI_CONFIG_INCOMPLETE' });
   }
-  const key = cacheKey(cfg.id, input.target, text);
+  const key = cacheKey(cfg, input.target, text);
   if (!input.noCache) {
     const hit = db().prepare('SELECT translated FROM translate_cache WHERE key = ?').get(key) as
       | { translated: string }

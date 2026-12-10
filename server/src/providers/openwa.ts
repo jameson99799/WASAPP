@@ -1,4 +1,5 @@
 ﻿import { randomUUID } from 'node:crypto';
+import { parseMessageContent } from '../message-content.js';
 import type { ConnectResult, IncomingEvent } from '../types.js';
 import type { ProviderAccount, WhatsAppProvider } from './index.js';
 
@@ -1701,9 +1702,10 @@ export const openWaProvider: WhatsAppProvider = {
       String(
         message?.id?._serialized ??
           message?.key?.id ??
-          (typeof message?.id === 'string' ? message.id : '') ??
+          (typeof message?.id === 'string' ? message.id : undefined) ??
           data?.key?.id ??
-          data?.id ??
+          data?.id?._serialized ??
+          (typeof data?.id === 'string' ? data.id : undefined) ??
           '',
       ) || undefined;
 
@@ -1727,47 +1729,9 @@ export const openWaProvider: WhatsAppProvider = {
       };
     }
 
-    let type = String(message?.type ?? data?.type ?? 'text');
-    const mimetype = String(
-      message?.mimetype ??
-        data?.mimetype ??
-        message?.media?.mimetype ??
-        data?.media?.mimetype ??
-        message?.document?.mimetype ??
-        data?.document?.mimetype ??
-        '',
-    ) || undefined;
-    const filename =
-      String(
-        message?.filename ??
-          data?.filename ??
-          message?.media?.filename ??
-          data?.media?.filename ??
-          message?.document?.filename ??
-          data?.document?.filename ??
-          message?.file?.filename ??
-          '',
-      ) || undefined;
-    // OpenWA occasionally reports a document as ptt/audio. The filename is the
-    // reliable signal (it also lies about MIME as audio/ogg); without this,
-    // XLSX/ZIP rows render as voice players after a reload.
-    const audioExt = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
-    const anyExt = /\.[A-Za-z0-9]{1,8}$/;
-    if (type === 'audio' || type === 'voice' || type === 'ptt') {
-      let audio: boolean;
-      if (filename) audio = audioExt.test(filename) || !anyExt.test(filename);
-      else audio = !mimetype || /^audio\//i.test(mimetype);
-      if (!audio) type = 'document';
-    }
-    const textCandidates: unknown[] = [
-      message?.text?.body,
-      typeof message?.text === 'string' ? message.text : undefined,
-      message?.body,
-      data?.body,
-      data?.text,
-    ];
-    const found = textCandidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0);
-    const text = found ?? (type !== 'text' ? mediaPlaceholder(type) : '');
+    const content = parseMessageContent(data);
+    let { type } = content;
+    const { text, filename, mimetype } = content;
     if (!text) return null;
     if (/BEGIN:VCARD/i.test(String(text))) type = 'contact';
 
@@ -1802,8 +1766,8 @@ export const openWaProvider: WhatsAppProvider = {
       fromMe: Boolean(message?.fromMe ?? message?.key?.fromMe ?? data?.fromMe ?? data?.key?.fromMe ?? false),
       timestamp: toMillis(message?.timestamp ?? data?.timestamp),
       isGroup,
-      senderName: isGroup ? data?.chatName ?? message?.chatName ?? undefined : undefined,
-      senderId: isGroup ? data?.author ?? message?.author ?? undefined : undefined,
+      senderName: isGroup ? message?.pushName ?? data?.pushName ?? data?.chatName ?? message?.chatName ?? undefined : undefined,
+      senderId: isGroup ? message?.key?.participant ?? data?.author ?? message?.author ?? message?.participant ?? undefined : undefined,
       senderPhone: String(data?.senderPhone ?? data?.contact?.number ?? '').replace(/\D/g, '') || undefined,
       mentions: Array.isArray(data?.mentionedIds)
         ? data.mentionedIds.map((id: unknown) => String(id))

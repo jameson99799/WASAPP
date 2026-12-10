@@ -65,7 +65,7 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/conversations') result = conversations
       .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
-      .map((c) => ({ ...c, contact: { ...c.contact,
+      .map((c) => ({ ...c, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}), contact: { ...c.contact,
         ...(state.sameNames ? { name: 'Shared display name' } : {}),
         ...(state.avatars?.[c.id] ? { avatar: state.avatars[c.id] } : {}),
       } }));
@@ -161,6 +161,18 @@ const server = createServer(async (req, res) => {
           state.messages[id].push(result);
         }
       } else {
+        if (state.messageReads?.length && url.searchParams.get('limit') === '200') {
+          const read = state.messageReads.shift();
+          read.started.resolve();
+          await read.release.promise;
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(read.messages));
+          return;
+        }
+        if (state.failMessages?.conversationId === id) {
+          state.failMessages.started.resolve();
+          res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Fixture messages unavailable' }));
+          return;
+        }
         if (state.holdPoll?.conversationId === id && url.searchParams.get('limit') === '120') {
           const snapshot = structuredClone(state.messages[id]);
           state.holdPoll.started.resolve();
@@ -176,7 +188,16 @@ const server = createServer(async (req, res) => {
         result = state.messages[id] || [];
       }
     } else if (endpoint.endsWith('/presence')) result = { state: 'unavailable', lastSeen: null, groupOnlineCount: null };
-    else if (endpoint.endsWith('/details')) result = { participants: [], senderPhones: {}, senderAvatars: {} };
+    else if (endpoint.endsWith('/details')) result = state.groupDetails ?? { participants: [], senderPhones: {}, senderAvatars: {} };
+    else if (endpoint.endsWith('/translate')) {
+      const id = endpoint.split('/')[2];
+      const m = Object.values(state.messages).flat().find((m) => m.id === id);
+      state.translateRequests ??= [];
+      state.translateRequests.push({ id, ...input });
+      const key = ['audio', 'voice', 'ptt'].includes(m.type) ? 'transcriptTranslation' : 'translation';
+      m[key] = `New translation ${state.translateRequests.length}`;
+      result = m;
+    }
     else if (endpoint === '/labels' || endpoint.endsWith('/labels') || endpoint.endsWith('/pinned')) result = [];
     else if (endpoint.endsWith('/read') || endpoint.endsWith('/typing')) result = { ok: true };
     else { status = 404; result = { error: `Fixture route missing: ${endpoint}` }; }
@@ -245,6 +266,89 @@ test('disconnected account does not offer device logout', async (t) => {
   await rail(page, 0);
   await clickText(page, '.settings-tabs button', '账号');
   assert.equal(await page.$$eval('[title="解绑设备，保留本机聊天记录"]', (els) => els.length), 1);
+});
+
+test('a newer failed refresh does not discard the successful opening message response', async (t) => {
+  const page = await pageFor(t);
+  scenario.holdMessages = { conversationId: 'chat-a', started: deferred(), release: deferred() };
+  const hold = scenario.holdMessages;
+  t.after(() => hold.release.resolve());
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await hold.started.promise;
+  scenario.failMessages = { conversationId: 'chat-a', started: deferred() };
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'history.synced', conversationId: 'chat-a' }));
+  await scenario.failMessages.started.promise;
+  hold.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'), { timeout: 2000 });
+});
+
+test('a failed opening message request offers a visible retry without reloading the page', async (t) => {
+  const page = await pageFor(t);
+  scenario.failMessages = { conversationId: 'chat-a', started: deferred() };
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await page.waitForSelector('.message-load-error');
+  scenario.failMessages = null;
+  await page.click('.message-load-error button');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
+});
+
+test('overlapping successful refreshes apply the newer snapshot while preserving websocket edits', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const first = { started: deferred(), release: deferred(), messages: [message('chat-a', 'First HTTP snapshot')] };
+  const second = { started: deferred(), release: deferred(), messages: [message('chat-a', 'Newest HTTP snapshot')] };
+  scenario.messageReads = [first, second];
+  t.after(() => { first.release.resolve(); second.release.resolve(); });
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'history.synced', conversationId: 'chat-a' }));
+  await first.started.promise;
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'history.synced', conversationId: 'chat-a' }));
+  await second.started.promise;
+  first.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('First HTTP snapshot'));
+  const live = message('chat-a', 'Live during both reads', 'live-overlap');
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-a', message: live }));
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Live during both reads'));
+  second.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Newest HTTP snapshot'), { timeout: 2000 });
+  assert.match(await page.$eval('.messages', (el) => el.textContent), /Live during both reads/);
+});
+
+test('text and voice retranslations request noCache and update the visible translated field', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[语音]', 'voice'), type: 'ptt', transcript: 'Confirm the order' });
+  await openChat(page, 'A');
+  for (const id of ['chat-a-message', 'voice']) {
+    await page.click(`[data-mid="${id}"] .msg-trans`);
+    await page.waitForSelector(`[data-mid="${id}"] .bubble-trans`);
+    await page.click(`[data-mid="${id}"] .msg-trans`);
+    await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('重新翻译'));
+    assert.equal(scenario.translateRequests.at(-1).noCache, true);
+    assert.equal(scenario.translateRequests.at(-1).id, id);
+    const expected = `New translation ${scenario.translateRequests.length}`;
+    await page.waitForFunction((mid, text) => document.querySelector(`[data-mid="${mid}"] .bubble-trans`)?.textContent.includes(text), {}, id, expected);
+  }
+});
+
+test('a group sender never inherits the name or picture of a phone with the same LID digits', async (t) => {
+  const page = await pageFor(t);
+  const privacy = '123456789012345';
+  const participant = (waId, name, number, lid) => ({ id: name, waId, name, number, lid, lids: lid ? [lid] : [], avatar: null });
+  scenario.groupDetails = { isGroup: true, participants: [participant(privacy, 'Wrong phone', privacy, null), participant(`${privacy}@lid`, 'Private member', null, privacy)], senderPhones: {}, senderAvatars: {} };
+  scenario.messages['chat-a'][0].senderId = `${privacy}@lid`;
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForResponse((res) => new URL(res.url()).pathname === '/api/conversations');
+  await openChat(page, 'A');
+  await page.waitForSelector('.sender-line');
+  await page.waitForFunction(() => document.querySelector('.sender-line')?.textContent.includes('Private member'), { timeout: 2000 });
+  assert.doesNotMatch(await page.$eval('.sender-line', (el) => el.textContent), /Wrong phone/);
+});
+
+test('legacy file attachments render their filename as a document card', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'zip'), type: 'file', filename: 'photo.zip', mimetype: 'audio/ogg' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="zip"] .file-card');
+  assert.match(await page.$eval('[data-mid="zip"] .file-card', (el) => el.textContent), /photo.zip/);
 });
 
 test('disconnected account has an offline indicator in the conversation list', async (t) => {

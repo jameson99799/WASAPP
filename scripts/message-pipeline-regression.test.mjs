@@ -1,0 +1,372 @@
+// New SQLite + local HTTP AI/gateway only. No customer messages are sent.
+import assert from 'node:assert/strict';
+import { test, before, after } from 'node:test';
+import { createServer } from 'node:http';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+const temp = path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode');
+mkdirSync(temp, { recursive: true });
+process.env.DATA_DIR = mkdtempSync(path.join(temp, 'wa-pipeline-'));
+process.env.SEED_DEMO = '0';
+process.env.OPENWA_READ_INTERVAL_MS = '0';
+process.env.OPENWA_DB_PATH = path.join(process.env.DATA_DIR, 'gateway-fixture.sqlite');
+const gatewayDb = new DatabaseSync(process.env.OPENWA_DB_PATH);
+gatewayDb.exec("CREATE TABLE lid_mappings (lid TEXT, phone TEXT); INSERT INTO lid_mappings VALUES ('123456789012350', '15550009988')");
+gatewayDb.close();
+const service = await import('../server/dist/service.js');
+const { openWaProvider } = await import('../server/dist/providers/openwa.js');
+const translation = await import('../server/dist/translation.js');
+const { getDb } = await import('../server/dist/db.js');
+const db = getDb();
+const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+let base;
+let serial = 0;
+let aiCalls = [];
+let asrCalls = 0;
+const sessions = new Map();
+const groups = [];
+const gateway = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname.endsWith('/audio/transcriptions')) {
+    for await (const chunk of req) { /* consume the local multipart audio */ }
+    asrCalls++;
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ text: 'Changed voice order' }));
+    return;
+  }
+  if (url.pathname.endsWith('/chat/completions')) {
+    let text = ''; for await (const chunk of req) text += chunk;
+    aiCalls.push(JSON.parse(text));
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: `译文 ${aiCalls.length}` } }] }));
+    return;
+  }
+  const parts = url.pathname.split('/').map(decodeURIComponent);
+  const state = sessions.get(parts[3]);
+  if (!state) { res.writeHead(404).end('{}'); return; }
+  state.requests.push(parts.slice(4).join('/'));
+  let result = {};
+  if (parts[4] === 'messages') result = { messages: url.searchParams.has('after') ? [] : state.messages ?? [], total: state.messages?.length ?? 0 };
+  else if (parts[4] === 'chats') result = state.chats ?? [];
+  else if (parts[4] === 'contacts' && parts[5] === 'profile-pictures') {
+    if (state.failPictures) { res.writeHead(400).end('{"error":"batch unavailable"}'); return; }
+    result = { pictures: {} };
+  }
+  else if (parts[4] === 'contacts' && parts[6] === 'profile-picture') {
+    if (state.holdMemberPicture) { state.holdMemberPicture.started.resolve(); await state.holdMemberPicture.release.promise; }
+    result = { url: state.pictures?.[parts[5]] ?? null };
+  }
+  else if (parts[4] === 'contacts' && parts[6] === 'phone') result = { phone: null };
+  else if (parts[4] === 'contacts' && parts[6] === 'lid') result = { lid: null };
+  else if (parts[4] === 'contacts') {
+    if (!parts[5] && state.holdDirectory) { state.holdDirectory.started.resolve(); await state.holdDirectory.release.promise; }
+    result = parts[5] ? { id: parts[5] } : state.contacts ?? [];
+  }
+  else if (parts[4] === 'groups' && parts[6] === 'picture') {
+    if (state.holdGroupPicture) { state.holdGroupPicture.started.resolve(); await state.holdGroupPicture.release.promise; }
+    result = { url: null };
+  }
+  else if (parts[4] === 'groups') {
+    if (state.failGroup) { res.writeHead(400).end('{"error":"group unavailable"}'); return; }
+    if (state.holdGroup) { state.holdGroup.started.resolve(); await state.holdGroup.release.promise; }
+    result = { id: parts[5], name: state.groupName || 'Fixture group', participants: state.participants ?? [] };
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+});
+before(async () => {
+  await new Promise((r) => gateway.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${gateway.address().port}/api`;
+  db.prepare('INSERT INTO ai_configs (id,name,url,api_key,model,temperature,system_prompt,is_default,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('pipeline-ai', 'Local AI', `${base}/v1`, 'local-only', 'model-one', 0.2, 'Translate to ${to}', 1, 1);
+});
+async function settledGroup(f) {
+  for (let i = 0; i < 100; i++) {
+    const details = await service.getConversationDetails(f.conv.id);
+    if (!details.refreshing) return details;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('Group fixture background work did not finish');
+}
+after(async () => {
+  for (const f of groups) await settledGroup(f);
+  gateway.closeAllConnections();
+  await new Promise((r) => gateway.close(r));
+  db.close();
+});
+function fixture(state = {}, group = false) {
+  const sessionId = `pipeline-${++serial}`;
+  const config = { baseUrl: base, sessionId };
+  const account = service.createAccount({ name: sessionId, provider: 'openwa', config });
+  state.requests = [];
+  sessions.set(sessionId, state);
+  const jid = group ? `120${serial}@g.us` : `1555000${serial}@c.us`;
+  const conv = service.ensureConversation(account.id, jid, group ? 'Fixture group' : 'Fixture contact', group);
+  const f = { account, conv, state, pa: { id: account.id, provider: 'openwa', name: sessionId, config }, jid };
+  if (group) groups.push(f);
+  return f;
+}
+function ingest(f, input) {
+  return service.ingest(f.account.id, { waChatId: f.jid, timestamp: 1700000000000, waMessageId: `wa-${++serial}`, ...input }, { silent: true, translate: false });
+}
+
+test('force translating text calls the AI again even if the old translation was cached', async () => {
+  const f = fixture(); const m = ingest(f, { text: 'A unique business sentence', type: 'text' });
+  const first = await service.translateMessage(m.id);
+  const count = aiCalls.length;
+  assert.equal((await service.translateMessage(m.id)).translation, first.translation);
+  assert.equal(aiCalls.length, count);
+  const next = await service.translateMessage(m.id, { noCache: true });
+  assert.equal(aiCalls.length, count + 1);
+  assert.notEqual(next.translation, first.translation);
+});
+
+test('changing the model or prompt invalidates the translation cache including streaming reads', async () => {
+  const input = { text: 'Cache settings fixture', target: 'zh' };
+  await translation.translateText(input);
+  db.prepare('UPDATE ai_configs SET model = ? WHERE id = ?').run('model-two', 'pipeline-ai');
+  const changed = await translation.translateText(input);
+  assert.equal(changed.cached, false);
+  assert.equal(aiCalls.at(-1).model, 'model-two');
+  db.prepare('UPDATE ai_configs SET system_prompt = ? WHERE id = ?').run('New prompt ${to}', 'pipeline-ai');
+  const streamed = await translation.streamTranslateText(input, () => {});
+  assert.equal(streamed.cached, false);
+  assert.match(aiCalls.at(-1).messages[0].content, /New prompt/);
+});
+
+test('voice translation uses the transcript and stores its translated field without translating a placeholder', async () => {
+  const f = fixture(); const m = ingest(f, { text: '[语音]', type: 'ptt' });
+  db.prepare('UPDATE messages SET transcript = ? WHERE id = ?').run('Please confirm the voice order', m.id);
+  const updated = await service.translateMessage(m.id, { noCache: true });
+  assert.match(aiCalls.at(-1).messages[1].content, /Please confirm the voice order/);
+  assert.ok(updated.transcriptTranslation);
+  assert.equal(updated.translation, null);
+  await assert.rejects(() => service.translateMessage(ingest(f, { text: '[语音]', type: 'audio' }).id), /转写|文字/);
+});
+
+test('fileName and nested documentMessage produce a downloadable document webhook', () => {
+  for (const input of [
+    { type: 'file', fileName: 'photo.zip', mimetype: 'application/zip' },
+    { message: { documentMessage: { fileName: 'photo.zip', mimetype: 'audio/ogg' } } },
+  ]) {
+    const parsed = openWaProvider.parseWebhook({}, { event: 'message.received', data: { id: 'zip-file', chatId: '1555@c.us', ...input } });
+    assert.equal(parsed?.type, 'document');
+    assert.equal(parsed.filename, 'photo.zip');
+    assert.equal(parsed.waMessageId, 'zip-file');
+  }
+});
+
+test('voice retranscription clears a stale translation and does not automatically translate its text', async () => {
+  const f = fixture(); const m = ingest(f, { text: '[语音]', type: 'ptt' });
+  const cache = path.join(process.env.DATA_DIR, 'media-cache');
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(path.join(cache, `${m.id}.bin`), Buffer.from('OggSfixture'));
+  writeFileSync(path.join(cache, `${m.id}.json`), JSON.stringify({ contentType: 'audio/ogg' }));
+  db.prepare('UPDATE messages SET transcript = ?, transcript_translation = ? WHERE id = ?').run('Old voice order', '旧译文', m.id);
+  const beforeAi = aiCalls.length; const beforeAsr = asrCalls;
+  const changed = await service.transcribeMessage(m.id);
+  assert.equal(changed.transcript, 'Changed voice order');
+  assert.equal(changed.transcriptTranslation, null);
+  assert.equal(asrCalls, beforeAsr + 1);
+  assert.equal(aiCalls.length, beforeAi);
+  const translated = await service.translateMessage(m.id, { noCache: true });
+  assert.ok(translated.transcriptTranslation);
+  const retained = await service.transcribeMessage(m.id);
+  assert.equal(retained.transcriptTranslation, translated.transcriptTranslation);
+});
+
+test('repeat history delivery never restores an attachment that was revoked', () => {
+  const f = fixture(); const m = ingest(f, { text: '[文件]', type: 'document', filename: 'photo.zip' });
+  ingest(f, { waMessageId: m.waMessageId, text: '[已撤回]', type: 'revoked', revoked: true });
+  ingest(f, { waMessageId: m.waMessageId, text: '[文件]', type: 'file', filename: 'photo.zip' });
+  assert.equal(service.listMessages(f.conv.id)[0].type, 'revoked');
+});
+
+test('webhook parsing preserves message whitespace and infers missing media types from nested audio', () => {
+  const wrap = (data) => openWaProvider.parseWebhook({}, { event: 'message.received', data: { id: 'typed-media', chatId: '1555@c.us', ...data } });
+  assert.equal(wrap({ body: '  original text\n\n' }).text, '  original text\n\n');
+  const voice = wrap({ message: { audioMessage: { mimetype: 'audio/ogg', ptt: true } } });
+  assert.equal(voice.type, 'ptt');
+  assert.equal(voice.text, '[语音]');
+});
+
+test('recent history retains empty-body files and repairs metadata on existing placeholder rows', async () => {
+  const f = fixture({ messages: [{ id: 'file-existing', type: 'file', body: '[文件]', fileName: 'photo.zip', mimetype: 'audio/ogg' },
+    { id: 'empty-document', type: 'document', fileName: 'invoice.pdf', mimetype: 'application/pdf' }] });
+  ingest(f, { waMessageId: 'file-existing', type: 'text', text: '[文件]' });
+  await service.syncConversationHistory(f.conv.id);
+  const rows = service.listMessages(f.conv.id);
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find((m) => m.waMessageId === 'file-existing').filename, 'photo.zip');
+  assert.ok(rows.every((m) => m.type === 'document'));
+});
+
+for (const mode of ['full', 'account']) {
+  test(`${mode} history uses the same nested attachment metadata parser`, async () => {
+    const f = fixture({ messages: [{ id: `nested-${mode}`, body: '', metadata: JSON.stringify({ message: { documentMessage: { fileName: 'photo.zip', mimetype: 'audio/ogg' } } }) }] });
+    f.state.chats = [{ id: f.jid, name: 'Fixture contact', isGroup: false }];
+    if (mode === 'account') await service.syncAccountHistory(f.account.id);
+    else {
+      const job = await service.startFullConversationSync(f.conv.id);
+      for (let i = 0; job.status === 'running' && i < 100; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(job.status, 'done', job.error);
+    }
+    const row = service.listMessages(f.conv.id)[0];
+    assert.equal(row?.filename, 'photo.zip');
+    assert.equal(row?.type, 'document');
+    assert.equal(row?.waMessageId, `nested-${mode}`);
+  });
+}
+
+test('group details return known sender data while the gateway group lookup is held', async (t) => {
+  const hold = { started: deferred(), release: deferred() };
+  const f = fixture({ holdGroup: hold }, true);
+  t.after(() => hold.release.resolve());
+  db.prepare('INSERT INTO contacts (id,account_id,wa_id,name,avatar) VALUES (?,?,?,?,?)').run('known-sender', f.account.id, '15551110000', 'Known sender', 'https://fixture.invalid/known.jpg');
+  ingest(f, { text: 'Group message', type: 'text', isGroup: true, senderId: '15551110000@c.us', senderName: '?' });
+  const details = await Promise.race([service.getConversationDetails(f.conv.id), new Promise((r) => { const timer = setTimeout(() => r(null), 500); timer.unref(); })]);
+  assert.ok(details, 'known group members must not wait for the network');
+  assert.equal(details.participants[0].name, 'Known sender');
+  assert.equal(details.participants[0].avatar, 'https://fixture.invalid/known.jpg');
+  hold.release.resolve();
+});
+
+test('group member pictures retry the single endpoint and unresolved LIDs retain their identity', async () => {
+  const privacy = '123456789012345@lid';
+  const f = fixture({ participants: [{ id: privacy, name: 'Private member' }], pictures: { [privacy]: 'https://fixture.invalid/private.jpg' } }, true);
+  let details;
+  for (let i = 0; i < 80; i++) {
+    details = await service.getConversationDetails(f.conv.id);
+    if (details.participants.some((p) => p.avatar)) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(details.participants[0]?.avatar, 'https://fixture.invalid/private.jpg');
+  assert.equal(details.participants[0]?.waId, privacy);
+  assert.equal(details.participants[0]?.number, null);
+  assert.ok(!f.state.requests.some((p) => p.includes('123456789012345@c.us')));
+});
+
+test('a failed batch picture request still retries individual group member pictures', async () => {
+  const f = fixture({ failPictures: true, participants: [{ id: '15558889999@c.us', name: 'Batch member' }], pictures: { '15558889999@c.us': 'https://fixture.invalid/batch.jpg' } }, true);
+  await service.getConversationDetails(f.conv.id);
+  const details = await settledGroup(f);
+  assert.equal(details.participants[0].avatar, 'https://fixture.invalid/batch.jpg');
+});
+
+test('a slow optional directory does not hide names already provided in the group roster', async (t) => {
+  const hold = { started: deferred(), release: deferred() };
+  const f = fixture({ holdDirectory: hold, participants: [{ id: '15554440000@c.us', name: 'Roster member' }] }, true);
+  t.after(() => hold.release.resolve());
+  await service.getConversationDetails(f.conv.id);
+  await hold.started.promise;
+  const details = await service.getConversationDetails(f.conv.id);
+  assert.equal(details.participants[0]?.name, 'Roster member');
+  hold.release.resolve();
+});
+
+test('same-digit phone and LID members stay separate across accounts and failed refreshes keep saved members', async () => {
+  const digits = '123456789012346';
+  const a = fixture({ participants: [{ id: `${digits}@lid`, name: 'Private A' }], pictures: { [`${digits}@lid`]: 'https://fixture.invalid/a.jpg' } }, true);
+  const b = fixture({ participants: [{ id: `${digits}@c.us`, name: 'Phone B' }], pictures: { [`${digits}@c.us`]: 'https://fixture.invalid/b.jpg' } }, true);
+  await service.getConversationDetails(a.conv.id); await service.getConversationDetails(b.conv.id);
+  const da = await settledGroup(a); const dbDetails = await settledGroup(b);
+  assert.equal(da.participants[0].name, 'Private A');
+  assert.equal(da.participants[0].number, null);
+  assert.equal(dbDetails.participants[0].name, 'Phone B');
+  assert.equal(dbDetails.participants[0].number, digits);
+  a.state.failGroup = true;
+  await service.getConversationDetails(a.conv.id, true);
+  const failed = await settledGroup(a);
+  assert.ok(failed.error);
+  assert.equal(failed.participants[0].avatar, 'https://fixture.invalid/a.jpg');
+});
+
+test('group message reads resolve a LID through this accounts recorded contact mapping', () => {
+  const privacy = '123456789012347';
+  const f = fixture({}, true); const other = fixture({}, true);
+  db.prepare('INSERT INTO contacts (id,account_id,wa_id,name,lid) VALUES (?,?,?,?,?)').run('sender-mapping-a', f.account.id, '15553330000', 'Mapped A', privacy);
+  db.prepare('INSERT INTO contacts (id,account_id,wa_id,name,lid) VALUES (?,?,?,?,?)').run('sender-mapping-b', other.account.id, '15553330001', 'Mapped B', privacy);
+  ingest(f, { text: 'Mapped voice sender', type: 'text', isGroup: true, senderId: `${privacy}@lid` });
+  ingest(other, { text: 'Other mapped sender', type: 'text', isGroup: true, senderId: `${privacy}@lid` });
+  assert.equal(service.listMessages(f.conv.id)[0].senderPhone, '15553330000');
+  assert.equal(service.listMessages(other.conv.id)[0].senderPhone, '15553330001');
+  assert.equal(service.listMessages(f.conv.id)[0].senderId, `${privacy}@lid`);
+});
+
+test('a directory refresh never writes an unresolved LID name into a same-digit phone contact', async () => {
+  const digits = '123456789012348';
+  const f = fixture({ contacts: [{ id: `${digits}@lid`, name: 'Private directory member', number: digits }] });
+  db.prepare('INSERT INTO contacts (id,account_id,wa_id,name,avatar) VALUES (?,?,?,?,?)').run('phone-directory', f.account.id, digits, 'Phone directory member', 'https://fixture.invalid/phone.jpg');
+  await service.refreshAccountDirectory(f.account.id);
+  const phone = db.prepare('SELECT * FROM contacts WHERE id = ?').get('phone-directory');
+  assert.equal(phone.name, 'Phone directory member');
+  const privacy = db.prepare('SELECT * FROM contacts WHERE account_id = ? AND wa_id = ?').get(f.account.id, `${digits}@lid`);
+  assert.equal(privacy?.name, 'Private directory member');
+  const privateConversation = service.ensureConversation(f.account.id, `${digits}@lid`);
+  assert.equal(privateConversation.contact_id, privacy.id);
+  assert.notEqual(privateConversation.contact_id, phone.id);
+});
+
+for (const mode of ['live', 'discover', 'refresh', 'dedupe']) {
+  test(`${mode} keeps an unresolved identity separate from a gateway global LID mapping`, async () => {
+    const jid = '123456789012350@lid';
+    const f = fixture({ chats: [{ id: jid, name: 'Private account member' }] });
+    if (mode === 'live') ingest(f, { waChatId: jid, text: 'Private incoming message' });
+    else if (mode === 'discover') await service.discoverAccountChats(f.account.id);
+    else {
+      const conv = service.ensureConversation(f.account.id, jid, 'Private account member');
+      if (mode === 'refresh') await service.refreshConversationContact(conv.id);
+      else await service.dedupeAccountConversations(f.account.id);
+    }
+    assert.ok(db.prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?').get(f.account.id, jid));
+    assert.equal(db.prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?').get(f.account.id, '15550009988@c.us'), undefined);
+  });
+}
+
+test('deleting a group removes its persisted participant roster', async () => {
+  const f = fixture({ participants: [{ id: '15554443333@c.us', name: 'Deleted group member' }] }, true);
+  await service.getConversationDetails(f.conv.id);
+  await settledGroup(f);
+  const key = `groupDetails:${f.account.id}:${f.conv.id}`;
+  assert.ok(service.getSetting(key, ''));
+  await service.deleteConversationChat(f.conv.id, { localOnly: true });
+  groups.splice(groups.indexOf(f), 1);
+  assert.equal(service.getSetting(key, ''), '');
+});
+
+for (const deleted of ['conversation', 'account']) {
+  for (const stage of ['holdGroup', 'holdDirectory', 'holdMemberPicture', 'holdGroupPicture']) {
+    test(`deleting a ${deleted} during ${stage} stops late group metadata writes`, async (t) => {
+      const hold = { started: deferred(), release: deferred() };
+      t.after(() => hold.release.resolve());
+      const f = fixture({ [stage]: hold, groupName: 'Late group metadata', participants: [{ id: '15554443334@c.us', name: 'Late member' }] }, true);
+      await service.getConversationDetails(f.conv.id);
+      await hold.started.promise;
+      if (deleted === 'account') service.deleteAccount(f.account.id);
+      else await service.deleteConversationChat(f.conv.id, { localOnly: true });
+      groups.splice(groups.indexOf(f), 1);
+      const contactsAfterDelete = db.prepare('SELECT * FROM contacts WHERE account_id = ? ORDER BY id').all(f.account.id);
+      const requestsAfterDelete = f.state.requests.length;
+      hold.release.resolve();
+      // Drain real reads through the same gateway queue before inspecting the late response.
+      const barrier = fixture({}, true);
+      await service.getConversationDetails(barrier.conv.id);
+      await settledGroup(barrier);
+      assert.equal(db.prepare('SELECT id FROM conversations WHERE id = ?').get(f.conv.id), undefined);
+      assert.equal(service.getSetting(`groupDetails:${f.account.id}:${f.conv.id}`, ''), '');
+      assert.deepEqual(db.prepare('SELECT * FROM contacts WHERE account_id = ? ORDER BY id').all(f.account.id), contactsAfterDelete);
+      assert.equal(f.state.requests.length, requestsAfterDelete, 'deleted group must not schedule more gateway reads');
+      await assert.rejects(() => service.getConversationDetails(f.conv.id), /会话不存在/);
+    });
+  }
+}
+
+test('saved participants are available immediately after a fresh cache load', async (t) => {
+  const hold = { started: deferred(), release: deferred() };
+  const f = fixture({ holdGroup: hold }, true);
+  t.after(() => hold.release.resolve());
+  service.setSetting(`groupDetails:${f.account.id}:${f.conv.id}`, JSON.stringify({ participants: [
+    { jid: '15556667777@c.us', waId: '15556667777', name: 'Saved member', number: '15556667777', avatar: 'https://fixture.invalid/saved.jpg' },
+  ] }));
+  const details = await service.getConversationDetails(f.conv.id);
+  assert.equal(details.participants[0].name, 'Saved member');
+  assert.equal(details.participants[0].avatar, 'https://fixture.invalid/saved.jpg');
+});

@@ -261,7 +261,9 @@ test('old webhook deliveries stay deleted and an unresolved LID with the same di
   const separate = service.ingest(account.id, { waChatId: privacy, text: 'Separate identity', waMessageId: 'privacy-after-delete', timestamp: 1700000000 }, { silent: true, translate: false });
   assert.ok(separate);
   assert.equal(service.listConversations(account.id).length, 1);
-  assert.equal(service.conversationDto(separate.conversationId).contact.waId, privacy.split('@')[0]);
+  const privateContact = service.conversationDto(separate.conversationId).contact;
+  assert.equal(privateContact.waId, privacy);
+  assert.notEqual(privateContact.id, conv.contact_id);
   assert.ok(db.prepare('SELECT 1 FROM deleted_conversations WHERE account_id = ? AND wa_chat_id = ?').get(account.id, jid));
 });
 

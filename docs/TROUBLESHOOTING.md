@@ -466,6 +466,34 @@ META-INF 元数据保留与上版相同的告警；根 APK 与构建相同，包
 未读取生产动态接口或日志，未向真实客户发送测试消息；`adb devices -l` 无设备，真机覆盖安装、原生通知直达及后台行为未实机验证。
 根 APK SHA-256：`FF257854F389C0E12A89D22D1D42C4FA394829F28F1EDEFD3DB3CE7896DFF8F1`。
 
+### v0.9.39（会话、重译、附件与群成员）
+
+59. **刷新发起顺序不能代替成功应用顺序**：打开会话的首次 HTTP 读取可能先发后回，期间 WS 或同步事件又发起刷新。
+    如果后一次读取失败，不能丢弃前一次成功结果。仅淘汰早于已成功应用响应的结果；消息读取有 20 秒超时和持续显示的重试入口。
+    并发成功响应中的旧 HTTP 对象也不能伪装成 WS 编辑，挡住更新的快照；同时保留请求期间真实 WS 消息、编辑、删除和待发送气泡。
+60. **重译要核对实际请求、原文和存储字段**：文字强制重译已支持 noCache，但语音旧逻辑会翻译 `[语音]` 并写入普通 translation 字段，界面显示的 transcript_translation 没变。
+    语音翻译现在读取 transcript，写 transcript_translation；没有转写原文时明确提示先转写。转写只做 ASR，原文改变时清除旧译文，相同原文保留译文。
+    文字与语音重译均忽略缓存、更新当前可见译文；模型返回同样结果时提示「已重新请求翻译，结果与上次相同」。
+61. **翻译缓存要包含有效模型配置**：旧键只有配置 ID、目标语言和原文，编辑同一配置的模型/提示词仍会命中旧缓存。
+    普通和流式翻译统一加入实际接口、模型、温度、展开后的提示词；不把密钥写入缓存键原文。
+62. **文件别名、嵌套结构和空正文必须走同一解析器**：Webhook 与三种历史同步共同识别 file/document、fileName、metadata 中的 documentMessage 及消息包装。
+    空正文媒体生成类型占位；重复投递补齐文件名、MIME 和旧类型。ZIP 等非音频扩展名优先于错误的 audio/ogg，保留普通正文的空格和换行。
+    修复 Webhook 外层字符串 ID 被空字符串兜底截断的问题；已撤回的附件不能被历史重投恢复。DTO 与网页继续兼容已存的 file 类型。
+63. **群资料先返回本地可用信息**：旧详情同步等待群接口、通讯录及逐成员 phone/LID/头像请求，叠加共享队列后首屏迟迟没有姓名头像。
+    缓存按账号和会话保存，首次立即返回已知发送者和持久资料；群 roster 返回后先发布，再补可选目录及头像，WS 事件和短轮询自动更新页面。
+    同一会话只运行一个后台刷新；批头像遗漏或 400 时补单头像，临时失败保留已有资料；删除会话/账号时清理群缓存并停止后续写回。
+64. **网关全局 LID 表不是本账号身份凭据**：群消息保留类型化发送者 JID，只从当前账号联系人中已记录的 LID 映射解析号码。
+    会话导入、去重和联系人刷新也移除全局映射依赖；未解析 LID 的同数字 number 不当作手机号。通讯录导入和会话创建均区分同数字手机号与 LID。
+    网页发送者和头像只按完整号码、类型化 JID 或已确认映射匹配，禁止用姓名和号码尾号；不同账号的同一个 LID 可保留各自资料。
+
+本版验证：98 项服务端回归、51 项浏览器回归全部通过。新增 8 项延迟请求测试覆盖群接口、通讯录、成员头像和群头像读取期间删除会话/账号，确认不恢复会话、不写回缓存或联系人、不继续安排网关读取。
+独立 HTTP 服务使用隔离 SQLite 和本地网关/模型，以默认 750ms 网关读取间隔验证鉴权、文字绕过缓存、语音转写/翻译、签名附件补齐和 ZIP 下载。
+本地 fixture 的群资料首次返回为 4ms；桌面和 390px 手机的译文、ZIP 查看器、切换会话后的文件类型与译文隐藏、群资料均通过，截图已检查，无页面脚本异常或横向溢出。
+APK 0.9.39 / code 88 离线构建成功；`apksigner verify` 退出 0、v1/v2 签名有效，证书 SHA-256 仍为 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`。
+META-INF 元数据保留与上版相同的告警；根 APK 与构建产物相同，包内 12 个网页文件与 `web/dist` SHA-256 一致。
+所有消息测试使用本地 fixture，未向真实客户发送测试消息；`adb devices -l` 无设备，真机覆盖安装、原生通知直达及后台行为未实机验证。
+根 APK SHA-256：`AE2380E52E9704DF8C2D7063C6A516871BF08E29DC1550ACE9F150369ADA0DA6`。
+
 ---
 
 ## 十、测试与验证方法
@@ -491,11 +519,12 @@ META-INF 元数据保留与上版相同的告警；根 APK 与构建相同，包
 5. **自动回归**（从仓库根目录运行，先分别构建 server / web）：
    ```powershell
    $env:OPENWA_READ_INTERVAL_MS='0'
-   node --test --test-timeout=20000 scripts/audit-regression.test.mjs scripts/history-avatar-regression.test.mjs scripts/sync-settings-regression.test.mjs
+    node --test --test-timeout=20000 scripts/audit-regression.test.mjs scripts/history-avatar-regression.test.mjs scripts/sync-settings-regression.test.mjs scripts/message-pipeline-regression.test.mjs
    $env:PUPPETEER_MODULE='C:\Users\x9981\AppData\Local\Temp\shots\node_modules\puppeteer-core'
    node --test --test-timeout=20000 scripts/ui-regression.test.mjs
    ```
-   服务端回归创建全新临时数据库；浏览器回归使用本地 API/WS fixture，无需运行 OpenWA。
+    服务端回归创建全新临时数据库；浏览器回归使用本地 API/WS fixture，无需运行 OpenWA。
+    `node scripts/chat-recovery-smoke.mjs` 使用独立 HTTP 服务和默认 750ms 网关读取间隔，验证文字/语音重译、签名附件、群资料及桌面/390px 手机交互，并将截图写入临时目录。
 6. **签名 Webhook 验证**：仅对独立测试服务运行 `scripts/verify-webhook.mjs`，设置 `VERIFY_BASE`、`VERIFY_KEY`、`VERIFY_SECRET`。
    脚本写入测试消息并模拟在线状态，不要把 VERIFY_BASE 指向生产实例。
 

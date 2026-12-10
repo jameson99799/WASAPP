@@ -288,7 +288,7 @@ export async function registerRoutes(app) {
     });
     app.get('/api/conversations/:id/details', async (req, reply) => {
         try {
-            return await getConversationDetails(req.params.id);
+            return await getConversationDetails(req.params.id, req.query?.refresh === '1');
         }
         catch (e) {
             return fail(reply, e);
@@ -296,8 +296,9 @@ export async function registerRoutes(app) {
     });
     app.post('/api/conversations/:id/refresh', async (req, reply) => {
         try {
-            await refreshConversationContact(req.params.id);
-            return await getConversationDetails(req.params.id);
+            if (!conversationDto(req.params.id)?.isGroup)
+                await refreshConversationContact(req.params.id);
+            return await getConversationDetails(req.params.id, true);
         }
         catch (e) {
             return fail(reply, e);
@@ -2161,7 +2162,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.38',
+        version: '0.9.39',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

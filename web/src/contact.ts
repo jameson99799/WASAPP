@@ -65,28 +65,27 @@ export function contactSubtitle(contact: Contact | null | undefined, isGroup = f
   return phone && phone !== title ? phone : '';
 }
 
+export function findParticipant(message: { senderId: string | null; senderPhone: string | null }, participants: GroupParticipant[]): GroupParticipant | null {
+  const raw = String(message.senderId ?? '').replace(/:\d+(?=@)/, '').replace(/@s\.whatsapp\.net$/i, '@c.us');
+  const digits = digitsOf(raw);
+  const privacy = /@lid$/i.test(raw) || (!raw.includes('@') && digits.length >= 14);
+  const explicitPhone = digitsOf(message.senderPhone);
+  const phone = explicitPhone && (!privacy || explicitPhone !== digits) ? explicitPhone : !privacy ? digits : '';
+  return participants.find((p) => {
+    if (privacy && ((p.lid && digitsOf(p.lid) === digits) || (p.lids ?? []).some((lid) => digitsOf(lid) === digits) || p.jid === `${digits}@lid` || p.waId === `${digits}@lid`)) return true;
+    if (!phone) return false;
+    if (p.number) return digitsOf(p.number) === phone;
+    return !p.lid && !/@lid$/i.test(p.jid || p.waId) && digitsOf(p.waId) === phone;
+  }) ?? null;
+}
+
 export function senderTitle(message: { senderName: string | null; senderId: string | null; senderPhone: string | null }, participants: GroupParticipant[]): string {
-  const ids = Array.from(
-    new Set([message.senderPhone, message.senderId].map((value) => digitsOf(value)).filter(Boolean)),
-  );
-  const hit = participants.find((p) =>
-    ids.some(
-      (id) =>
-        (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
-        (p.lid && digitsOf(p.lid) === id) ||
-        (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
-        (p.waId && digitsOf(p.waId) === id),
-    ),
-  );
+  const hit = findParticipant(message, participants);
   if (hit) {
     if (hit.name && !isNumericName(hit.name)) return hit.name;
     if (hit.pushName && !isNumericName(hit.pushName)) return `~${hit.pushName}`;
     if (hit.number) return formatPhone(hit.number);
     return hit.waId;
-  }
-  if (message.senderName && message.senderName !== '?') {
-    const byName = participants.find((p) => p.name === message.senderName || p.pushName === message.senderName);
-    if (byName) return byName.name || formatPhone(byName.number || '') || byName.waId;
   }
   if (message.senderPhone) return formatPhone(message.senderPhone);
   if (message.senderName && !isNumericName(message.senderName)) return message.senderName;
@@ -101,14 +100,7 @@ export function formatMentions(
 ): string {
   if (!text) return text;
   return text.replace(/@(\d{7,16})/g, (raw, digits: string) => {
-    const hit = participants.find(
-      (p) =>
-        (p.number && digitsOf(p.number).endsWith(digits.slice(-10))) ||
-        (p.lid && digitsOf(p.lid) === digits) ||
-        (p.lids ?? []).some((lid) => digitsOf(lid) === digits) ||
-        digitsOf(p.waId) === digits ||
-        (p.number && digitsOf(p.number) === digits),
-    );
+    const hit = findParticipant({ senderId: digits, senderPhone: null }, participants);
     if (hit) {
       const phone = hit.number || phoneMap[digits] || phoneMap[hit.lid ?? ''] || '';
       return `@${phone ? formatPhone(phone) : hit.name}`;

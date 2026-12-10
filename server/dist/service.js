@@ -3,7 +3,8 @@ import { providerFor } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
 import { broadcast } from './ws.js';
 import { config } from './config.js';
-import { recoverOpenwaMedia, lookupLidPhone, lookupLidsForPhone, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
+import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
+import { parseMessageContent } from './message-content.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 export function getSetting(key, fallback = '') {
@@ -110,8 +111,10 @@ export function deleteAccount(id) {
         }
         throw e;
     }
-    for (const conv of conversations)
+    for (const conv of conversations) {
         cancelDeletedSync(conv.id);
+        forgetGroupDetails(id, conv.id);
+    }
 }
 /**
  * Unlinks the WhatsApp device before the local rows go away. Deleting an
@@ -220,13 +223,18 @@ export function ensureConversation(accountId, waChatId, contactName, isGroup = f
         }
         return existing;
     }
-    const waId = waChatId.replace(/@.*$/, '');
+    const digits = waChatId.replace(/@.*$/, '');
+    const privacy = /@lid$/i.test(waChatId);
     // A directory sync can already have created this contact without a
     // conversation; reusing it avoids a UNIQUE(account_id, wa_id) violation
     // that used to drop the first inbound message.
-    const existingContact = db
-        .prepare('SELECT * FROM contacts WHERE account_id = ? AND wa_id = ?')
-        .get(accountId, waId);
+    const typedContact = db.prepare('SELECT * FROM contacts WHERE account_id = ? AND wa_id = ?')
+        .get(accountId, waChatId);
+    const legacyContact = db.prepare('SELECT * FROM contacts WHERE account_id = ? AND wa_id = ?')
+        .get(accountId, digits);
+    const legacyPrivacy = legacyContact && (legacyContact.lid === digits || Boolean(db.prepare('SELECT 1 FROM conversations WHERE contact_id = ? AND wa_chat_id = ?').get(legacyContact.id, `${digits}@lid`)));
+    const existingContact = typedContact || (legacyContact && (privacy ? legacyPrivacy : !legacyPrivacy) ? legacyContact : undefined);
+    const waId = existingContact?.wa_id || (legacyContact ? waChatId : digits);
     let contactId;
     if (existingContact) {
         contactId = existingContact.id;
@@ -236,7 +244,7 @@ export function ensureConversation(accountId, waChatId, contactName, isGroup = f
     }
     else {
         contactId = uid('ct');
-        db.prepare('INSERT OR IGNORE INTO contacts (id, account_id, wa_id, name, language, avatar) VALUES (?,?,?,?,?,NULL)').run(contactId, accountId, waId, contactName || waId, 'en');
+        db.prepare('INSERT OR IGNORE INTO contacts (id, account_id, wa_id, name, language, avatar, lid) VALUES (?,?,?,?,?,NULL,?)').run(contactId, accountId, waId, contactName || waId, 'en', privacy ? digits : null);
         const stored = db
             .prepare('SELECT id FROM contacts WHERE account_id = ? AND wa_id = ?')
             .get(accountId, waId);
@@ -383,6 +391,8 @@ function looksLikeAudioMedia(filename, mimetype, caption) {
     return true;
 }
 function normalizedMediaType(type, filename, mimetype, caption) {
+    if (['file', 'documentmessage'].includes(type.toLowerCase()) || (type === 'text' && /^\[(文件|file|document)\]$/i.test(String(caption ?? '').trim())))
+        return 'document';
     if (!isAudioType(type))
         return type;
     return looksLikeAudioMedia(filename, mimetype, caption) ? type : 'document';
@@ -448,10 +458,9 @@ export function listMessages(conversationId, limit = 2000) {
         .filter(Boolean)
         .slice(0, 120);
     const storedSenders = sessionId && missing.length > 0 ? lookupStoredSenders(sessionId, missing) : new Map();
-    // History rows often carry only a LID as sender_id/sender_phone. Resolve those to real
-    // phone numbers here so the chat can match senders against the group participant list.
+    // Only the selected account's recorded mapping can resolve a group LID.
     const mapped = new Map();
-    const updateSender = db.prepare("UPDATE messages SET sender_id = COALESCE(sender_id, ?), sender_name = CASE WHEN sender_name IS NULL OR sender_name = '?' THEN ? ELSE sender_name END WHERE id = ?");
+    const updateSender = db.prepare("UPDATE messages SET sender_id = ?, sender_name = CASE WHEN sender_name IS NULL OR sender_name = '?' THEN ? ELSE sender_name END WHERE id = ?");
     // A GET used to write back the repaired sender name inline, which put write
     // locks on the read path. Queue them and flush after the response is built.
     const repairs = [];
@@ -463,8 +472,8 @@ export function listMessages(conversationId, limit = 2000) {
         if (stored) {
             const participant = String(stored.participant ?? '');
             const participantDigits = participant.replace(/@.*$/, '').replace(/\D/g, '');
-            if (!senderId && participantDigits)
-                senderId = participantDigits;
+            if (participantDigits && (!senderId || (!senderId.includes('@') && senderId === participantDigits)))
+                senderId = memberJid(participant);
             if (!senderName && stored.pushName)
                 senderName = stored.pushName;
             if (!senderPhone && participantDigits && !/@lid$/i.test(participant)) {
@@ -474,11 +483,11 @@ export function listMessages(conversationId, limit = 2000) {
                 repairs.push([senderId ?? null, senderName ?? null, row.id]);
             }
         }
-        const raw = String(senderPhone ?? senderId ?? '').replace(/\D/g, '');
-        if (raw) {
-            if (!mapped.has(raw))
-                mapped.set(raw, lookupLidPhone(raw));
-            senderPhone = mapped.get(raw) ?? senderPhone ?? null;
+        if (conv?.is_group && (senderId || senderPhone)) {
+            const key = `${senderId ?? ''}|${senderPhone ?? ''}`;
+            if (!mapped.has(key))
+                mapped.set(key, localGroupParticipant(conv.account_id, { id: senderId || senderPhone, number: senderPhone }).number);
+            senderPhone = mapped.get(key) ?? null;
         }
         if (senderId === row.sender_id && senderPhone === row.sender_phone && senderName === row.sender_name) {
             return messageDto(row);
@@ -511,6 +520,18 @@ function scheduleAutoSync(conversationId) {
             .finally(() => autoSyncing.delete(conversationId));
     }, 1500);
 }
+function accountLidPhone(accountId, lid) {
+    const digits = String(lid ?? '').split('@')[0].replace(/\D/g, '');
+    if (!digits)
+        return null;
+    const rows = getDb().prepare('SELECT wa_id FROM contacts WHERE account_id = ? AND lid = ?').all(accountId, digits);
+    for (const row of rows) {
+        const phone = /@lid$/i.test(row.wa_id) ? '' : phoneDigits(row.wa_id);
+        if (phone && phone !== digits)
+            return phone;
+    }
+    return null;
+}
 function canonicalChatId(accountId, input) {
     let id = String(input ?? '').trim();
     if (!id)
@@ -521,21 +542,10 @@ function canonicalChatId(accountId, input) {
     const digits = id.replace(/@.*$/, '').replace(/\D/g, '');
     if (!digits)
         return id;
-    if (/@lid$/i.test(id) || digits.length >= 14) {
-        const phone = lookupLidPhone(digits);
+    if (/@lid$/i.test(id) || (!id.includes('@') && digits.length >= 14)) {
+        const phone = accountLidPhone(accountId, digits);
         if (phone)
             return `${phone}@c.us`;
-        try {
-            const known = getDb()
-                .prepare('SELECT wa_id FROM contacts WHERE account_id = ? AND lid = ? LIMIT 1')
-                .get(accountId, digits);
-            const knownDigits = String(known?.wa_id ?? '').replace(/\D/g, '');
-            if (knownDigits && knownDigits.length < 14)
-                return `${knownDigits}@c.us`;
-        }
-        catch {
-            /* ignore */
-        }
     }
     return id;
 }
@@ -575,11 +585,7 @@ function isTranslatable(text, type) {
 }
 /** OpenWA sometimes tags generic files as voice notes; trust filename/caption/MIME. */
 function normalizedEventType(event) {
-    let type = event.type ?? 'text';
-    if (isAudioType(type) && (event.filename || event.mimetype || event.text)) {
-        if (!looksLikeAudioMedia(event.filename, event.mimetype, event.text))
-            type = 'document';
-    }
+    let type = normalizedMediaType(event.type ?? 'text', event.filename, event.mimetype, event.text);
     if (type === 'text' && /BEGIN:VCARD/i.test(String(event.text ?? '')))
         type = 'contact';
     return type;
@@ -604,6 +610,8 @@ export function ingest(accountId, event, opts = {}) {
                 broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
                 return null;
             }
+            if (dup.type === 'revoked')
+                return null;
             // Repair timestamps imported by older builds (they used "now" instead of the message time).
             // Use the normalized value — a seconds-based timestamp would look infinitely
             // distant and would otherwise corrupt created_at back to the epoch.
@@ -619,10 +627,12 @@ export function ingest(accountId, event, opts = {}) {
                     broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
                 }
             }
-            // A re-delivery can correct a row that an older parse stored as audio.
+            // A re-delivery repairs old placeholder rows as well as mislabelled audio.
             const incomingType = normalizedEventType(event);
-            if ((incomingType === 'document' || incomingType === 'contact') && dup.type !== incomingType) {
-                db.prepare('UPDATE messages SET type = ?, text = ? WHERE id = ?').run(incomingType, event.text, dup.id);
+            if (event.filename || event.mimetype || ((incomingType === 'document' || incomingType === 'contact') && dup.type !== incomingType)) {
+                db.prepare(`UPDATE messages SET type = ?, text = CASE WHEN text LIKE '[%]' AND ? != '' THEN ? ELSE text END,
+          filename = COALESCE(NULLIF(?, ''), filename), mimetype = COALESCE(NULLIF(?, ''), mimetype) WHERE id = ?`)
+                    .run(incomingType, event.text, event.text, event.filename ?? null, event.mimetype ?? null, dup.id);
                 const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(dup.id);
                 broadcast({ type: 'message.updated', conversationId: dup.conversation_id, message: messageDto(updated) });
             }
@@ -713,10 +723,19 @@ function toMillis(value) {
         return undefined;
     return n < 1e12 ? n * 1000 : n;
 }
-function extractMessageText(m) {
-    const candidates = [m?.body, m?.text, m?.text?.body, m?.caption, m?.content?.text];
-    const found = candidates.find((v) => typeof v === 'string' && v.trim().length > 0);
-    return found ? String(found) : '';
+function storedMessageEvent(m, waChatId, isGroup) {
+    return {
+        ...parseMessageContent(m), waChatId, isGroup,
+        fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
+        timestamp: messageTimeMs(m),
+        waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
+        senderName: m?.pushName ?? m?.chatName ?? undefined,
+        senderId: m?.author ?? m?.participant ?? m?.key?.participant ?? undefined,
+        senderPhone: m?.senderPhone ?? undefined,
+        mentions: Array.isArray(m?.mentionedIds) ? m.mentionedIds.map(String) : undefined,
+        revoked: Boolean(m?.revoked ?? m?.isRevoked),
+        forwarded: Boolean(m?.isForwarded ?? Number(m?.forwardingScore ?? 0) > 0),
+    };
 }
 function messageTimeMs(m) {
     return (toMillis(m?.timestamp) ??
@@ -980,11 +999,8 @@ export async function discoverAccountChats(accountId, limit = 500) {
             continue;
         const isGroup = Boolean(chat?.isGroup ?? /@g\.us$/i.test(rawId));
         let waChatId = normalizeChatId(rawId);
-        if (!isGroup) {
-            const phone = lookupLidPhone(waChatId.replace(/@.*$/, ''));
-            if (phone)
-                waChatId = `${phone}@c.us`;
-        }
+        if (!isGroup)
+            waChatId = canonicalChatId(accountId, waChatId);
         const rawName = String(chat?.name ?? chat?.formattedTitle ?? chat?.contact?.name ?? chat?.pushName ?? '').trim();
         const name = rawName || waChatId.replace(/@.*$/, '');
         if (historyDeletion(accountId, waChatId))
@@ -1250,24 +1266,10 @@ async function runFullConversationSync(conv, job) {
                 seen.add(key);
                 fresh += 1;
             }
-            const text = extractMessageText(m) || placeholderForType(m?.type);
-            if (!text)
+            const event = storedMessageEvent(m, conv.wa_chat_id, Boolean(conv.is_group));
+            if (!event.text)
                 continue;
-            const result = ingest(conv.account_id, {
-                waChatId: conv.wa_chat_id,
-                text,
-                type: String(m?.type ?? 'text'),
-                fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
-                timestamp: messageTimeMs(m),
-                waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
-                isGroup: Boolean(conv.is_group),
-                senderName: m?.chatName ?? undefined,
-                senderId: m?.author ?? undefined,
-                filename: m?.filename ? String(m.filename) : undefined,
-                mimetype: m?.mimetype ? String(m.mimetype) : undefined,
-                revoked: Boolean(m?.revoked ?? m?.isRevoked),
-                forwarded: Boolean(m?.isForwarded ?? Number(m?.forwardingScore ?? 0) > 0),
-            }, { silent: true, translate: false, history: true });
+            const result = ingest(conv.account_id, event, { silent: true, translate: false, history: true });
             if (result)
                 job.inserted += 1;
         }
@@ -1979,6 +1981,7 @@ export async function deleteConversationChat(conversationId, opts = {}) {
         throw e;
     }
     cancelDeletedSync(conversationId);
+    forgetGroupDetails(conv.account_id, conversationId);
     broadcast({ type: 'conversation.deleted', accountId: conv.account_id, conversationId });
     return { ok: true };
 }
@@ -3484,13 +3487,14 @@ export async function dedupeAccountConversations(accountId) {
     for (const row of rows) {
         try {
             const chatDigits = phoneDigits(row.wa_chat_id);
-            const lid = row.contact_lid || (/@lid$/i.test(row.wa_chat_id) ? chatDigits : '');
-            let phone = lookupLidPhone(lid) || lookupLidPhone(chatDigits) || '';
+            const privacy = /@lid$/i.test(row.wa_chat_id);
+            const lid = row.contact_lid || (privacy ? chatDigits : '');
+            let phone = privacy ? accountLidPhone(accountId, lid) || '' : chatDigits;
             if (!phone && /@lid$/i.test(row.wa_chat_id)) {
                 phone = (await provider.getContactPhone?.(pa, row.wa_chat_id)) ?? '';
+                if (phoneDigits(phone) === chatDigits)
+                    phone = '';
             }
-            if (!phone && !/@lid$/i.test(row.wa_chat_id) && chatDigits.length < 14)
-                phone = chatDigits;
             // ensureConversation stores the raw LID digits in wa_id until resolved.
             // Those digits are not evidence of a phone number.
             const contactPhone = phoneDigits(row.contact_wa);
@@ -3557,7 +3561,7 @@ export async function refreshConversationContact(conversationId) {
                 const all = await listWaContacts(pa, sessionId, 1000);
                 info = all.find((c) => String(c?.id ?? '') === convChatId ||
                     normalizeChatId(String(c?.id ?? '')) === convChatId ||
-                    (digits && String(c?.number ?? '') === digits));
+                    (!/@lid$/i.test(convChatId) && digits && !/@lid$/i.test(String(c?.id ?? '')) && String(c?.number ?? '') === digits));
             }
             catch {
                 /* ignore */
@@ -3565,18 +3569,19 @@ export async function refreshConversationContact(conversationId) {
         }
         const chatDigits = phoneDigits(conv.wa_chat_id);
         const lidHint = /@lid$/i.test(conv.wa_chat_id) ? chatDigits : contact?.lid ?? '';
-        const mappedPhone = lookupLidPhone(lidHint) || lookupLidPhone(chatDigits);
-        let phone = /@lid$/i.test(conv.wa_chat_id) ? '' : phoneDigits(info?.number);
+        const mappedPhone = /@lid$/i.test(conv.wa_chat_id) ? accountLidPhone(conv.account_id, lidHint) : null;
+        const infoPhone = phoneDigits(info?.number);
+        let phone = /@lid$/i.test(conv.wa_chat_id) && infoPhone === chatDigits ? '' : infoPhone;
         phone = mappedPhone || phone;
         if (!phone && /@lid$/i.test(conv.wa_chat_id)) {
             phone = (await provider.getContactPhone?.(pa, conv.wa_chat_id)) ?? '';
+            if (phoneDigits(phone) === chatDigits)
+                phone = '';
         }
         if (!phone && !/@lid$/i.test(conv.wa_chat_id)) {
-            // A 14+ digit "phone" is almost always a privacy LID; without a mapping, show the
-            // push name instead of inventing a country code for it.
-            phone = chatDigits.length >= 14 ? '' : chatDigits;
+            phone = chatDigits;
         }
-        if (!phone && chatDigits.length >= 14) {
+        if (!phone && /@lid$/i.test(conv.wa_chat_id)) {
             db.prepare('UPDATE contacts SET lid = COALESCE(lid, ?) WHERE id = ?').run(chatDigits, conv.contact_id);
         }
         if (mappedPhone && lidHint) {
@@ -3637,7 +3642,117 @@ export async function refreshConversationContact(conversationId) {
     return dto;
 }
 /** Group members with avatars/phone numbers (WhatsApp Web-style contact panel). */
-export async function getConversationDetails(conversationId) {
+const groupDetailsCache = new Map();
+function forgetGroupDetails(accountId, conversationId) {
+    const key = `groupDetails:${accountId}:${conversationId}`;
+    groupDetailsCache.delete(key);
+    getDb().prepare('DELETE FROM settings WHERE key = ?').run(key);
+}
+function memberJid(value) {
+    const raw = typeof value === 'string' ? value : value?._serialized ?? value?.id?._serialized ?? value?.id ?? '';
+    const id = String(raw).replace(/:\d+(?=@)/, '').replace(/@s\.whatsapp\.net$/i, '@c.us');
+    return id.includes('@') ? id : id ? `${id}@${id.length >= 14 ? 'lid' : 'c.us'}` : '';
+}
+function localGroupParticipant(accountId, raw) {
+    const jid = memberJid(raw.id ?? raw.waId);
+    const digits = jid.split('@')[0];
+    const lid = /@lid$/i.test(jid) ? digits : '';
+    const explicitPhone = phoneDigits(raw.number);
+    const confirmedPhone = explicitPhone && (!lid || explicitPhone !== digits) ? explicitPhone : '';
+    const contacts = getDb().prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id IN (?, ?, ?) OR lid = ?)')
+        .all(accountId, jid, lid ? '' : digits, confirmedPhone || '__no_phone__', lid || '__no_lid__');
+    const existing = contacts.find((c) => lid
+        ? c.lid === lid || c.wa_id === jid || (confirmedPhone && c.wa_id === confirmedPhone && c.lid !== confirmedPhone)
+        : !(c.lid === digits && c.wa_id === digits)) ?? null;
+    const phone = lid
+        ? (explicitPhone && explicitPhone !== digits ? explicitPhone : existing && existing.wa_id !== digits && !existing.wa_id.includes('@lid') ? phoneDigits(existing.wa_id) : '')
+        : explicitPhone || digits;
+    const name = [raw.name, raw.pushName, existing?.name, existing?.push_name].map((s) => String(s ?? '').trim()).find((s) => s && s !== '?' && !/^[+\d\s()@.\-]+$/.test(s));
+    return {
+        id: existing?.id ?? jid, jid, waId: phone || jid,
+        lid: lid || existing?.lid || null,
+        lids: Array.from(new Set([lid, existing?.lid, ...(raw.lids ?? [])].filter(Boolean))),
+        name: name || phone || '群成员', pushName: raw.pushName || existing?.push_name || null,
+        number: phone || null, avatar: raw.avatar || raw.profilePicUrl || existing?.avatar || null,
+        isAdmin: Boolean(raw.isAdmin), isSuperAdmin: Boolean(raw.isSuperAdmin), isMe: Boolean(raw.isMe),
+    };
+}
+function localGroupDetails(conv, previous) {
+    const db = getDb();
+    const participants = new Map();
+    for (const p of previous?.participants ?? []) {
+        const mapped = localGroupParticipant(conv.account_id, { ...p, id: p.jid || (p.lid && !p.number ? `${p.lid}@lid` : p.waId) });
+        participants.set(mapped.jid, mapped);
+    }
+    const senders = db.prepare('SELECT sender_id, sender_name, sender_phone FROM messages WHERE conversation_id = ? AND sender_id IS NOT NULL ORDER BY created_at DESC LIMIT 1000')
+        .all(conv.id);
+    for (const row of senders) {
+        const jid = memberJid(row.sender_id);
+        if (!participants.has(jid))
+            participants.set(jid, localGroupParticipant(conv.account_id, { id: jid, pushName: row.sender_name, number: row.sender_phone }));
+    }
+    const contact = conversationDto(conv.id)?.contact ?? null;
+    const senderAvatars = {};
+    const senderPhones = {};
+    for (const p of participants.values()) {
+        // Keep typed keys; a private ID is never a same-digit phone alias.
+        if (p.avatar)
+            senderAvatars[p.jid] = p.avatar;
+        if (p.number)
+            senderPhones[p.jid] = p.number;
+    }
+    const counts = db.prepare("SELECT SUM(starred = 1) AS starred, SUM(type IN ('image','video')) AS media FROM messages WHERE conversation_id = ?").get(conv.id);
+    return {
+        isGroup: true, contact, group: previous?.group ?? { id: conv.wa_chat_id, name: contact?.name ?? '', description: contact?.about ?? '', picture: contact?.avatar ?? null },
+        participants: [...participants.values()], senderAvatars, senderPhones,
+        starredCount: counts.starred || 0, mediaCount: counts.media || 0,
+    };
+}
+/** Returns local group data immediately; shared gateway reads enrich it later. */
+export async function getConversationDetails(conversationId, force = false) {
+    const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
+    if (!conv)
+        throw new Error('会话不存在');
+    if (!conv.is_group)
+        return refreshConversationDetails(conversationId);
+    const key = `groupDetails:${conv.account_id}:${conv.id}`;
+    let state = groupDetailsCache.get(key);
+    if (!state) {
+        let saved;
+        try {
+            saved = JSON.parse(getSetting(key, '{}'));
+        }
+        catch { /* no saved roster */ }
+        state = { details: localGroupDetails(conv, saved), at: 0, refreshing: false, error: '' };
+        groupDetailsCache.set(key, state);
+        if (groupDetailsCache.size > 200) {
+            for (const [oldKey, old] of groupDetailsCache)
+                if (!old.refreshing && oldKey !== key) {
+                    groupDetailsCache.delete(oldKey);
+                    break;
+                }
+        }
+    }
+    if (!state.refreshing && (force || Date.now() - state.at > (state.error ? 30_000 : 300_000))) {
+        state.refreshing = true;
+        state.error = '';
+        const current = state;
+        void refreshConversationDetails(conversationId).then((details) => {
+            if (!getDb().prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId))
+                return;
+            current.details = details;
+            setSetting(key, JSON.stringify(details));
+        }).catch((e) => { current.error = e.message || '群成员资料读取失败'; }).finally(() => {
+            current.refreshing = false;
+            current.at = Date.now();
+            if (getDb().prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId))
+                broadcast({ type: 'conversation.details', conversationId });
+        });
+    }
+    state.details = localGroupDetails(conv, state.details);
+    return { ...state.details, refreshing: state.refreshing, error: state.error || null };
+}
+async function refreshConversationDetails(conversationId) {
     const db = getDb();
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
     if (!conv)
@@ -3645,7 +3760,7 @@ export async function getConversationDetails(conversationId) {
     const account = accountRow(conv.account_id);
     if (!account)
         throw new Error('账号不存在');
-    const refreshed = await refreshConversationContact(conversationId).catch(() => null);
+    const refreshed = conv.is_group ? null : await refreshConversationContact(conversationId).catch(() => null);
     const resolvedId = refreshed?.id ?? conversationId;
     const fresh = db.prepare('SELECT * FROM conversations WHERE id = ?').get(resolvedId) ?? conv;
     const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(fresh.contact_id);
@@ -3664,13 +3779,39 @@ export async function getConversationDetails(conversationId) {
     const pa = toProviderAccount(account);
     const provider = await providerFor(pa);
     const sessionId = String(pa.config.sessionId ?? '');
-    let info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
-    for (let attempt = 0; !info && attempt < 3; attempt += 1) {
-        await delay(900);
-        info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
+    const assertGroupExists = () => {
+        if (!db.prepare('SELECT 1 FROM conversations WHERE id = ? AND account_id = ?').get(fresh.id, fresh.account_id))
+            throw new Error('会话已删除');
+    };
+    const info = await provider.getGroupInfo?.(pa, fresh.wa_chat_id);
+    assertGroupExists();
+    if (!info)
+        throw new Error('群成员资料暂时不可用，请重试');
+    const rawParticipants = (Array.isArray(info?.participants) ? info.participants : []).map((p) => typeof p === 'string' ? { id: p } : { ...p, id: memberJid(p.id) });
+    const state = groupDetailsCache.get(`groupDetails:${fresh.account_id}:${fresh.id}`);
+    const publishMembers = () => {
+        assertGroupExists();
+        if (!state)
+            return;
+        state.details = localGroupDetails(fresh, { ...state.details, participants: rawParticipants.map((p) => localGroupParticipant(fresh.account_id, p)) });
+        broadcast({ type: 'conversation.details', conversationId: fresh.id });
+    };
+    publishMembers();
+    const { getProfilePictures, getProfilePicture, listContacts } = await import('./providers/openwa.js');
+    // One directory read replaces the old per-member phone/LID query chain.
+    const directory = await listContacts(pa, sessionId, 1000).catch(() => []);
+    assertGroupExists();
+    for (const p of rawParticipants) {
+        const found = directory.find((c) => memberJid(c.id) === memberJid(p.id));
+        if (found) {
+            p.name ||= found.name;
+            p.pushName ||= found.pushName;
+            if (!/@lid$/i.test(p.id) || String(found.number) !== String(p.id).split('@')[0])
+                p.number ||= found.number;
+            p.avatar ||= found.profilePicUrl;
+        }
     }
-    const rawParticipants = Array.isArray(info?.participants) ? info.participants : [];
-    const { getProfilePictures } = await import('./providers/openwa.js');
+    publishMembers();
     const senderRows = db
         .prepare('SELECT id, wa_message_id, sender_id, sender_name, text, mentions_json FROM messages WHERE conversation_id = ?')
         .all(resolvedId);
@@ -3687,7 +3828,7 @@ export async function getConversationDetails(conversationId) {
             const stored = recovered.get(row.wa_message_id);
             if (!stored)
                 continue;
-            const participantDigits = String(stored.participant ?? '').replace(/@.*$/, '').replace(/\D/g, '');
+            const participantDigits = memberJid(stored.participant);
             if (participantDigits)
                 senderIds.add(participantDigits);
             try {
@@ -3698,52 +3839,52 @@ export async function getConversationDetails(conversationId) {
             }
         }
     }
-    const ids = [...new Set([...rawParticipants.map((p) => String(p.id ?? '')), ...senderIds])].filter(Boolean);
+    const ids = [...new Set([...rawParticipants.map((p) => memberJid(p.id)), ...[...senderIds].map(memberJid)])].filter(Boolean);
     let pics = {};
     try {
         for (let i = 0; i < ids.length; i += 50) {
             const chunk = ids.slice(i, i + 50);
             const result = await getProfilePictures(pa, sessionId, chunk);
+            assertGroupExists();
             Object.assign(pics, result);
+            for (const id of chunk) {
+                const member = rawParticipants.find((p) => memberJid(p.id) === id);
+                const known = member ? localGroupParticipant(fresh.account_id, member).avatar : null;
+                if (!pics[id] && !known)
+                    pics[id] = await getProfilePicture(pa, sessionId, id).catch(() => null);
+                assertGroupExists();
+                if (member && pics[id]) {
+                    member.avatar = pics[id];
+                    publishMembers();
+                }
+            }
         }
     }
     catch {
         /* best effort */
     }
+    assertGroupExists();
     const participants = [];
     for (const p of rawParticipants) {
-        const rawId = String(p.id ?? '');
-        let phone = /@lid$/i.test(rawId) ? '' : phoneDigits(p.number);
+        const rawId = memberJid(p.id);
+        if (!rawId)
+            continue;
+        const local = localGroupParticipant(fresh.account_id, p);
+        const phone = local.number || '';
         const lidDigits = /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : '';
-        if (!phone && lidDigits) {
-            const known = db
-                .prepare('SELECT wa_id FROM contacts WHERE account_id = ? AND lid = ? LIMIT 1')
-                .get(fresh.account_id, lidDigits);
-            phone = phoneDigits(known?.wa_id) || lookupLidPhone(lidDigits) || '';
-        }
-        if (!phone && lidDigits) {
-            phone = (await provider.getContactPhone?.(pa, rawId)) ?? '';
-        }
-        if (!phone && !/@lid$/i.test(rawId))
-            phone = phoneDigits(rawId);
-        const phoneLids = phone ? lookupLidsForPhone(phone) : [];
-        if (phone && phoneLids.length === 0) {
-            const lid = await provider.getContactLid?.(pa, phone);
-            if (lid)
-                phoneLids.push(lid);
-        }
-        const waId = phone || rawId.replace(/@.*$/, '');
+        const phoneLids = local.lids;
+        const waId = phone || rawId;
         const pushName = String(p.pushName ?? p.notify ?? '').trim();
         let existing = db
-            .prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id = ? OR lid = ?) LIMIT 1')
-            .get(fresh.account_id, waId, rawId.replace(/@.*$/, ''));
+            .prepare('SELECT * FROM contacts WHERE account_id = ? AND id = ? LIMIT 1')
+            .get(fresh.account_id, local.id);
         const rawName = String(p.name ?? '').trim();
         const rawPush = String(pushName ?? '').trim();
         const name = (rawName && !/^[+\d\s()-]+$/.test(rawName) ? rawName : '') ||
             (rawPush && !/^[+\d\s()-]+$/.test(rawPush) ? rawPush : '') ||
             String(existing?.name ?? '').trim() ||
             waId;
-        const avatar = pics[rawId] ?? existing?.avatar ?? null;
+        const avatar = pics[rawId] || local.avatar || existing?.avatar || null;
         if (existing) {
             db.prepare(`UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
            push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(?, avatar),
@@ -3756,6 +3897,7 @@ export async function getConversationDetails(conversationId) {
         }
         participants.push({
             id: existing.id,
+            jid: rawId,
             waId,
             lid: lidDigits || existing.lid || phoneLids[0] || null,
             lids: Array.from(new Set([...(lidDigits ? [lidDigits] : []), ...(existing.lid ? [existing.lid] : []), ...phoneLids])),
@@ -3769,6 +3911,7 @@ export async function getConversationDetails(conversationId) {
         });
     }
     const groupPicture = await provider.getGroupPicture?.(pa, fresh.wa_chat_id);
+    assertGroupExists();
     if (groupPicture)
         db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(groupPicture, fresh.contact_id);
     if (info?.name)
@@ -3778,24 +3921,19 @@ export async function getConversationDetails(conversationId) {
     const senderAvatars = {};
     const senderPhones = {};
     const rememberSender = (raw, avatar, phone) => {
-        const digits = String(raw ?? '').replace(/\D/g, '');
-        if (avatar) {
-            senderAvatars[raw] = avatar;
-            if (digits)
-                senderAvatars[digits] = avatar;
-        }
-        if (phone) {
-            senderPhones[raw] = phone;
-            if (digits)
-                senderPhones[digits] = phone;
-        }
+        const jid = memberJid(raw);
+        if (avatar)
+            senderAvatars[jid] = avatar;
+        if (phone)
+            senderPhones[jid] = phone;
     };
     for (const p of participants)
-        rememberSender(p.waId, p.avatar, p.number);
+        rememberSender(p.jid, p.avatar, p.number);
     for (const id of senderIds) {
-        const digits = String(id).replace(/\D/g, '');
-        const avatar = pics[id] ?? pics[`${digits}@lid`] ?? pics[`${digits}@c.us`] ?? null;
-        rememberSender(id, avatar, lookupLidPhone(digits));
+        const jid = memberJid(id);
+        const avatar = pics[jid] ?? null;
+        const member = participants.find((p) => p.jid === jid);
+        rememberSender(jid, avatar, member?.number ?? null);
     }
     // Mentioned people may never have spoken in this group; resolve their LID from message text.
     const mentionDigits = new Set();
@@ -3819,7 +3957,8 @@ export async function getConversationDetails(conversationId) {
         }
     }
     for (const digits of mentionDigits) {
-        const phone = lookupLidPhone(digits) || (digits.length < 14 ? digits : null);
+        const member = participants.find((p) => p.lid === digits || p.number === digits);
+        const phone = member?.number || null;
         if (phone)
             rememberSender(digits, senderAvatars[digits] ?? null, phone);
     }
@@ -3861,13 +4000,14 @@ export async function refreshAccountDirectory(accountId) {
         const waContacts = await listWaContacts(pa, sessionId, 1000);
         for (const c of waContacts) {
             const number = String(c?.number ?? '').replace(/\D/g, '');
-            const waRaw = String(c?.id ?? '');
-            const waId = number || waRaw.replace(/@.*$/, '');
-            if (!waId)
+            const waRaw = memberJid(c?.id || (number ? `${number}@c.us` : ''));
+            if (!waRaw)
                 continue;
+            const member = localGroupParticipant(accountId, { ...c, id: waRaw });
+            const waId = member.number || waRaw;
             const existing = db
-                .prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id = ? OR lid = ?) LIMIT 1')
-                .get(accountId, waId, /@lid$/i.test(waRaw) ? waRaw.replace(/@.*$/, '') : '');
+                .prepare('SELECT * FROM contacts WHERE account_id = ? AND id = ? LIMIT 1')
+                .get(accountId, member.id);
             const savedName = String(c?.name ?? '').trim();
             const pushName = String(c?.pushName ?? '').trim();
             const avatar = String(c?.profilePicUrl ?? '').trim();
@@ -4016,7 +4156,7 @@ export async function getMessageReceipts(messageId) {
     };
 }
 const transcribing = new Set();
-/** Voice message → transcript (+ translated transcript). */
+/** Voice message → transcript. Translation is a separate, retryable operation. */
 export async function transcribeMessage(messageId) {
     if (transcribing.has(messageId))
         throw new Error('该语音正在转写中');
@@ -4026,6 +4166,8 @@ export async function transcribeMessage(messageId) {
         const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
         if (!m)
             throw new Error('消息不存在');
+        if (!isAudioType(normalizedMediaType(m.type, m.filename, m.mimetype, m.text)))
+            throw new Error('这条消息不是语音');
         if (!m.wa_message_id)
             throw new Error('这条消息缺少 WhatsApp ID');
         const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id);
@@ -4040,15 +4182,8 @@ export async function transcribeMessage(messageId) {
             configId: getSetting('asr_config_id', '') || undefined,
             model: getSetting('asr_model', 'whisper-1'),
         });
-        db.prepare('UPDATE messages SET transcript = ? WHERE id = ?').run(result.text, messageId);
-        const target = conv.target_lang || getSetting('default_lang', 'zh');
-        try {
-            const translated = await translateText({ text: result.text, target });
-            db.prepare('UPDATE messages SET transcript_translation = ?, translated_lang = ? WHERE id = ?').run(translated.text, translated.target, messageId);
-        }
-        catch {
-            /* transcription is still useful without a translation */
-        }
+        db.prepare('UPDATE messages SET transcript = ?, transcript_translation = CASE WHEN transcript = ? THEN transcript_translation ELSE NULL END WHERE id = ?')
+            .run(result.text, result.text, messageId);
         const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
         broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
         return messageDto(updated);
@@ -4127,26 +4262,13 @@ export async function syncAccountHistory(accountId, opts = {}) {
             if (!db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conv.id))
                 continue;
             for (const m of rows) {
-                const text = extractMessageText(m);
-                if (!text)
+                const event = storedMessageEvent(m, waChatId, Boolean(chat?.isGroup ?? /@g\.us$/i.test(waChatId)));
+                if (!event.text)
                     continue;
                 const ts = messageTimeMs(m);
                 if (ts && ts > maxAt)
                     maxAt = ts;
-                const result = ingest(accountId, {
-                    waChatId,
-                    contactName: name,
-                    text,
-                    fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
-                    timestamp: ts,
-                    waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
-                    isGroup: Boolean(chat?.isGroup ?? /@g\.us$/i.test(waChatId)),
-                    senderName: m?.chatName ?? undefined,
-                    senderId: m?.author ?? undefined,
-                    filename: m?.filename ? String(m.filename) : undefined,
-                    mimetype: m?.mimetype ? String(m.mimetype) : undefined,
-                    revoked: Boolean(m?.revoked ?? m?.isRevoked),
-                }, { silent: true, translate: false, history: true });
+                const result = ingest(accountId, { ...event, contactName: name }, { silent: true, translate: false, history: true });
                 if (result)
                     inserted += 1;
             }
@@ -4207,23 +4329,10 @@ export async function syncConversationHistory(conversationId, limit = 100) {
         return { messages: 0 };
     let inserted = 0;
     for (const m of rows) {
-        const text = extractMessageText(m);
-        if (!text)
+        const event = storedMessageEvent(m, conv.wa_chat_id, Boolean(conv.is_group));
+        if (!event.text)
             continue;
-        const fromMe = Boolean(m?.fromMe ?? m?.direction === 'outgoing');
-        const result = ingest(conv.account_id, {
-            waChatId: conv.wa_chat_id,
-            text,
-            fromMe,
-            timestamp: messageTimeMs(m),
-            waMessageId: m?.waMessageId ? String(m.waMessageId) : m?.id ? String(m.id) : undefined,
-            isGroup: Boolean(conv.is_group),
-            senderName: m?.chatName ?? undefined,
-            senderId: m?.author ?? undefined,
-            filename: m?.filename ? String(m.filename) : undefined,
-            mimetype: m?.mimetype ? String(m.mimetype) : undefined,
-            revoked: Boolean(m?.revoked ?? m?.isRevoked),
-        }, { silent: true, translate: false, history: true });
+        const result = ingest(conv.account_id, event, { silent: true, translate: false, history: true });
         if (result)
             inserted += 1;
     }
@@ -4278,8 +4387,16 @@ export async function translateMessage(messageId, opts = {}) {
         throw new Error('消息不存在');
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id);
     const target = conv.target_lang || getSetting('default_lang', 'zh');
-    const r = await translateText({ text: m.text, target, noCache: Boolean(opts.noCache) });
-    db.prepare('UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(r.text, r.target, m.id);
+    const voice = isAudioType(normalizedMediaType(m.type, m.filename, m.mimetype, m.text));
+    const text = voice ? String(m.transcript ?? '').trim() : m.text;
+    if (voice && !text)
+        throw new Error('请先将语音转写为文字，再翻译');
+    if (!voice && !isTranslatable(text, m.type))
+        throw new Error('这条消息没有可翻译的文字');
+    const r = await translateText({ text, target, noCache: Boolean(opts.noCache) });
+    db.prepare(voice
+        ? 'UPDATE messages SET transcript_translation = ?, translated_lang = ? WHERE id = ?'
+        : 'UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(r.text, r.target, m.id);
     const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(m.id);
     broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
     return messageDto(updated);
@@ -4316,7 +4433,7 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
     // Include WhatsApp mention metadata so `@<digits>` renders as a real mention.
     const mentions = Array.from(sentText.matchAll(/@(\d{7,16})/g)).map((match) => {
         const digits = match[1];
-        const domain = digits.length >= 14 || lookupLidPhone(digits) ? 'lid' : 'c.us';
+        const domain = digits.length >= 14 || accountLidPhone(conv.account_id, digits) ? 'lid' : 'c.us';
         return `${digits}@${domain}`;
     });
     let quotedId = opts.replyToWaId ?? '';

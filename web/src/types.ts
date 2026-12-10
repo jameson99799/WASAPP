@@ -194,6 +194,7 @@ export function langZh(code: string): string {
 
 export interface GroupParticipant {
   id: string;
+  jid?: string;
   waId: string;
   lid: string | null;
   lids: string[];
@@ -207,6 +208,8 @@ export interface GroupParticipant {
 }
 
 export interface ConversationDetails {
+  refreshing?: boolean;
+  error?: string | null;
   isGroup: boolean;
   contact: Contact | null;
   group: {

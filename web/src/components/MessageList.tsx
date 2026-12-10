@@ -1,6 +1,6 @@
 import { Fragment, memo, useEffect, useState } from 'react';
 import type { Message, GroupParticipant } from '../types';
-import { digitsOf, formatMentions, senderTitle } from '../contact';
+import { findParticipant, formatMentions, senderTitle } from '../contact';
 import { get } from '../api';
 import { WhatsAppText } from './format';
 import { Avatar, IconCheck, IconChecks, timeOf } from './ui';
@@ -238,26 +238,8 @@ const MessageRow = memo(function MessageRow({
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
-  const ids = Array.from(
-    new Set([m.senderPhone, m.senderId].map((value) => digitsOf(value)).filter(Boolean)),
-  );
-  const participant = (() => {
-    if (ids.length === 0) {
-      const name = String(m.senderName ?? '').trim();
-      return name ? participants.find((p) => p.name === name || p.pushName === name) ?? null : null;
-    }
-    return (
-      participants.find((p) =>
-        ids.some(
-          (id) =>
-            (p.number && digitsOf(p.number).endsWith(id.slice(-10))) ||
-            (p.lid && digitsOf(p.lid) === id) ||
-            (p.lids ?? []).some((lid) => digitsOf(lid) === id) ||
-            (p.waId && digitsOf(p.waId) === id),
-        ),
-      ) ?? null
-    );
-  })();
+  const ids = [m.senderId, m.senderPhone].filter(Boolean) as string[];
+  const participant = findParticipant(m, participants);
   const phone =
     participant?.number ||
     (ids.map((id) => senderPhones?.[id]).find(Boolean) as string | undefined) ||
@@ -323,9 +305,9 @@ const MessageRow = memo(function MessageRow({
                     <>
                       <button
                         className="trans-divider"
-                        title="点击重新转写并翻译"
-                        disabled={transcribing}
-                        onClick={() => onTranscribe(m)}
+                        title="点击重新翻译（忽略缓存）"
+                        disabled={translating}
+                        onClick={() => onTranslate(m.id, true)}
                       />
                       <div className="bubble-trans">
                         <span className="trans-tag">译文</span>
@@ -359,24 +341,24 @@ const MessageRow = memo(function MessageRow({
           <div className="bubble-meta">
             {/* Voice bubbles translate through "语音转文字"; "译" reveals it. */}
             {isAudioType(m.type) ? (
-              m.transcriptTranslation &&
-              !shownTranslations.has(m.id) && (
+              m.transcript && (
                 <button
                   className="msg-trans"
-                  title="显示语音翻译"
+                  title={shownTranslations.has(m.id) ? '重新翻译语音文字（忽略缓存）' : '翻译语音文字'}
+                  disabled={translating}
                   onClick={() => onVoiceTranslate(m)}
                 >
-                  译
+                  {translating ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
                 </button>
               )
             ) : (
               <button
                 className="msg-trans"
-                title="翻译这条消息"
+                title={shownTranslations.has(m.id) ? '重新翻译（忽略缓存）' : '翻译这条消息'}
                 disabled={translating}
-                onClick={() => onTranslate(m.id, false)}
+                onClick={() => onTranslate(m.id, shownTranslations.has(m.id))}
               >
-                {translating ? '…' : '译'}
+                {translating ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
               </button>
             )}
             {m.starred && <span className="msg-star">★</span>}
@@ -408,7 +390,7 @@ const MessageRow = memo(function MessageRow({
   );
 });
 
-const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'voice', 'ptt', 'sticker', 'document']);
+const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'voice', 'ptt', 'sticker', 'document', 'file']);
 
 function MessageListImpl({
   messages,

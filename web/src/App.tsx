@@ -36,6 +36,7 @@ export default function App() {
   const [activeAccount, setActiveAccount] = useState('');
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [messageLoad, setMessageLoad] = useState({ id: '', loading: false, error: '' });
   const [aiConfigs, setAiConfigs] = useState<AiConfig[]>([]);
   const [templates, setTemplates] = useState<ChatTemplate[]>([]);
   const [settings, setSettings] = useState<SettingsInfo>({
@@ -144,7 +145,8 @@ export default function App() {
   const conversationsRef = useRef<Conversation[]>([]);
   const messagesRef = useRef<Message[]>([]);
   const messagesCache = useRef<Map<string, Message[]>>(new Map());
-  const messageRequests = useRef<Map<string, object>>(new Map());
+  const messageRequests = useRef(new Map<string, { issued: number; applied: number }>());
+  const messageSnapshots = useRef(new WeakSet<Message>());
   const listRequestRef = useRef(0);
   const deletedConversationIds = useRef(new Set<string>());
   const listRefreshTimer = useRef<number | null>(null);
@@ -262,12 +264,31 @@ export default function App() {
 
   async function refreshConversationMessages(id: string) {
     if (deletedConversationIds.current.has(id)) return;
-    const request = {};
-    messageRequests.current.set(id, request);
+    const requests = messageRequests.current.get(id) ?? { issued: 0, applied: 0 };
+    messageRequests.current.set(id, requests);
+    const request = ++requests.issued;
     const baseline = new Map((activeRef.current?.id === id ? messagesRef.current : messagesCache.current.get(id) ?? []).map((m) => [m.id, m]));
     const tokenAtStart = getToken();
-    const list = await get<Message[]>(`/conversations/${id}/messages?limit=200`);
-    if (messageRequests.current.get(id) !== request || getToken() !== tokenAtStart) return;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 20_000);
+    if (activeRef.current?.id === id) setMessageLoad({ id, loading: true, error: '' });
+    let list: Message[];
+    try {
+      list = await get<Message[]>(`/conversations/${id}/messages?limit=200`, { cache: 'no-store', signal: controller.signal });
+      if (!Array.isArray(list)) throw new Error('消息数据无效，请重试');
+    } catch (e: any) {
+      if (messageRequests.current.get(id) === requests && request === requests.issued && request > requests.applied && activeRef.current?.id === id && getToken() === tokenAtStart) {
+        setMessageLoad({ id, loading: false, error: controller.signal.aborted ? '消息加载超时，请重试' : e.message || '消息加载失败' });
+      }
+      throw e;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+    // A later failure must not invalidate this successful snapshot. Only a
+    // newer successfully applied response (or deletion/logout) can supersede it.
+    if (messageRequests.current.get(id) !== requests || request <= requests.applied || getToken() !== tokenAtStart) return;
+    requests.applied = request;
+    for (const message of list) messageSnapshots.current.add(message);
     updateConversationMessages(id, (current) => {
       const fresh = new Map(list.map((m) => [m.id, m]));
       const currentIds = new Set(current.map((m) => m.id));
@@ -275,11 +296,13 @@ export default function App() {
       // A response is a snapshot taken before later WS edits, new messages or
       // optimistic sends. Preserve those changes when applying that snapshot.
       for (const m of current) {
-        if (baseline.get(m.id) !== m || m.status === 'pending' || m.createdAt < olderThanWindow) fresh.set(m.id, m);
+        const editedDuringRequest = baseline.get(m.id) !== m && !messageSnapshots.current.has(m);
+        if (editedDuringRequest || m.status === 'pending' || m.createdAt < olderThanWindow) fresh.set(m.id, m);
       }
       for (const id of baseline.keys()) if (!currentIds.has(id)) fresh.delete(id);
       return Array.from(fresh.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     });
+    if (activeRef.current?.id === id) setMessageLoad({ id, loading: false, error: '' });
   }
 
   const refreshActiveMessages = useCallback(async (conversationId?: string) => {
@@ -343,6 +366,7 @@ export default function App() {
           );
           return merged;
         });
+        setMessageLoad({ id: activeConv.id, loading: false, error: '' });
       } catch {
         /* transient poll failure */
       }
@@ -563,6 +587,7 @@ export default function App() {
     const cached = messagesCache.current.get(conv.id);
     messagesRef.current = cached ?? [];
     setMessages(cached ?? []);
+    setMessageLoad({ id: conv.id, loading: true, error: '' });
     try {
       // 200 recent messages is the first paint window; older pages load on
       // scroll-up ("load earlier"). 800 used to drag a megabyte-plus payload
@@ -983,6 +1008,8 @@ export default function App() {
               key={activeConv.id}
               conversation={activeConv}
               messages={messages}
+              messagesLoading={messageLoad.id === activeConv.id && messageLoad.loading}
+              messagesError={messageLoad.id === activeConv.id ? messageLoad.error : ''}
               templates={templates}
               conversations={conversations}
               settings={settings}
