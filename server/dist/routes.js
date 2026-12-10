@@ -1,0 +1,2051 @@
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { getDb, uid } from './db.js';
+import { checkAccessKey, currentAccessKey, issueToken, issueWsTicket, verifyToken, webhookSecret } from './auth.js';
+import { accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getGroupJoinInfo, getLabel, getLabelChats, getStatusDetail, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, deleteAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { broadcast } from './ws.js';
+import { diagnoseOpenwaMedia } from './openwa-media.js';
+import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
+import { providerFor } from './providers/index.js';
+import { listConfigs, listModels, streamTranslateText, testConfig, translateText } from './translation.js';
+import { config } from './config.js';
+const ERROR_STATUS = {
+    NO_AI_CONFIG: 409,
+    AI_CONFIG_INCOMPLETE: 409,
+    NOT_FOUND: 404,
+    EMPTY_TEXT: 400,
+};
+/**
+ * Finds our row for a WhatsApp message id. Falls back to a suffix match because
+ * OpenWA/WhatsApp ids come in both `true_<chat>_<hash>` and bare `<hash>` forms.
+ */
+function findMessageByWaId(db, accountId, waId) {
+    if (!waId)
+        return null;
+    const exact = db
+        .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+        .get(accountId, waId);
+    if (exact)
+        return exact;
+    const short = waId.split('_').pop() ?? '';
+    if (short.length < 5)
+        return null;
+    return (db
+        .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+        .get(accountId, `%${short.replace(/[\\%_]/g, (ch) => `\\${ch}`)}`) ?? null);
+}
+function fail(reply, error) {
+    const code = String(error?.code ?? '');
+    // An upstream AI/ASR failure must not leak its own 401/403 to the client:
+    // the web app treats 401 as "session expired" and would log the user out.
+    const status = code.startsWith('AI_') || code.startsWith('ASR_')
+        ? (ERROR_STATUS[code] ?? 502)
+        : (ERROR_STATUS[code] ?? 400);
+    return reply.code(status).send({
+        error: error?.message ?? String(error),
+        code: error?.code,
+    });
+}
+function aiDto(row) {
+    return {
+        id: row.id,
+        name: row.name,
+        url: row.url,
+        model: row.model,
+        systemPrompt: row.system_prompt,
+        temperature: row.temperature,
+        isDefault: Boolean(row.is_default),
+        hasKey: Boolean(row.api_key),
+        keyHint: row.api_key ? `••••${row.api_key.slice(-4)}` : '',
+    };
+}
+export async function registerRoutes(app) {
+    // ---------- auth ----------
+    // Brute-force guard for the access key: 5 failures per IP → 15-minute lockout.
+    const loginFails = new Map();
+    app.post('/api/auth/login', async (req, reply) => {
+        const ip = req.ip ?? 'unknown';
+        const entry = loginFails.get(ip);
+        if (entry && entry.until > Date.now()) {
+            const wait = Math.ceil((entry.until - Date.now()) / 1000);
+            return reply.code(429).send({ error: `失败次数过多，请 ${wait} 秒后再试` });
+        }
+        const body = (req.body ?? {});
+        if (!checkAccessKey(String(body.key ?? ''))) {
+            const fails = (entry?.fails ?? 0) + 1;
+            loginFails.set(ip, { fails, until: fails >= 5 ? Date.now() + 15 * 60 * 1000 : 0 });
+            return reply.code(401).send({ error: '访问密钥不正确' });
+        }
+        if (entry)
+            loginFails.delete(ip);
+        if (loginFails.size > 1000) {
+            for (const [key, value] of loginFails)
+                if (value.until < Date.now())
+                    loginFails.delete(key);
+        }
+        return { token: issueToken() };
+    });
+    app.get('/api/public-config', async () => {
+        const stored = getSetting('server_address', config.publicBaseUrl);
+        // A loopback address saved in settings is only valid on the server itself;
+        // handing it to phones/browsers makes them connect to their own localhost.
+        const loopback = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(stored);
+        const serverAddress = loopback && config.publicBaseUrl ? config.publicBaseUrl : stored;
+        return {
+            serverAddress,
+            appName: 'WA 客服台',
+        };
+    });
+    app.get('/api/me', async () => ({ ok: true }));
+    app.get('/api/overview', async () => {
+        const db = getDb();
+        const accounts = db.prepare('SELECT COUNT(*) AS n FROM accounts').get().n;
+        const conversations = db.prepare('SELECT COUNT(*) AS n FROM conversations').get().n;
+        const unread = db.prepare('SELECT COALESCE(SUM(unread),0) AS n FROM conversations').get().n;
+        return { accounts, conversations, unread };
+    });
+    // ---------- accounts ----------
+    app.get('/api/accounts', async () => listAccounts());
+    app.post('/api/accounts', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            if (!body.name)
+                return reply.code(400).send({ error: '缺少账号名称' });
+            const provider = ['mock', 'openwa', 'cloud'].includes(body.provider) ? body.provider : 'mock';
+            const row = createAccount({ name: String(body.name), provider, config: body.config ?? {} });
+            return aiSafeAccount(row);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/connect', async (req, reply) => {
+        try {
+            return await connectAccount(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/accounts/:id/qr', async (req, reply) => {
+        try {
+            return await accountQr(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/pairing-code', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            if (!body.phoneNumber)
+                return reply.code(400).send({ error: '缺少 phoneNumber' });
+            return await accountPairingCode(req.params.id, String(body.phoneNumber));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/status', async (req, reply) => {
+        try {
+            return await refreshAccountStatus(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/sync-history', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return await syncAccountHistory(req.params.id, {
+                chatLimit: Number(body.chatLimit) || undefined,
+                messagesPerChat: Number(body.messagesPerChat) || undefined,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/accounts/:id', async (req, reply) => {
+        try {
+            const id = String(req.params.id);
+            // Unlink the device on the gateway first, otherwise the WhatsApp session
+            // keeps running (and shows up on the phone's linked devices) forever.
+            await logoutAccount(id);
+            deleteAccount(id);
+            return { ok: true };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/logout', async (req, reply) => {
+        try {
+            const id = String(req.params.id);
+            await logoutAccount(id);
+            getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', id);
+            return { ok: true, status: 'disconnected' };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.patch('/api/accounts/:id', async (req, reply) => {
+        try {
+            const { id } = req.params;
+            const body = (req.body ?? {});
+            if (body.name)
+                getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(String(body.name), id);
+            if (body.config)
+                updateAccountConfig(id, body.config);
+            return aiSafeAccount(accountRow(id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- conversations ----------
+    app.get('/api/conversations', async (req) => {
+        const { accountId } = req.query;
+        return listConversations(accountId || undefined);
+    });
+    app.post('/api/conversations', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            if (!body.accountId || !body.waId)
+                return reply.code(400).send({ error: '缺少 accountId / waId' });
+            return createConversationForContact(String(body.accountId), String(body.waId), String(body.name ?? ''), Boolean(body.isGroup));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/contacts', async (req) => {
+        const { accountId } = req.query;
+        return listContacts(accountId || undefined);
+    });
+    app.post('/api/contacts/sync', async (req, reply) => {
+        try {
+            const requested = String(req.body?.accountId ?? '');
+            const accounts = listAccounts().filter((a) => a.provider === 'openwa' && (!requested || a.id === requested));
+            for (const account of accounts) {
+                await refreshAccountDirectory(account.id).catch(() => { });
+            }
+            return listContacts(requested || undefined);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/search', async (req, reply) => {
+        const { q, accountId } = req.query;
+        if (!q || !String(q).trim())
+            return [];
+        return searchMessages(String(q), accountId || undefined);
+    });
+    app.get('/api/conversations/:id', async (req, reply) => {
+        const dto = conversationDto(req.params.id);
+        if (!dto)
+            return reply.code(404).send({ error: '会话不存在' });
+        return dto;
+    });
+    app.get('/api/conversations/:id/messages', async (req) => {
+        const { limit } = req.query;
+        return listMessages(req.params.id, Math.min(Number(limit) || 2000, 5000));
+    });
+    app.get('/api/conversations/:id/details', async (req, reply) => {
+        try {
+            return await getConversationDetails(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/refresh', async (req, reply) => {
+        try {
+            await refreshConversationContact(req.params.id);
+            return await getConversationDetails(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/sync-history', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return await syncConversationHistory(req.params.id, Number(body.limit) || 100);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/sync-full', async (req, reply) => {
+        try {
+            return await startFullConversationSync(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/conversations/:id/sync-status', async (req, reply) => {
+        const { id } = req.params;
+        const job = getSyncJob(id);
+        if (job)
+            return job;
+        const conv = conversationDto(id);
+        if (!conv)
+            return reply.code(404).send({ error: '会话不存在' });
+        return {
+            conversationId: id,
+            status: conv.syncStatus ?? 'idle',
+            total: conv.syncTotal,
+            fetched: conv.syncFetched,
+            inserted: 0,
+        };
+    });
+    app.get('/api/sync-jobs', async () => listSyncJobs());
+    app.post('/api/sync-all', async () => startGlobalSync());
+    app.get('/api/sync-all/status', async () => getGlobalSyncJob() ?? { running: false, total: 0, completed: 0, messages: 0 });
+    app.post('/api/sync-all/reset', async () => {
+        const reset = resetAllSyncStatuses();
+        const job = startGlobalSync();
+        return { ok: true, reset, job };
+    });
+    app.post('/api/dedupe', async (req, reply) => {
+        try {
+            const accountId = String(req.body?.accountId ?? '');
+            const accounts = listAccounts().filter((a) => a.provider === 'openwa' && (!accountId || a.id === accountId));
+            let merged = 0;
+            for (const account of accounts) {
+                await refreshAccountDirectory(account.id).catch(() => { });
+                merged += await dedupeAccountConversations(account.id);
+            }
+            return { ok: true, merged };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/typing', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            const state = ['typing', 'recording', 'paused'].includes(body.state) ? body.state : 'typing';
+            return await sendTyping(req.params.id, state);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/presence/subscribe', async (req, reply) => {
+        try {
+            return await subscribeConversationPresence(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/conversations/:id/presence', async (req, reply) => {
+        try {
+            return (await getConversationPresence(req.params.id)) ?? null;
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/messages/:id/receipts', async (req, reply) => {
+        try {
+            return await getMessageReceipts(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/read', async (req, reply) => {
+        try {
+            return await markConversationRead(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/translate-messages', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return await translateConversationMessages(req.params.id, Number(body.limit) || 200);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/messages', async (req, reply) => {
+        try {
+            const { id } = req.params;
+            const dto = conversationDto(id);
+            if (!dto)
+                return reply.code(404).send({ error: '会话不存在' });
+            const body = (req.body ?? {});
+            if (!body.text?.trim())
+                return reply.code(400).send({ error: '消息不能为空' });
+            return await sendMessage(dto.accountId, id, String(body.text), {
+                translate: Boolean(body.translate),
+                targetLang: body.targetLang,
+                replyToWaId: body.replyToWaId ? String(body.replyToWaId) : undefined,
+                sendText: body.sendText ? String(body.sendText) : undefined,
+                originalText: body.originalText ? String(body.originalText) : undefined,
+                // The client's optimistic-message id doubles as the OpenWA
+                // Idempotency-Key: retrying the same send cannot duplicate it.
+                clientId: body.clientId ? String(body.clientId).slice(0, 200) : undefined,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/media', { bodyLimit: 40 * 1024 * 1024 }, async (req, reply) => {
+        try {
+            const { id } = req.params;
+            const dto = conversationDto(id);
+            if (!dto)
+                return reply.code(404).send({ error: '会话不存在' });
+            let buffer = null;
+            let mimetype = '';
+            let filename;
+            let caption;
+            let clientId;
+            if (req.isMultipart()) {
+                // FormData upload: the file arrives raw from disk — no base64/dataURL
+                // doubling in client or server memory.
+                for await (const part of req.parts()) {
+                    if (part.type === 'file') {
+                        buffer = await part.toBuffer();
+                        mimetype = part.mimetype || 'application/octet-stream';
+                        filename = part.filename;
+                    }
+                    else if (part.fieldname === 'caption') {
+                        caption = String(part.value ?? '') || undefined;
+                    }
+                    else if (part.fieldname === 'clientId') {
+                        clientId = String(part.value ?? '').slice(0, 200) || undefined;
+                    }
+                }
+            }
+            else {
+                const body = (req.body ?? {});
+                if (!body.base64 || !body.mimetype)
+                    return reply.code(400).send({ error: '缺少文件数据' });
+                const raw = String(body.base64).replace(/^data:[^;]+;base64,/, '');
+                buffer = Buffer.from(raw, 'base64');
+                mimetype = String(body.mimetype);
+                filename = body.filename ? String(body.filename) : undefined;
+                caption = body.caption ? String(body.caption) : undefined;
+                clientId = body.clientId ? String(body.clientId).slice(0, 200) : undefined;
+            }
+            if (!buffer || buffer.length === 0)
+                return reply.code(400).send({ error: '文件为空' });
+            if (buffer.length > 25 * 1024 * 1024)
+                return reply.code(413).send({ error: '文件超过 25MB' });
+            return await sendMediaMessage(dto.accountId, id, {
+                buffer,
+                mimetype: mimetype || 'application/octet-stream',
+                filename,
+                caption,
+                clientId,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.patch('/api/conversations/:id', async (req, reply) => {
+        const { id } = req.params;
+        const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+        if (!conv)
+            return reply.code(404).send({ error: '会话不存在' });
+        const body = (req.body ?? {});
+        if (typeof body.muted === 'boolean' || typeof body.archived === 'boolean' || body.unread === true) {
+            try {
+                return await setConversationFlags(id, {
+                    muted: typeof body.muted === 'boolean' ? body.muted : undefined,
+                    archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+                    unread: body.unread === true,
+                });
+            }
+            catch (e) {
+                return fail(reply, e);
+            }
+        }
+        if (typeof body.pinned === 'boolean') {
+            getDb().prepare('UPDATE conversations SET pinned = ? WHERE id = ?').run(body.pinned ? 1 : 0, id);
+        }
+        if (typeof body.unread === 'number') {
+            getDb().prepare('UPDATE conversations SET unread = ? WHERE id = ?').run(Math.max(0, body.unread), id);
+        }
+        if (typeof body.targetLang === 'string' && body.targetLang) {
+            getDb().prepare('UPDATE conversations SET target_lang = ? WHERE id = ?').run(body.targetLang, id);
+        }
+        if (body.draftLang === null || typeof body.draftLang === 'string') {
+            getDb().prepare('UPDATE conversations SET draft_lang = ? WHERE id = ?').run(body.draftLang || null, id);
+        }
+        if (typeof body.language === 'string' && body.language) {
+            getDb().prepare('UPDATE contacts SET language = ? WHERE id = ?').run(body.language, conv.contact_id);
+        }
+        if (typeof body.name === 'string' && body.name.trim()) {
+            // A name typed by the operator is a saved contact: without this flag the
+            // UI keeps showing the raw phone number instead of the name.
+            getDb().prepare('UPDATE contacts SET name = ?, is_my_contact = 1 WHERE id = ?').run(body.name.trim(), conv.contact_id);
+        }
+        if (typeof body.note === 'string') {
+            getDb().prepare('UPDATE contacts SET note = ? WHERE id = ?').run(body.note, conv.contact_id);
+        }
+        return conversationDto(id);
+    });
+    /** Single-use ticket so the WebSocket URL does not carry the bearer token. */
+    app.post('/api/ws-ticket', async () => ({ ticket: issueWsTicket() }));
+    app.get('/api/conversations/:id/search', async (req) => {
+        const { q, limit } = req.query;
+        return searchInConversation(String(req.params.id), String(q ?? ''), Number(limit) || 50);
+    });
+    /** One page of older messages, for infinite scroll-up. */
+    app.get('/api/conversations/:id/messages/page', async (req) => {
+        const { before, beforeId, limit } = req.query;
+        return listMessagesBefore(String(req.params.id), Number(before) || 0, Number(limit) || 60, String(beforeId ?? ''));
+    });
+    app.get('/api/conversations/:id/pinned', async (req) => listPinnedMessages(String(req.params.id), Number(req.query.limit) || 5));
+    // ---------- messages ----------
+    app.get('/api/messages/:id/media-debug', async (req, reply) => {
+        try {
+            const id = String(req.params.id);
+            const m = getDb().prepare('SELECT * FROM messages WHERE id = ?').get(id);
+            if (!m)
+                return reply.code(404).send({ error: '消息不存在' });
+            const account = accountRow(m.account_id);
+            if (!account)
+                return reply.code(404).send({ error: '账号不存在' });
+            let config = {};
+            try {
+                config = JSON.parse(account.config_json || '{}');
+            }
+            catch {
+                config = {};
+            }
+            const shortId = String(m.wa_message_id ?? '').split('_').pop() ?? '';
+            return diagnoseOpenwaMedia(String(config.sessionId ?? ''), [m.wa_message_id, shortId].filter(Boolean));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/messages/:id/media', async (req, reply) => {
+        try {
+            const result = await getMessageMedia(req.params.id);
+            if (result.status !== 200) {
+                const detail = String(result.detail ?? '').trim();
+                return reply.code(result.status === 404 ? 404 : 502).send({
+                    error: '媒体不可用',
+                    status: result.status,
+                    detail: detail ||
+                        (result.status === 404
+                            ? 'OpenWA 没有这条消息的媒体副本，且无法从 OpenWA 原始消息重新下载（媒体链接可能已过期或原始消息已被清理）。请在 OpenWA 的 .env 开启 CHAT_MEDIA_ARCHIVE_ENABLED=true 并重启，之后新收到的图片/视频/语音会自动保存。'
+                            : 'OpenWA 返回错误，请检查账号连接状态。'),
+                });
+            }
+            return reply.type(result.contentType).header('Cache-Control', 'private, max-age=86400').send(Buffer.from(result.bytes));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/:id/react', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return await reactToMessage(req.params.id, String(body.emoji ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/:id/translate', async (req, reply) => {
+        try {
+            return await translateMessage(req.params.id, { noCache: Boolean(req.body?.noCache) });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/:id/transcribe', async (req, reply) => {
+        try {
+            return await transcribeMessage(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/messages/:id', async (req, reply) => {
+        try {
+            const forEveryone = String(req.query.forEveryone ?? 'true') !== 'false';
+            return await deleteMessageById(req.params.id, forEveryone);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.patch('/api/messages/:id', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            if (typeof body.text === 'string')
+                return await editMessageById(req.params.id, body.text);
+            if (typeof body.starred === 'boolean')
+                return await starMessageById(req.params.id, body.starred);
+            return reply.code(400).send({ error: '缺少 text 或 starred' });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/:id/forward', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            if (!body.conversationId)
+                return reply.code(400).send({ error: '缺少目标会话' });
+            return await forwardMessageById(req.params.id, String(body.conversationId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- translate ----------
+    app.post('/api/translate', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            if (!body.text?.trim())
+                return reply.code(400).send({ error: '文本不能为空' });
+            if (!body.target)
+                return reply.code(400).send({ error: '缺少目标语言' });
+            return await translateText({
+                text: String(body.text),
+                target: String(body.target),
+                configId: body.configId,
+                noCache: Boolean(body.noCache),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/translate/stream', async (req, reply) => {
+        const body = (req.body ?? {});
+        if (!body.text?.trim() || !body.target) {
+            return reply.code(400).send({ error: '缺少原文或目标语言' });
+        }
+        reply.hijack();
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '*';
+        reply.raw.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            'Access-Control-Allow-Origin': origin,
+            'Access-Control-Allow-Headers': 'content-type, authorization',
+            'Access-Control-Allow-Methods': 'POST, OPTIONS',
+            Vary: 'Origin',
+        });
+        const send = (payload) => {
+            try {
+                reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+            }
+            catch {
+                /* client closed */
+            }
+        };
+        try {
+            const result = await streamTranslateText({
+                text: String(body.text),
+                target: String(body.target),
+                configId: body.configId,
+                noCache: Boolean(body.noCache),
+            }, (partial) => send({ partial }));
+            send({ done: true, text: result.text, cached: result.cached });
+        }
+        catch (e) {
+            send({ error: e?.message ?? '翻译失败', code: e?.code });
+        }
+        finally {
+            reply.raw.end();
+        }
+    });
+    // ---------- AI configs ----------
+    app.get('/api/ai-configs', async () => listConfigs().map(aiDto));
+    app.post('/api/ai-configs', async (req, reply) => {
+        const body = (req.body ?? {});
+        if (!body.name)
+            return reply.code(400).send({ error: '缺少配置名称' });
+        const id = uid('ai');
+        const db = getDb();
+        if (body.isDefault)
+            db.prepare('UPDATE ai_configs SET is_default = 0').run();
+        db.prepare('INSERT INTO ai_configs (id, name, url, api_key, model, system_prompt, temperature, is_default, created_at) VALUES (?,?,?,?,?,?,?,?,?)').run(id, String(body.name), String(body.url ?? ''), String(body.apiKey ?? ''), String(body.model ?? ''), String(body.systemPrompt ?? ''), Number(body.temperature ?? 0.2), body.isDefault ? 1 : 0, Date.now());
+        return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id));
+    });
+    app.patch('/api/ai-configs/:id', async (req, reply) => {
+        const { id } = req.params;
+        const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id);
+        if (!row)
+            return reply.code(404).send({ error: '配置不存在' });
+        const body = (req.body ?? {});
+        const db = getDb();
+        if (body.isDefault)
+            db.prepare('UPDATE ai_configs SET is_default = 0').run();
+        // 空 Key 表示保留已保存的 Key（表单里显示的是掩码）
+        const apiKey = typeof body.apiKey === 'string' && body.apiKey.trim() && !body.apiKey.startsWith('••••')
+            ? body.apiKey.trim()
+            : row.api_key;
+        db.prepare('UPDATE ai_configs SET name = ?, url = ?, api_key = ?, model = ?, system_prompt = ?, temperature = ?, is_default = ? WHERE id = ?').run(body.name ?? row.name, body.url ?? row.url, apiKey, body.model ?? row.model, body.systemPrompt ?? row.system_prompt, body.temperature ?? row.temperature, body.isDefault === undefined ? row.is_default : body.isDefault ? 1 : 0, id);
+        return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id));
+    });
+    app.delete('/api/ai-configs/:id', async (req) => {
+        getDb().prepare('DELETE FROM ai_configs WHERE id = ?').run(req.params.id);
+        return { ok: true };
+    });
+    app.post('/api/ai-configs/:id/test', async (req, reply) => {
+        const row = getDb()
+            .prepare('SELECT * FROM ai_configs WHERE id = ?')
+            .get(req.params.id);
+        if (!row)
+            return reply.code(404).send({ error: '配置不存在' });
+        return testConfig(row);
+    });
+    app.get('/api/ai-configs/:id/models', async (req, reply) => {
+        const row = getDb()
+            .prepare('SELECT * FROM ai_configs WHERE id = ?')
+            .get(req.params.id);
+        if (!row)
+            return reply.code(404).send({ error: '配置不存在' });
+        try {
+            return { models: await listModels({ url: row.url, api_key: row.api_key }) };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // 未保存的配置也能先拉模型
+    app.post('/api/ai/models', async (req, reply) => {
+        const body = (req.body ?? {});
+        let url = String(body.url ?? '');
+        let apiKey = String(body.apiKey ?? '');
+        if (body.configId) {
+            const row = getDb()
+                .prepare('SELECT * FROM ai_configs WHERE id = ?')
+                .get(String(body.configId));
+            if (row) {
+                url = url || row.url;
+                apiKey = apiKey || row.api_key;
+            }
+        }
+        if (!url)
+            return reply.code(400).send({ error: '请先填写接口地址' });
+        try {
+            return { models: await listModels({ url, api_key: apiKey }) };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- templates ----------
+    app.get('/api/templates', async () => {
+        return getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all();
+    });
+    app.post('/api/templates', async (req, reply) => {
+        const body = (req.body ?? {});
+        if (!body.title || !body.body)
+            return reply.code(400).send({ error: '标题和内容不能为空' });
+        const id = uid('tpl');
+        getDb()
+            .prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)')
+            .run(id, String(body.title), String(body.body), String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
+        return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+    });
+    app.patch('/api/templates/:id', async (req, reply) => {
+        const { id } = req.params;
+        const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+        if (!row)
+            return reply.code(404).send({ error: '话术不存在' });
+        const body = (req.body ?? {});
+        getDb()
+            .prepare('UPDATE templates SET title = ?, body = ?, category = ?, lang = ?, sort = ? WHERE id = ?')
+            .run(body.title ?? row.title, body.body ?? row.body, body.category ?? row.category, body.lang ?? row.lang, body.sort ?? row.sort, id);
+        return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+    });
+    app.delete('/api/templates/:id', async (req) => {
+        getDb().prepare('DELETE FROM templates WHERE id = ?').run(req.params.id);
+        return { ok: true };
+    });
+    /**
+     * 从浏览器扩展的备份 JSON 直接导入话术（只导入 tabs.groupType === 'script' 的
+     * 话术内容，其余（翻译设置/缓存/UI 偏好）全部忽略）。也接受已转换的 items。
+     * 去重：分类+内容 相同的跳过（库内已有或本批重复）。
+     */
+    app.post('/api/templates/import', async (req, reply) => {
+        const payload = (req.body ?? {});
+        const items = [];
+        const push = (title, category, body, lang, sort) => {
+            const t = title.replace(/\s+/g, ' ').trim().slice(0, 40);
+            const b = body.replace(/\r/g, '').trim();
+            const c = category.replace(/\s+/g, ' ').trim().slice(0, 24) || '导入';
+            if (!t || !b)
+                return;
+            items.push({ title: t, category: c, body: b, lang, sort });
+        };
+        if (Array.isArray(payload?.tabs)) {
+            for (const tab of payload.tabs) {
+                const groupType = String(tab?.groupType ?? '').toLowerCase();
+                // 只导入话术（script）；其他 tab 类型一律忽略
+                if (groupType && groupType !== 'script')
+                    continue;
+                const category = String(tab?.name ?? '').trim() || '导入';
+                let sort = 100;
+                const messages = Array.isArray(tab?.messages) ? tab.messages : [];
+                for (const m of messages) {
+                    const original = String(m?.original ?? '').replace(/\r/g, '').trim();
+                    const translated = String(m?.translated ?? '').replace(/\r/g, '').trim();
+                    if (!original && !translated)
+                        continue;
+                    const title = (translated || original).replace(/\s+/g, ' ').trim();
+                    push(title, category, original || translated, original && translated ? 'en' : 'zh', sort);
+                    sort += 1;
+                }
+            }
+        }
+        else if (Array.isArray(payload?.items)) {
+            payload.items.forEach((it, index) => {
+                push(String(it?.title ?? ''), String(it?.category ?? '导入'), String(it?.body ?? ''), String(it?.lang ?? 'zh'), Number(it?.sort ?? 100 + index));
+            });
+        }
+        if (items.length === 0)
+            return reply.code(400).send({ error: '备份里没有可导入的话术内容' });
+        const db = getDb();
+        const existing = new Set(db.prepare('SELECT title, body, category FROM templates').all().map((r) => `${r.title}|${r.body}|${r.category}`));
+        const seen = new Set();
+        const insert = db.prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)');
+        let imported = 0;
+        let skipped = 0;
+        for (const item of items) {
+            const key = `${item.title}|${item.body}|${item.category}`;
+            if (existing.has(key) || seen.has(key)) {
+                skipped += 1;
+                continue;
+            }
+            seen.add(key);
+            insert.run(uid('tpl'), item.title, item.body, item.category, item.lang, item.sort);
+            existing.add(key);
+            imported += 1;
+        }
+        return { imported, skipped, total: items.length };
+    });
+    // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
+    app.get('/api/avatar', async (req, reply) => {
+        // <img src> cannot send an Authorization header, so this route sits outside
+        // the Bearer guard and takes the token as a query parameter instead. Without
+        // it the proxy was an unauthenticated fetcher anyone could point at our
+        // bandwidth and disk.
+        const token = req.query.token;
+        if (!verifyToken(typeof token === 'string' ? token : undefined)) {
+            return reply.code(401).send({ error: 'unauthorized' });
+        }
+        const raw = String(req.query.url ?? '');
+        let target;
+        try {
+            target = new URL(raw);
+        }
+        catch {
+            return reply.code(400).send({ error: 'bad url' });
+        }
+        if (!/^https?:$/i.test(target.protocol))
+            return reply.code(400).send({ error: 'bad protocol' });
+        const host = target.hostname.toLowerCase();
+        const allowed = /(^|\.)whatsapp\.net$/i.test(host) ||
+            /(^|\.)whatsapp\.com$/i.test(host) ||
+            /(^|\.)fbcdn\.net$/i.test(host) ||
+            host === 'graph.facebook.com' ||
+            host === 'lookaside.fbsbx.com';
+        if (!allowed)
+            return reply.code(403).send({ error: 'host not allowed' });
+        const dir = path.join(config.dataDir, 'avatar-cache');
+        if (!existsSync(dir))
+            mkdirSync(dir, { recursive: true });
+        const key = createHash('sha256').update(raw).digest('hex');
+        const bin = path.join(dir, `${key}.bin`);
+        const meta = path.join(dir, `${key}.json`);
+        if (existsSync(bin) && existsSync(meta)) {
+            try {
+                const info = JSON.parse(readFileSync(meta, 'utf8'));
+                return reply.type(info.contentType || 'image/jpeg').header('Cache-Control', 'public, max-age=604800').send(readFileSync(bin));
+            }
+            catch {
+                /* refetch */
+            }
+        }
+        try {
+            // Follow at most a few redirects, re-validating every hop: `fetch` would
+            // otherwise happily follow a 302 into an internal address (SSRF).
+            let current = target;
+            let res = null;
+            for (let hop = 0; hop < 4; hop += 1) {
+                const hopHost = current.hostname.toLowerCase();
+                const hopAllowed = /(^|\.)whatsapp\.net$/i.test(hopHost) ||
+                    /(^|\.)whatsapp\.com$/i.test(hopHost) ||
+                    /(^|\.)fbcdn\.net$/i.test(hopHost) ||
+                    hopHost === 'graph.facebook.com' ||
+                    hopHost === 'lookaside.fbsbx.com';
+                if (!/^https?:$/i.test(current.protocol) || !hopAllowed) {
+                    return reply.code(403).send({ error: 'host not allowed' });
+                }
+                res = await fetch(current, {
+                    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*,*/*' },
+                    redirect: 'manual',
+                    signal: AbortSignal.timeout(20_000),
+                });
+                const location = res.headers.get('location');
+                if (res.status >= 300 && res.status < 400 && location) {
+                    try {
+                        current = new URL(location, current);
+                    }
+                    catch {
+                        return reply.code(404).send({ error: 'avatar unavailable' });
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (!res)
+                return reply.code(404).send({ error: 'avatar unavailable' });
+            if (!res.ok)
+                return reply.code(404).send({ error: 'avatar unavailable' });
+            if (res.status >= 300 && res.status < 400)
+                return reply.code(404).send({ error: 'avatar unavailable' });
+            const bytes = Buffer.from(await res.arrayBuffer());
+            if (bytes.length > 6 * 1024 * 1024)
+                return reply.code(413).send({ error: 'avatar too large' });
+            const contentType = res.headers.get('content-type') || 'image/jpeg';
+            try {
+                writeFileSync(bin, bytes);
+                writeFileSync(meta, JSON.stringify({ contentType, at: Date.now() }));
+            }
+            catch {
+                /* cache is best effort */
+            }
+            return reply.type(contentType).header('Cache-Control', 'public, max-age=604800').send(bytes);
+        }
+        catch {
+            return reply.code(404).send({ error: 'avatar unavailable' });
+        }
+    });
+    // ---------- settings ----------
+    const defaultDraftLangs = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];
+    function settingsPayload() {
+        let draftLangs = defaultDraftLangs;
+        try {
+            const raw = getSetting('draft_langs', '');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string'))
+                    draftLangs = parsed;
+            }
+        }
+        catch {
+            /* keep defaults */
+        }
+        return {
+            defaultLang: getSetting('default_lang', 'zh'),
+            autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+            asrConfigId: getSetting('asr_config_id', ''),
+            asrModel: getSetting('asr_model', 'whisper-1'),
+            autoLoadImages: getSetting('auto_load_images', '1') === '1',
+            autoLoadVideos: getSetting('auto_load_videos', '0') === '1',
+            autoLoadAudio: getSetting('auto_load_audio', '1') === '1',
+            draftLangs,
+            timeColor: getSetting('time_color', '#667781'),
+            chatSyncLimit: Number(getSetting('chat_sync_limit', '500')) || 500,
+            translateHotkey: getSetting('translate_hotkey', 'F4'),
+            hotkeyRepeatSeconds: Number(getSetting('hotkey_repeat_seconds', '5')) || 5,
+            accessKey: currentAccessKey(),
+            serverAddress: getSetting('server_address', config.publicBaseUrl || ''),
+            publicBaseUrl: config.publicBaseUrl,
+        };
+    }
+    app.get('/api/settings', async () => settingsPayload());
+    app.put('/api/settings', async (req, reply) => {
+        const body = (req.body ?? {});
+        const db = getDb();
+        if (typeof body.defaultLang === 'string' && body.defaultLang) {
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('default_lang', body.defaultLang);
+        }
+        if (typeof body.autoTranslateInbound === 'boolean') {
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('auto_translate_inbound', body.autoTranslateInbound ? '1' : '0');
+        }
+        if (typeof body.asrConfigId === 'string') {
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('asr_config_id', body.asrConfigId);
+        }
+        if (typeof body.asrModel === 'string') {
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('asr_model', body.asrModel);
+        }
+        for (const [field, key] of [
+            ['autoLoadImages', 'auto_load_images'],
+            ['autoLoadVideos', 'auto_load_videos'],
+            ['autoLoadAudio', 'auto_load_audio'],
+        ]) {
+            if (typeof body[field] === 'boolean') {
+                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(key, body[field] ? '1' : '0');
+            }
+        }
+        if (Array.isArray(body.draftLangs)) {
+            const codes = body.draftLangs.filter((v) => typeof v === 'string' && v.length > 0);
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('draft_langs', JSON.stringify(codes));
+        }
+        if (typeof body.timeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.timeColor)) {
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('time_color', body.timeColor);
+        }
+        if (typeof body.chatSyncLimit === 'number' && Number.isFinite(body.chatSyncLimit)) {
+            const limit = Math.max(1, Math.min(1000, Math.trunc(body.chatSyncLimit)));
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('chat_sync_limit', String(limit));
+        }
+        if (typeof body.translateHotkey === 'string') {
+            const key = body.translateHotkey.trim().toUpperCase();
+            if (/^F([1-9]|1[0-2])$/.test(key) || key === '') {
+                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('translate_hotkey', key || 'F4');
+            }
+        }
+        if (typeof body.hotkeyRepeatSeconds === 'number' && Number.isFinite(body.hotkeyRepeatSeconds)) {
+            const seconds = Math.max(1, Math.min(60, Math.trunc(body.hotkeyRepeatSeconds)));
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('hotkey_repeat_seconds', String(seconds));
+        }
+        if (typeof body.accessKey === 'string') {
+            const key = body.accessKey.trim();
+            if (key.length < 6)
+                return reply.code(400).send({ error: '访问密钥至少 6 位' });
+            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('access_key', key);
+        }
+        if (typeof body.serverAddress === 'string') {
+            const address = body.serverAddress.trim().replace(/\/+$/, '');
+            if (address && !/^https?:\/\/[^\s]+$/i.test(address)) {
+                return reply.code(400).send({ error: '服务器地址必须以 http:// 或 https:// 开头' });
+            }
+            if (address) {
+                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('server_address', address);
+            }
+            else {
+                db.prepare('DELETE FROM settings WHERE key = ?').run('server_address');
+            }
+        }
+        return settingsPayload();
+    });
+    app.get('/api/accounts/:id/webhook-url', async (req) => {
+        const { id } = req.params;
+        const base = publicWebhookBase() || 'https://<你的域名>';
+        const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
+        return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
+    });
+    // ---------- webhooks (public) ----------
+    const WEBHOOK_STATUS_ORDER = ['pending', 'sent', 'delivered', 'read', 'failed', 'deleted'];
+    function likeEscape(value) {
+        return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+    }
+    /** Verifies `X-OpenWA-Signature: sha256=<hex>` over the raw request body. */
+    function validSignature(req, secret) {
+        const header = req.headers['x-openwa-signature'];
+        if (typeof header !== 'string' || !header.startsWith('sha256='))
+            return false;
+        const raw = req.rawBody;
+        if (typeof raw !== 'string' && !Buffer.isBuffer(raw))
+            return false;
+        const expected = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+        const a = Buffer.from(header);
+        const b = Buffer.from(expected);
+        return a.length === b.length && timingSafeEqual(a, b);
+    }
+    app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
+        const { provider: providerName, accountId } = req.params;
+        const account = accountRow(accountId);
+        if (!account)
+            return reply.code(404).send({ error: 'account not found' });
+        // The path names the provider; an account of another type must not accept
+        // deliveries for it (the old code ignored the parameter entirely).
+        if (String(account.provider) !== String(providerName)) {
+            return reply.code(404).send({ error: 'account not found' });
+        }
+        // Fail closed: an unauthenticated webhook would let anyone inject messages
+        // or rewrite read receipts, so no secret configured = reject everything.
+        const expectedSecret = webhookSecret();
+        if (!expectedSecret) {
+            return reply.code(503).send({ error: 'WEBHOOK_SECRET 未配置，webhook 已禁用' });
+        }
+        // OpenWA signs the body with the `secret` set on the webhook. Older
+        // registrations used the `?secret=` query parameter instead; accept either.
+        const signed = validSignature(req, expectedSecret);
+        if (!signed) {
+            const got = String(req.query?.secret ?? req.headers['x-webhook-secret'] ?? '');
+            const expected = Buffer.from(expectedSecret);
+            const provided = Buffer.from(got);
+            if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+                return reply.code(401).send({ error: 'invalid webhook secret' });
+            }
+        }
+        const payload = req.body;
+        const eventName = String(payload?.event ?? '');
+        // ---- message.edited: the text of an existing message changed ----------
+        if (eventName === 'message.edited') {
+            const data = payload.data ?? {};
+            const waId = String(data.messageId ?? data.id ?? '');
+            const body = typeof data.body === 'string' ? data.body : undefined;
+            if (!waId)
+                return { ok: true, ignored: true };
+            const db = getDb();
+            const row = findMessageByWaId(db, accountId, waId);
+            if (row && body !== undefined) {
+                db.prepare('UPDATE messages SET text = ?, translation = NULL WHERE id = ?').run(body, row.id);
+                const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id);
+                broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+            }
+            return { ok: true };
+        }
+        // ---- message.reaction: someone added/changed/removed a reaction -------
+        if (eventName === 'message.reaction') {
+            const data = payload.data ?? {};
+            const waId = String(data.messageId ?? data.id ?? '');
+            const reaction = String(data.reaction ?? '');
+            if (!waId)
+                return { ok: true, ignored: true };
+            const db = getDb();
+            const row = findMessageByWaId(db, accountId, waId);
+            if (row) {
+                db.prepare('UPDATE messages SET reaction = ? WHERE id = ?').run(reaction || null, row.id);
+                const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id);
+                broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+            }
+            return { ok: true };
+        }
+        // ---- session lifecycle: keep the account chip honest -------------------
+        if (eventName === 'session.status' || eventName === 'session.disconnected' || eventName === 'session.authenticated') {
+            const data = payload.data ?? {};
+            const status = eventName === 'session.disconnected'
+                ? 'disconnected'
+                : eventName === 'session.authenticated'
+                    ? 'connected'
+                    : String(data.status ?? 'unknown');
+            getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run(status, accountId);
+            broadcast({ type: 'account.updated', accountId, status });
+            return { ok: true };
+        }
+        if (payload?.event === 'message.ack' || payload?.event === 'message.failed') {
+            const data = payload.data ?? {};
+            const waId = String(data.messageId ?? data.id ?? '');
+            const requested = String(data.status ?? (payload.event === 'message.failed' ? 'failed' : 'delivered'));
+            const db = getDb();
+            let row = db
+                .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+                .get(accountId, waId);
+            if (!row && waId) {
+                const short = likeEscape(waId.split('_').pop() ?? '');
+                if (short.length >= 5) {
+                    row = db
+                        .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+                        .get(accountId, `%${short}`);
+                }
+            }
+            if (row) {
+                // Receipts may only move forward (or to failed/deleted); a forged ack
+                // must not rewind a read message back to "sent".
+                const current = WEBHOOK_STATUS_ORDER.indexOf(String(row.status));
+                const next = WEBHOOK_STATUS_ORDER.indexOf(requested);
+                if (next >= 0 && (next > current || requested === 'failed' || requested === 'deleted')) {
+                    db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(requested, row.id);
+                    const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id);
+                    broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+                }
+            }
+            return { ok: true };
+        }
+        if (payload?.event === 'presence.update') {
+            const data = payload.data ?? {};
+            // OpenWA sends { chatId, participants: [{ id, state, lastSeen? }], groupOnlineCount? }.
+            // Older builds used top-level state/presence; support both, but the
+            // participants array is the real contract (the old code read data.state,
+            // so no typing event ever matched and the indicator never appeared).
+            const participants = Array.isArray(data.participants) ? data.participants : [];
+            const active = participants.find((p) => /typing|composing|recording/.test(String(p?.state ?? '').toLowerCase()));
+            const chosen = active ?? participants[0] ?? null;
+            const state = String(chosen?.state ?? data.state ?? data.presence ?? '').toLowerCase();
+            // 'available' / 'unavailable' are just online status, not typing.
+            if (!/typing|composing|paused|recording/.test(state))
+                return { ok: true };
+            const raw = String(data.chatId ?? data.id ?? '');
+            if (!raw)
+                return { ok: true };
+            // Phone reports arrive as <number>:<device>@s.whatsapp.net; store ids use @c.us.
+            const chatId = raw
+                .replace(/:\d+@/, '@')
+                .replace(/@s\.whatsapp\.net$/i, '@c.us');
+            const bare = chatId.replace(/@.*$/, '');
+            const db = getDb();
+            const conv = db.prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?').get(accountId, chatId) ||
+                db
+                    .prepare('SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND (ct.wa_id = ? OR ct.lid = ?)')
+                    .get(accountId, bare, bare);
+            if (conv) {
+                broadcast({
+                    type: 'presence',
+                    conversationId: conv.id,
+                    state,
+                    participantId: chosen?.id ?? data.participantId ?? data.participant ?? null,
+                    lastSeen: chosen?.lastSeen ?? data.lastSeen ?? null,
+                    groupOnlineCount: data.groupOnlineCount ?? null,
+                });
+            }
+            return { ok: true };
+        }
+        try {
+            const impl = await providerFor(toProviderAccount(account));
+            const event = impl.parseWebhook(toProviderAccount(account), req.body);
+            if (!event)
+                return { ok: true, ignored: true };
+            const message = ingest(accountId, event);
+            return { ok: true, messageId: message?.id ?? null };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- rich messages / group management / labels ----------
+    app.post('/api/conversations/:id/location', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await sendLocation(req.params.id, {
+                latitude: Number(b.latitude),
+                longitude: Number(b.longitude),
+                description: b.description,
+                address: b.address,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/contact', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await sendContactCard(req.params.id, { name: String(b.name), number: String(b.number) });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/poll', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await sendPoll(req.params.id, {
+                name: String(b.name),
+                options: Array.isArray(b.options) ? b.options.map(String) : [],
+                allowMultipleAnswers: Boolean(b.allowMultipleAnswers),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/sticker', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await sendSticker(req.params.id, {
+                base64: String(b.base64),
+                mimetype: String(b.mimetype || 'image/webp'),
+                filename: b.filename,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/album', { bodyLimit: 160 * 1024 * 1024 }, async (req, reply) => {
+        try {
+            let items = [];
+            if (req.isMultipart()) {
+                for await (const part of req.parts()) {
+                    if (part.type === 'file') {
+                        const buffer = await part.toBuffer();
+                        if (buffer.length > 25 * 1024 * 1024) {
+                            return reply.code(413).send({ error: `单张图片超过 25MB：${part.filename}` });
+                        }
+                        items.push({
+                            base64: buffer.toString('base64'),
+                            mimetype: part.mimetype || 'image/jpeg',
+                        });
+                    }
+                }
+            }
+            else {
+                const b = (req.body ?? {});
+                items = Array.isArray(b.items) ? b.items : [];
+            }
+            return await sendAlbum(req.params.id, items);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/groups', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await createGroupConversation(String(b.accountId), String(b.name), Array.isArray(b.participants) ? b.participants.map(String) : []);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/group/participants', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            const action = ['add', 'remove', 'promote', 'demote'].includes(b.action) ? b.action : 'add';
+            return await manageGroupParticipants(req.params.id, action, Array.isArray(b.participants) ? b.participants.map(String) : []);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/conversations/:id/group', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await updateGroupInfo(req.params.id, { subject: b.subject, description: b.description });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/conversations/:id/group/invite', async (req, reply) => {
+        try {
+            return await getGroupInvite(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/group/leave', async (req, reply) => {
+        try {
+            return await leaveGroup(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/conversations/:id/group/settings', async (req, reply) => {
+        try {
+            return await getGroupSettings(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/conversations/:id/group/settings', async (req, reply) => {
+        try {
+            return await updateGroupSettings(req.params.id, req.body ?? {});
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/:id/pin', async (req, reply) => {
+        try {
+            const pinned = req.body?.pinned !== false;
+            return await pinMessageById(req.params.id, pinned);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/messages/:id/reactions', async (req, reply) => {
+        try {
+            return await getMessageReactions(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/conversations/:id/messages', async (req, reply) => {
+        try {
+            return await clearConversationMessages(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/conversations/:id', async (req, reply) => {
+        try {
+            return await deleteConversationChat(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/labels', async (req) => {
+        const accountId = String(req.query.accountId ?? '');
+        return accountId ? listLabels(accountId) : [];
+    });
+    app.get('/api/conversations/:id/labels', async (req, reply) => {
+        try {
+            return await getConversationLabels(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/labels', async (req, reply) => {
+        try {
+            return await addConversationLabel(req.params.id, String(req.body?.labelId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/conversations/:id/labels/:labelId', async (req, reply) => {
+        try {
+            return await removeConversationLabel(req.params.id, req.params.labelId);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- status / channels / catalog / profile / calls ----------
+    app.get('/api/status', async (req) => getStatuses(String(req.query.accountId ?? '')));
+    app.post('/api/status/text', async (req, reply) => {
+        try {
+            return await sendStatusText(String(req.body?.accountId ?? ''), String(req.body?.text ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/status/media', { bodyLimit: 40 * 1024 * 1024 }, async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await sendStatusMedia(String(b.accountId ?? ''), b.kind === 'video' ? 'video' : b.kind === 'voice' ? 'voice' : 'image', {
+                base64: String(b.base64 ?? ''),
+                mimetype: String(b.mimetype ?? 'image/jpeg'),
+                caption: b.caption,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/status/:id/media', async (req, reply) => {
+        try {
+            const result = await getStatusMedia(String(req.query.accountId ?? ''), String(req.params.id));
+            if (result.status !== 200)
+                return reply.code(result.status === 404 ? 404 : 502).send({ error: '动态媒体不可用' });
+            return reply.type(result.contentType).header('Cache-Control', 'private, max-age=3600').send(Buffer.from(result.bytes));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/status/:id', async (req, reply) => {
+        try {
+            return await deleteStatus(String(req.query.accountId ?? ''), String(req.params.id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/block', async (req, reply) => {
+        try {
+            return await blockContact(req.params.id, Boolean(req.body?.blocked));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/contacts/check', async (req, reply) => {
+        try {
+            return await checkNumber(String(req.query.accountId ?? ''), String(req.query.number ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/contacts/avatar', async (req, reply) => {
+        try {
+            const url = await getContactAvatar(String(req.query.accountId ?? ''), String(req.query.jid ?? ''));
+            return { url: url ?? null };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/channels', async (req) => getChannels(String(req.query.accountId ?? '')));
+    app.post('/api/channels', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await createChannel(String(b.accountId ?? ''), String(b.name ?? ''), String(b.description ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/channels/:channelId', async (req, reply) => {
+        try {
+            return await deleteChannel(String(req.query.accountId ?? ''), String(req.params.channelId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/channels/:channelId/mute', async (req, reply) => {
+        try {
+            return await muteChannel(String(req.body?.accountId ?? ''), String(req.params.channelId), Boolean(req.body?.mute));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/channels/:channelId/messages', async (req) => getChannelMessages(String(req.query.accountId ?? ''), req.params.channelId));
+    app.post('/api/channels/subscribe', async (req, reply) => {
+        try {
+            return await subscribeChannel(String(req.body?.accountId ?? ''), String(req.body?.inviteCode ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/catalog', async (req) => getCatalog(String(req.query.accountId ?? ''), String(req.query.chatId ?? '') || undefined));
+    app.get('/api/catalog/products', async (req) => getCatalogProducts(String(req.query.accountId ?? ''), String(req.query.chatId ?? '') || undefined));
+    // ---------- bulk（群发） ----------
+    app.get('/api/bulk/config', async (req) => getBulkConfig(String(req.query.accountId ?? '')));
+    app.put('/api/bulk/contents', { bodyLimit: 30 * 1024 * 1024 }, async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return await saveBulkContent(String(body.accountId ?? ''), {
+                id: body.id ? String(body.id) : undefined,
+                body: String(body.body ?? ''),
+                enabled: body.enabled !== false,
+                mediaBase64: body.mediaBase64 ? String(body.mediaBase64) : undefined,
+                mediaMime: body.mediaMime ? String(body.mediaMime) : undefined,
+                mediaName: body.mediaName ? String(body.mediaName) : undefined,
+                removeMedia: Boolean(body.removeMedia),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/bulk/contents/:id', async (req, reply) => {
+        try {
+            return deleteBulkContent(String(req.query.accountId ?? ''), String(req.params.id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/bulk/variables', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return saveBulkVariables(String(body.accountId ?? ''), {
+                lettersLen: body.lettersLen,
+                digitsLen: body.digitsLen,
+                alnumLen: body.alnumLen,
+                emojiCount: body.emojiCount,
+                emojis: Array.isArray(body.emojis) ? body.emojis : undefined,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/bulk/run', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return await startBulkRun(String(body.accountId ?? ''), {
+                conversationIds: Array.isArray(body.conversationIds) ? body.conversationIds.map(String) : [],
+                contentIds: Array.isArray(body.contentIds) ? body.contentIds.map(String) : [],
+                intervalMin: Number(body.intervalMin ?? 5),
+                intervalMax: Number(body.intervalMax ?? 500),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/bulk/stop', async (req, reply) => {
+        try {
+            const body = (req.body ?? {});
+            return stopBulkRun(String(body.accountId ?? ''), String(body.recordId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/bulk/active', async (req) => getBulkActive(String(req.query.accountId ?? '')));
+    app.get('/api/bulk/records', async (req) => listBulkRecords(String(req.query.accountId ?? ''), Number(req.query.limit ?? 50)));
+    app.get('/api/bulk/records/:id', async (req, reply) => {
+        try {
+            const result = getBulkRecord(String(req.query.accountId ?? ''), String(req.params.id));
+            if (!result)
+                return reply.code(404).send({ error: '记录不存在' });
+            return result;
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/profile', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await updateProfile(String(b.accountId ?? ''), { name: b.name, status: b.status });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/profile', async (req) => getStoredProfile(String(req.query.accountId ?? '')));
+    app.post('/api/conversations/:id/product', async (req, reply) => {
+        try {
+            return await sendProduct(req.params.id, String(req.body?.productId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/conversations/:id/group/requests', async (req, reply) => {
+        try {
+            return await getGroupRequests(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/group/requests/:requestId', async (req, reply) => {
+        try {
+            const participant = String(req.body?.participant ?? req.params.requestId ?? '');
+            return await groupRequestAction(req.params.id, participant, Boolean(req.body?.approve));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/calls/link', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await createCallLink(String(b.accountId ?? ''), b.type === 'audio' ? 'audio' : 'video', Number(b.startTime) || Date.now());
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/calls/:callId/reject', async (req, reply) => {
+        try {
+            return await rejectCall(String(req.body?.accountId ?? ''), String(req.params.callId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- poll / buttons / bulk ----------
+    app.post('/api/conversations/:id/poll/vote', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await votePoll(req.params.id, String(b.pollMessageId ?? ''), Array.isArray(b.options) ? b.options.map(String) : []);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/button', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await clickButton(req.params.id, String(b.messageId ?? ''), String(b.buttonId ?? ''), b.text);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/bulk', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            const raw = Array.isArray(b.messages) ? b.messages : [];
+            if (raw.length === 0)
+                return reply.code(400).send({ error: '没有要发送的消息' });
+            if (raw.length > 100)
+                return reply.code(400).send({ error: '单次群发最多 100 个接收人' });
+            // OpenWA SendBulkMessageDto: { chatId, type, content: { text } }.
+            const messages = raw
+                .map((m) => ({ chatId: String(m.chatId ?? '').trim(), text: String(m.text ?? '') }))
+                .filter((m) => m.chatId && m.text)
+                .map((m) => ({ chatId: m.chatId, type: 'text', content: { text: m.text } }));
+            if (messages.length === 0)
+                return reply.code(400).send({ error: '消息内容为空' });
+            return await sendBulk(String(b.accountId ?? ''), b.batchId ? String(b.batchId) : undefined, messages);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/messages/bulk/:batchId', async (req, reply) => {
+        try {
+            return await getBulkStatus(String(req.query.accountId ?? ''), String(req.params.batchId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/messages/bulk/:batchId/cancel', async (req, reply) => {
+        try {
+            return await cancelBulk(String(req.body?.accountId ?? ''), String(req.params.batchId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- contacts: blocked / save / delete / search ----------
+    app.get('/api/contacts/blocked', async (req) => getBlockedContacts(String(req.query.accountId ?? '')));
+    app.put('/api/contacts/:contactId', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await updateContact(String(b.accountId ?? ''), String(req.params.contactId), String(b.firstName ?? ''), b.lastName ? String(b.lastName) : undefined);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/contacts/:contactId', async (req, reply) => {
+        try {
+            return await deleteContact(String(req.query.accountId ?? ''), String(req.params.contactId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/search/remote', async (req) => {
+        const q = String(req.query.q ?? '').trim();
+        if (!q)
+            return [];
+        return searchGlobal(String(req.query.accountId ?? ''), q, Number(req.query.limit) || 50);
+    });
+    // ---------- group extras ----------
+    app.put('/api/conversations/:id/group/picture', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await setGroupPicture(req.params.id, {
+                base64: String(b.base64 ?? ''),
+                mimetype: String(b.mimetype ?? 'image/jpeg'),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/conversations/:id/group/picture', async (req, reply) => {
+        try {
+            return await deleteGroupPicture(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/conversations/:id/group/member-label', async (req, reply) => {
+        try {
+            return await setMemberLabel(req.params.id, String(req.body?.label ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/group/invite/revoke', async (req, reply) => {
+        try {
+            return await revokeGroupInvite(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/groups/join-info', async (req, reply) => {
+        try {
+            return await getGroupJoinInfo(String(req.query.accountId ?? ''), String(req.query.code ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/groups/join', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await joinGroup(String(b.accountId ?? ''), String(b.inviteCode ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- channel extras ----------
+    app.get('/api/channels/:channelId', async (req) => getChannel(String(req.query.accountId ?? ''), String(req.params.channelId)));
+    app.post('/api/channels/:channelId/admins/demote', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await demoteChannelAdmin(String(b.accountId ?? ''), String(req.params.channelId), String(b.userId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/channels/:channelId/owner/transfer', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await transferChannelOwner(String(b.accountId ?? ''), String(req.params.channelId), String(b.userId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/channels/:channelId/hard', async (req, reply) => {
+        try {
+            return await deleteChannelById(String(req.query.accountId ?? ''), String(req.params.channelId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    /** Unsubscribe from someone else's channel (DELETE, not the owned-channel delete). */
+    app.delete('/api/channels/:channelId/unsubscribe', async (req, reply) => {
+        try {
+            return await deleteChannelById(String(req.query.accountId ?? ''), String(req.params.channelId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- labels CRUD ----------
+    app.get('/api/labels/:labelId', async (req, reply) => {
+        try {
+            return await getLabel(String(req.query.accountId ?? ''), String(req.params.labelId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/labels/:labelId/chats', async (req) => getLabelChats(String(req.query.accountId ?? ''), String(req.params.labelId)));
+    app.put('/api/labels/:labelId', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await upsertLabel(String(b.accountId ?? ''), String(req.params.labelId), {
+                ...(typeof b.name === 'string' ? { name: b.name } : {}),
+                ...(b.color !== undefined ? { color: Number(b.color) } : {}),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/labels/:labelId', async (req, reply) => {
+        try {
+            return await deleteLabel(String(req.query.accountId ?? ''), String(req.params.labelId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- CRM-side labels (work on every engine) ----------
+    app.get('/api/local-labels', async (req) => listLocalLabels(String(req.query.accountId ?? '')));
+    app.post('/api/local-labels', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return createLocalLabel(String(b.accountId ?? ''), String(b.name ?? ''), Number(b.color) || 0);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/local-labels/:id', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return updateLocalLabel(String(b.accountId ?? ''), String(req.params.id), {
+                ...(typeof b.name === 'string' ? { name: b.name } : {}),
+                ...(b.color !== undefined ? { color: Number(b.color) } : {}),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/local-labels/:id', async (req, reply) => {
+        try {
+            return deleteLocalLabel(String(req.query.accountId ?? ''), String(req.params.id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/local-labels/:id/conversations', async (req) => listLocalLabelConversations(String(req.query.accountId ?? ''), String(req.params.id)));
+    app.get('/api/conversations/:id/local-labels', async (req) => getConversationLocalLabels(String(req.params.id)));
+    app.post('/api/conversations/:id/local-labels', async (req, reply) => {
+        try {
+            return addConversationLocalLabel(String(req.params.id), String(req.body?.labelId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/conversations/:id/local-labels/:labelId', async (req, reply) => {
+        try {
+            return removeConversationLocalLabel(String(req.params.id), String(req.params.labelId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- provider templates ----------
+    app.get('/api/provider-templates', async (req) => listProviderTemplates(String(req.query.accountId ?? '')));
+    app.post('/api/conversations/:id/template', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await sendProviderTemplate(req.params.id, {
+                templateId: b.templateId ? String(b.templateId) : undefined,
+                templateName: b.templateName ? String(b.templateName) : undefined,
+                vars: b.vars && typeof b.vars === 'object' ? b.vars : undefined,
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- catalog product ----------
+    app.get('/api/catalog/products/:productId', async (req, reply) => {
+        try {
+            const accountId = String(req.query.accountId ?? '');
+            const list = await getCatalogProducts(accountId, String(req.query.chatId ?? '') || undefined);
+            return list.find((p) => String(p.id) === String(req.params.productId)) ?? null;
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- status detail ----------
+    app.get('/api/status/:id', async (req) => getStatusDetail(String(req.query.accountId ?? ''), String(req.params.id)));
+    // ---------- presence / profile picture / pin chat / media convert ----------
+    app.put('/api/presence', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await setPresence(String(b.accountId ?? ''), b.available !== false);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.put('/api/profile/picture', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await updateProfilePicture(String(b.accountId ?? ''), {
+                base64: String(b.base64 ?? ''),
+                mimetype: String(b.mimetype ?? 'image/jpeg'),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/profile/picture', async (req, reply) => {
+        try {
+            return await deleteProfilePicture(String(req.query.accountId ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/conversations/:id/pin', async (req, reply) => {
+        try {
+            return await pinChat(req.params.id, req.body?.pinned !== false);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/media/convert/voice', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await convertVoice(String(b.accountId ?? ''), String(b.base64 ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/media/convert/video', async (req, reply) => {
+        try {
+            const b = (req.body ?? {});
+            return await convertVideo(String(b.accountId ?? ''), String(b.base64 ?? ''));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // ---------- dev / demo ----------
+    app.post('/api/dev/simulate', async (req, reply) => {
+        const body = (req.body ?? {});
+        const accounts = listAccounts();
+        // Only available while the demo (mock) account exists. It writes a fake
+        // message into the real database, so a production install running with
+        // SEED_DEMO=0 must not expose it — and it may only target the mock account.
+        const mock = accounts.find((a) => a.provider === 'mock');
+        if (!mock) {
+            return reply.code(403).send({ error: '演示模式未启用' });
+        }
+        const accountId = mock.id;
+        const message = ingest(accountId, {
+            waMessageId: `sim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            waChatId: String(body.waChatId ?? '5511987654321@c.us'),
+            contactName: body.contactName ?? 'Ana Souza',
+            text: String(body.text ?? 'Olá! Qual o preço do produto?'),
+            fromMe: false,
+            timestamp: Date.now(),
+        });
+        return { ok: true, messageId: message?.id ?? null };
+    });
+    /** Full data export (backup). Secrets are included — treat the file as a credential. */
+    app.get('/api/export', async (req, reply) => {
+        const db = getDb();
+        const tables = ['accounts', 'contacts', 'conversations', 'messages', 'templates', 'ai_configs', 'settings'];
+        const dump = {};
+        for (const table of tables) {
+            dump[table] = db.prepare(`SELECT * FROM ${table}`).all();
+        }
+        const stamp = new Date().toISOString().slice(0, 10);
+        reply.header('Content-Disposition', `attachment; filename="wa-crm-${stamp}.json"`);
+        return {
+            exportedAt: new Date().toISOString(),
+            version: 1,
+            warning: '包含 AI Key 与访问密钥，请勿外传',
+            tables: dump,
+        };
+    });
+    // ---------- health ----------
+    app.get('/health', async () => ({ ok: true, ts: Date.now() }));
+    app.get('/api/version', async () => ({
+        version: '0.9.20',
+        apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
+        repoUrl: 'https://github.com/jameson99799/WASAPP',
+    }));
+}
+function aiSafeAccount(row) {
+    if (!row)
+        return null;
+    const pa = toProviderAccount(row);
+    return {
+        id: row.id,
+        name: row.name,
+        provider: row.provider,
+        status: row.status,
+        config: {
+            baseUrl: pa.config.baseUrl ?? '',
+            sessionId: pa.config.sessionId ?? '',
+            phoneNumberId: pa.config.phoneNumberId ?? '',
+            apiVersion: pa.config.apiVersion ?? '',
+            hasApiKey: Boolean(pa.config.apiKey),
+            hasAccessToken: Boolean(pa.config.accessToken),
+            hasWebhookSecret: Boolean(pa.config.webhookSecret),
+        },
+    };
+}

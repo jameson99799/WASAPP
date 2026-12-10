@@ -242,6 +242,15 @@
 
 ---
 
+## 九点二、部署与依赖（v0.9.21 补充）
+
+- **部署命令保持极简**：`server/dist` 和 `web/dist` 都随仓库提交（.gitignore 里对这两个路径加了否定规则），服务器上 `git pull && sudo systemctl restart wasapp-api` 即可，**不需要 npm install / build**。
+- 曾经因为服务器缺 `@fastify/compress` 导致 tsc 构建失败、systemd 一直跑着旧代码（用户看到"没有变化"）。已改为 Node 内置 `zlib` 的 `onSend` gzip 钩子（无第三方依赖），压缩效果相同（110KB JSON → gzip 4.2KB）。
+- 若以后必须新增 npm 依赖：**不要**用会增加运行时依赖的方式（优先 Node 内置或前端 bundle 内解决）；确需新增时，必须同步更新部署说明并让用户执行 `npm install --prefix server && npm install --prefix web`。
+- 构建产物提交后，本地发布流程不变：tsc/vite 构建 → 测试 → 提交（dist 会一起提交）→ APK。
+
+---
+
 ## 十、测试与验证方法
 
 1. **本地测试服务器**（Windows）：

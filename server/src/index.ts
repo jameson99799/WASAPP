@@ -3,7 +3,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import multipart from '@fastify/multipart';
-import compress from '@fastify/compress';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { config } from './config.js';
 import { consumeWsTicket, verifyToken } from './auth.js';
@@ -18,14 +18,28 @@ await app.register(cors, {
   methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
 });
-// 手机端在弱网下打开一个 800 条消息的会话要传输上 MB 的 JSON（要 10-20 秒）。
-// 压缩后体积降到 ~15-25%，加载时间同步下降。阈值以下不压（省 CPU）。
-// 注意：不要设置 onUnsupportedEncoding —— 它的返回值会被当成响应体直接发送；
-// 无 Accept-Encoding 的客户端走 identity 分支即可。
-await app.register(compress, {
-  global: true,
-  threshold: 1024,
-  encodings: ['br', 'gzip'],
+// gzip 压缩（不依赖 @fastify/compress —— 服务器部署 git pull 即可，无需 npm install）：
+// 只压缩 JSON/文本且 ≥1KB 的响应，媒体二进制和静态资源中的非文本跳过。
+// 手机弱网打开会话的载荷因此缩小 ~10-30 倍（详见 docs/TROUBLESHOOTING.md）。
+app.addHook('onSend', async (request, reply, payload) => {
+  const existing = reply.getHeader('content-encoding');
+  if (existing && String(existing) !== 'identity') return payload;
+  const accept = String(request.headers['accept-encoding'] ?? '');
+  if (!/gzip/i.test(accept)) return payload;
+  const type = String(reply.getHeader('content-type') ?? '');
+  if (!/(json|text|javascript|xml)/i.test(type)) return payload;
+  if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
+  const raw = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  if (raw.length < 1024) return payload;
+  const gz = await new Promise<Buffer>((resolve, reject) =>
+    zlib.gzip(raw, { level: 6 }, (err, buf) => (err ? reject(err) : resolve(buf))),
+  );
+  // 压缩反而变大时不压
+  if (gz.length >= raw.length) return payload;
+  reply.header('content-encoding', 'gzip');
+  reply.removeHeader('etag');
+  reply.header('content-length', gz.length);
+  return gz;
 });
 await app.register(websocket);
 await app.register(multipart, {

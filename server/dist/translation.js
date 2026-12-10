@@ -1,0 +1,569 @@
+import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { getDb } from './db.js';
+import { LANG_NAMES } from './types.js';
+/** Rejects non-http(s) URLs and hosts that resolve to private/loopback/link-local addresses (SSRF guard). */
+export async function assertPublicHttpUrl(rawUrl) {
+    let u;
+    try {
+        u = new URL(rawUrl);
+    }
+    catch {
+        throw new Error('URL 格式不正确');
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:')
+        throw new Error('只支持 http/https 地址');
+    const host = u.hostname;
+    const literalIp = host.replace(/^\[|\]$/g, '');
+    if (!/^[0-9.]+$/.test(literalIp) && !literalIp.includes(':')) {
+        // hostname: resolve and check every address
+        const addrs = await lookup(host, { all: true, verbatim: true }).catch(() => {
+            throw new Error('无法解析该地址');
+        });
+        for (const a of addrs)
+            assertNotPrivateIp(a.address);
+    }
+    else {
+        assertNotPrivateIp(literalIp);
+    }
+    return rawUrl;
+}
+function assertNotPrivateIp(ip) {
+    if (ip.includes(':')) {
+        const v6 = ip.toLowerCase();
+        if (v6 === '::1' ||
+            v6 === '::' ||
+            v6.startsWith('fc') ||
+            v6.startsWith('fd') ||
+            v6.startsWith('fe80') ||
+            v6.startsWith('::ffff:127.') ||
+            v6.startsWith('::ffff:10.') ||
+            v6.startsWith('::ffff:192.168.')) {
+            throw new Error('不允许访问内网地址');
+        }
+        return;
+    }
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+        throw new Error('不允许访问该地址');
+    }
+    const [a, b] = parts;
+    if (a === 10 ||
+        a === 127 ||
+        a === 0 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 169 && b === 254) ||
+        (a === 100 && b >= 64 && b <= 127)) {
+        throw new Error('不允许访问内网地址');
+    }
+}
+export const DEFAULT_PROMPT = [
+    'You are a professional translator working for a customer-service team.',
+    'Translate the text the user sends into ${to}.',
+    '',
+    'Rules:',
+    '1. Output only the translation, with no preamble, explanation, quotes or markdown fences.',
+    '2. Keep the same paragraphs, line breaks and list structure as the original.',
+    '3. Do not translate proper nouns, product codes, phone numbers, e-mail addresses, URLs or emoji.',
+    '4. Match the tone of the original message (business-friendly, concise).',
+].join('\n');
+function db() {
+    return getDb();
+}
+export function listConfigs() {
+    return db().prepare('SELECT * FROM ai_configs ORDER BY is_default DESC, created_at ASC').all();
+}
+export function pickConfig(id) {
+    if (id) {
+        return db().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) ?? null;
+    }
+    const def = db().prepare('SELECT * FROM ai_configs WHERE is_default = 1 LIMIT 1').get();
+    if (def)
+        return def;
+    const first = db().prepare('SELECT * FROM ai_configs ORDER BY created_at ASC LIMIT 1').get();
+    return first ?? null;
+}
+/**
+ * Normalises a user-entered AI base URL into a chat-completions endpoint.
+ *
+ * The setting is documented as accepting either `https://api.x.com/v1` or the
+ * full path. A bare host (`https://api.deepseek.com`) used to be posted to
+ * verbatim — it only appended `/chat/completions` when the URL ended in `/v1` —
+ * so the request went to the site root and came back as an HTML/404 error.
+ */
+export function chatUrl(base) {
+    const u = base.trim().replace(/\/+$/, '');
+    if (!u)
+        return u;
+    if (/\/chat\/completions$/i.test(u))
+        return u;
+    const path = u.replace(/^https?:\/\/[^/]+/i, '');
+    // No path at all, or just `/`: OpenAI-compatible providers all live under /v1.
+    if (path === '' || path === '/')
+        return `${u}/v1/chat/completions`;
+    return `${u}/chat/completions`;
+}
+export function modelsUrl(base) {
+    const u = base.trim().replace(/\/+$/, '');
+    if (!u)
+        return u;
+    if (/\/models$/i.test(u))
+        return u;
+    const stripped = u.replace(/\/chat\/completions$/i, '');
+    const path = stripped.replace(/^https?:\/\/[^/]+/i, '');
+    if (path === '' || path === '/')
+        return `${stripped}/v1/models`;
+    return `${stripped}/models`;
+}
+export function cleanTranslation(raw) {
+    let text = (raw ?? '').trim();
+    text = text.replace(/^```(?:[a-zA-Z-]+)?\s*\n?/, '').replace(/\n?```$/, '');
+    text = text.replace(/^(translation|translated text|译文|翻译)\s*[:：]\s*/i, '');
+    text = text.replace(/^["'“”「」]+|["'“”「」]+$/g, '');
+    return text.trim();
+}
+function promptFor(cfg, target) {
+    const name = LANG_NAMES[target] ?? target;
+    const template = (cfg.system_prompt || '').trim() || DEFAULT_PROMPT;
+    // Replace every placeholder style the user might use, including the
+    // {langName} convention from their browser extension.
+    return template
+        .replaceAll('{langName}', name)
+        .replaceAll('{lang}', name)
+        .replaceAll('${to}', name)
+        .replaceAll('{to}', name);
+}
+/** The strict per-request instruction the browser extension appends — this is
+ * what keeps direction rules working and thinking models from rambling. */
+function instructionFor(target) {
+    const name = LANG_NAMES[target] ?? target;
+    if (target === 'zh' || target === 'zh-TW') {
+        return `请翻译三反引号中的文本；遵循上方提示词中的方向规则；若上方提示词未指定目标语言，则翻译成"${name}"。通用规则：\n1. 直接输出译文，不要任何与翻译无关的解释、注释、说明或原文。\n2. 保持原始格式（包括换行）。\n3. 禁止输出任何思考、推理过程或 think 块，只输出译文本身。`;
+    }
+    return `Translate the text enclosed in triple backticks, following the direction rules defined in the prompt above; if the prompt above does not specify a target language, translate into "${name}". General rules:\n1. Directly output the translated text without any explanations, comments, or notes.\n2. Preserve original formatting (including line breaks).\n3. Do not output any thinking or reasoning process or think blocks, output only the translation itself.`;
+}
+/** DeepSeek/Qwen/GLM reasoning models emit think blocks; strip them before
+ * treating the reply as the translation. Mirrors the browser extension. */
+function stripThinkingContent(text) {
+    let cleaned = String(text || '')
+        .replace(/```(?:think|thinking|reasoning)[\s\S]*?```/gi, '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+        .replace(/<Thought>[\s\S]*?<\/Thought>/gi, '');
+    if (/```(?:think|thinking|reasoning)|<think|<thinking|<Thought/i.test(cleaned)) {
+        cleaned = cleaned
+            .replace(/```(?:think|thinking|reasoning)/i, '')
+            .replace(/<think>/i, '')
+            .replace(/<thinking>/i, '')
+            .replace(/<Thought>/i, '');
+        const segments = cleaned.split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+        if (segments.length > 1) {
+            cleaned = segments.slice(1).join('\n\n');
+        }
+        else {
+            const lines = cleaned.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+            if (lines.length > 1)
+                cleaned = lines.slice(1).join('\n');
+        }
+    }
+    return cleaned;
+}
+function plainPromptFor(target) {
+    const name = LANG_NAMES[target] ?? target;
+    return `Translate the user's message into ${name}. Output only the translation, keeping names, numbers and links unchanged.`;
+}
+function looksLikeRefusal(text) {
+    if (!text || text.length > 120)
+        return false;
+    return /^(我(无法|不能)(翻译|完成)|作为.{0,8}(AI|人工智能)|(sorry|as an ai|i (cannot|can't|am unable to) (translate|help|assist)))/i.test(text.trim());
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Global ceiling on in-flight AI requests.
+ *
+ * Batch transcription/translation (8 at a time per conversation) plus the
+ * auto-translate of every inbound message could otherwise fire dozens of
+ * parallel requests at the same provider and answer 429 in bursts. The queue is
+ * shared by translation, streaming and speech-to-text so the limit is real.
+ */
+const AI_MAX_CONCURRENCY = Math.max(1, Number(process.env.AI_CONCURRENCY ?? 4) || 4);
+let aiActive = 0;
+const aiWaiting = [];
+async function acquireAiSlot() {
+    if (aiActive < AI_MAX_CONCURRENCY) {
+        aiActive += 1;
+        return;
+    }
+    await new Promise((resolve) => aiWaiting.push(resolve));
+    aiActive += 1;
+}
+function releaseAiSlot() {
+    aiActive -= 1;
+    const next = aiWaiting.shift();
+    if (next)
+        next();
+}
+export async function withAiSlot(fn) {
+    await acquireAiSlot();
+    try {
+        return await fn();
+    }
+    finally {
+        releaseAiSlot();
+    }
+}
+async function requestTranslation(cfg, text, target, plain) {
+    // Cap generation length: relays + reasoning models otherwise happily burn
+    // thousands of tokens on a one-line message, which is the main "slow" factor.
+    const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
+    const buildBody = (withLimit) => ({
+        model: cfg.model,
+        temperature: cfg.temperature ?? 0.2,
+        ...(withLimit ? { max_tokens: maxTokens } : {}),
+        messages: [
+            { role: 'system', content: plain ? plainPromptFor(target) : promptFor(cfg, target) },
+            { role: 'user', content: `${instructionFor(target)}\n\n\`\`\`\n${text}\n\`\`\`` },
+        ],
+    });
+    let res;
+    try {
+        res = await fetch(chatUrl(cfg.url), {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${cfg.api_key}`,
+            },
+            body: JSON.stringify(buildBody(true)),
+            signal: AbortSignal.timeout(90_000),
+        });
+        // Some providers reject `max_tokens` (o1-style APIs want max_completion_tokens);
+        // fall back to an unbounded request once instead of failing.
+        if (res.status === 400 && /max_tokens|max_completion/i.test(await res.clone().text().catch(() => ''))) {
+            res = await fetch(chatUrl(cfg.url), {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${cfg.api_key}`,
+                },
+                body: JSON.stringify(buildBody(false)),
+                signal: AbortSignal.timeout(90_000),
+            });
+        }
+    }
+    catch (e) {
+        throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
+    }
+    const raw = await res.text();
+    if (!res.ok) {
+        const hint = res.status === 400 && /model/i.test(raw) ? '（模型名不正确：请在设置里点「拉取模型」选择可用模型）' : '';
+        throw Object.assign(new Error(`AI 接口返回 ${res.status}：${raw.slice(0, 200)}${hint}`), { code: 'AI_HTTP', status: res.status });
+    }
+    let json;
+    try {
+        json = JSON.parse(raw);
+    }
+    catch {
+        throw Object.assign(new Error(`AI 接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'AI_BAD_JSON' });
+    }
+    const content = json?.choices?.[0]?.message?.content ?? json?.output_text ?? '';
+    return cleanTranslation(stripThinkingContent(typeof content === 'string' ? content : JSON.stringify(content)));
+}
+function cacheKey(configId, target, text) {
+    return createHash('sha256').update(`${configId}|${target}|${text}`).digest('hex');
+}
+export async function translateText(input) {
+    const text = (input.text ?? '').trim();
+    if (!text)
+        throw Object.assign(new Error('空文本'), { code: 'EMPTY_TEXT' });
+    const cfg = pickConfig(input.configId);
+    if (!cfg)
+        throw Object.assign(new Error('尚未配置 AI 翻译接口，请先到设置中添加'), { code: 'NO_AI_CONFIG' });
+    if (!cfg.url || !cfg.model)
+        throw Object.assign(new Error(`AI 配置「${cfg.name}」缺少接口地址或模型`), { code: 'AI_CONFIG_INCOMPLETE' });
+    const key = cacheKey(cfg.id, input.target, text);
+    if (input.useCache !== false && !input.noCache) {
+        const hit = db().prepare('SELECT translated FROM translate_cache WHERE key = ?').get(key);
+        if (hit)
+            return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
+    }
+    let lastError = null;
+    let plain = false;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+            const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain));
+            if (!translated)
+                throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+            if (looksLikeRefusal(translated) && !plain) {
+                plain = true;
+                lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
+                await sleep(400 * attempt);
+                continue;
+            }
+            db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)').run(key, translated, Date.now());
+            return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
+        }
+        catch (error) {
+            lastError = error;
+            const retryable = error?.code === 'AI_NETWORK' ||
+                error?.code === 'AI_BAD_JSON' ||
+                error?.code === 'AI_EMPTY' ||
+                error?.code === 'AI_REFUSAL' ||
+                error?.status === 429 ||
+                (Number(error?.status) >= 500 && Number(error?.status) < 600);
+            if (attempt < 3 && retryable) {
+                await sleep(600 * attempt);
+                continue;
+            }
+            throw error;
+        }
+    }
+    throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+}
+/** Streaming variant used by the draft composer (same behaviour as the browser extension). */
+export async function streamTranslateText(input, onDelta) {
+    const text = (input.text ?? '').trim();
+    if (!text)
+        throw Object.assign(new Error('空文本'), { code: 'EMPTY_TEXT' });
+    const cfg = pickConfig(input.configId);
+    if (!cfg)
+        throw Object.assign(new Error('尚未配置 AI 翻译接口，请先到设置中添加'), { code: 'NO_AI_CONFIG' });
+    if (!cfg.url || !cfg.model) {
+        throw Object.assign(new Error(`AI 配置「${cfg.name}」缺少接口地址或模型`), { code: 'AI_CONFIG_INCOMPLETE' });
+    }
+    const key = cacheKey(cfg.id, input.target, text);
+    if (!input.noCache) {
+        const hit = db().prepare('SELECT translated FROM translate_cache WHERE key = ?').get(key);
+        if (hit) {
+            onDelta(hit.translated);
+            return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
+        }
+    }
+    const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
+    /** Runs one streaming request; `plain` drops the custom prompt for refusals. */
+    const run = async (plain, withLimit) => {
+        const body = JSON.stringify({
+            model: cfg.model,
+            temperature: cfg.temperature ?? 0.2,
+            stream: true,
+            ...(withLimit ? { max_tokens: maxTokens } : {}),
+            messages: [
+                { role: 'system', content: plain ? plainPromptFor(input.target) : promptFor(cfg, input.target) },
+                { role: 'user', content: `${instructionFor(input.target)}\n\n\`\`\`\n${text}\n\`\`\`` },
+            ],
+        });
+        let res;
+        try {
+            res = await fetch(chatUrl(cfg.url), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
+                body,
+                signal: AbortSignal.timeout(120_000),
+            });
+            // Some providers reject `max_tokens`; retry once without it.
+            if (res.status === 400 && withLimit && /max_tokens|max_completion/i.test(await res.clone().text().catch(() => ''))) {
+                res = await fetch(chatUrl(cfg.url), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
+                    body: JSON.stringify({ ...JSON.parse(body), max_tokens: undefined }),
+                    signal: AbortSignal.timeout(120_000),
+                });
+            }
+        }
+        catch (e) {
+            throw Object.assign(new Error(`AI 接口连接失败：${e?.message ?? e}`), { code: 'AI_NETWORK' });
+        }
+        if (!res.ok) {
+            const raw = await res.text().catch(() => '');
+            throw Object.assign(new Error(`AI 接口返回 ${res.status}：${raw.slice(0, 200)}`), {
+                code: 'AI_HTTP',
+                status: res.status,
+            });
+        }
+        const contentType = res.headers.get('content-type') ?? '';
+        let full = '';
+        if (contentType.includes('text/event-stream') && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done)
+                    break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() ?? '';
+                for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (!trimmed.startsWith('data:'))
+                        continue;
+                    const payload = trimmed.slice(5).trim();
+                    if (!payload || payload === '[DONE]')
+                        continue;
+                    try {
+                        const parsed = JSON.parse(payload);
+                        const delta = parsed?.choices?.[0]?.delta?.content;
+                        if (typeof delta === 'string' && delta) {
+                            full += delta;
+                            // Reasoning models stream think blocks first; only surface content
+                            // once something outside the think tags exists.
+                            const visible = stripThinkingContent(full);
+                            if (visible)
+                                onDelta(visible);
+                        }
+                    }
+                    catch {
+                        /* ignore malformed keepalive */
+                    }
+                }
+            }
+        }
+        else {
+            const raw = await res.text();
+            try {
+                const json = JSON.parse(raw);
+                full = String(json?.choices?.[0]?.message?.content ?? json?.output_text ?? '');
+            }
+            catch {
+                full = raw;
+            }
+        }
+        return cleanTranslation(stripThinkingContent(full));
+    };
+    let translated = await withAiSlot(() => run(false, true));
+    // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
+    if (looksLikeRefusal(translated)) {
+        await sleep(400);
+        translated = await withAiSlot(() => run(true, true));
+    }
+    if (!translated)
+        throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+    db()
+        .prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')
+        .run(key, translated, Date.now());
+    onDelta(translated);
+    return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
+}
+export async function testConfig(cfg) {
+    const started = Date.now();
+    try {
+        await assertPublicHttpUrl(cfg.url);
+        const res = await fetch(chatUrl(cfg.url), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
+            body: JSON.stringify({
+                model: cfg.model,
+                temperature: 0,
+                messages: [
+                    { role: 'system', content: 'Reply with the single word OK.' },
+                    { role: 'user', content: 'ping' },
+                ],
+            }),
+            signal: AbortSignal.timeout(20_000),
+        });
+        const raw = await res.text();
+        const latencyMs = Date.now() - started;
+        if (!res.ok)
+            return { ok: false, status: res.status, latencyMs, error: raw.slice(0, 300) };
+        const json = JSON.parse(raw);
+        const sample = cleanTranslation(json?.choices?.[0]?.message?.content ?? '');
+        return { ok: true, status: res.status, latencyMs, sample: sample.slice(0, 40) };
+    }
+    catch (e) {
+        return { ok: false, latencyMs: Date.now() - started, error: e?.message ?? String(e) };
+    }
+}
+export async function listModels(input) {
+    await assertPublicHttpUrl(input.url);
+    const res = await fetch(modelsUrl(input.url), {
+        headers: { Authorization: `Bearer ${input.api_key}` },
+        signal: AbortSignal.timeout(20_000),
+    });
+    const raw = await res.text();
+    // Do not echo the upstream body: it could leak intranet responses.
+    if (!res.ok)
+        throw new Error(`模型列表返回 ${res.status}`);
+    const json = JSON.parse(raw);
+    const items = json?.data ?? json?.models ?? [];
+    return items.map((m) => m?.id ?? m?.name).filter((x) => typeof x === 'string');
+}
+/** OpenAI-compatible speech-to-text endpoint derived from the engine base URL. */
+export function transcriptionUrl(base) {
+    let url = base.trim().replace(/\/+$/, '');
+    url = url.replace(/\/chat\/completions$/i, '');
+    if (!/\/audio\/transcriptions$/i.test(url))
+        url += '/audio/transcriptions';
+    return url;
+}
+/** Transcribes an audio buffer with an OpenAI-compatible /audio/transcriptions endpoint. */
+export async function transcribeAudio(input) {
+    const cfg = pickConfig(input.configId);
+    if (!cfg)
+        throw Object.assign(new Error('尚未配置语音转文字接口，请先在设置里选择'), { code: 'NO_AI_CONFIG' });
+    if (!cfg.url)
+        throw Object.assign(new Error('语音接口缺少地址'), { code: 'AI_CONFIG_INCOMPLETE' });
+    const model = (input.model || '').trim() || 'whisper-1';
+    const stripped = model.includes(':') ? model.split(':')[0] : '';
+    const candidates = [model, ...(stripped && stripped !== model ? [stripped] : [])];
+    let lastError = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+        const usedModel = candidates[i];
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+            const form = new FormData();
+            form.append('file', new Blob([new Uint8Array(input.buffer)], { type: input.mimetype || 'audio/ogg' }), input.filename || 'voice.ogg');
+            form.append('model', usedModel);
+            form.append('response_format', 'json');
+            const { res, raw } = await withAiSlot(async () => {
+                const response = await fetch(transcriptionUrl(cfg.url), {
+                    method: 'POST',
+                    headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
+                    body: form,
+                    signal: AbortSignal.timeout(120_000),
+                });
+                // Read the body inside the slot too: a slow upload/download is still an
+                // in-flight request and counts against the provider's concurrency.
+                return { res: response, raw: await response.text() };
+            });
+            if (!res.ok) {
+                let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
+                if (res.status === 404)
+                    message = '该接口没有 /audio/transcriptions（不支持 Whisper 语音转文字）';
+                else if (res.status === 401 || res.status === 403)
+                    message = `语音接口鉴权失败（${res.status}）`;
+                else if (res.status === 429)
+                    message = '语音接口请求过于频繁（429），请稍后再试';
+                else if (res.status === 503)
+                    message = '语音接口当前没有可用的语音模型（503）';
+                lastError = Object.assign(new Error(message), { code: 'ASR_HTTP', status: res.status });
+                const retryable = res.status === 429 || res.status >= 500;
+                if (attempt < 2 && retryable) {
+                    await sleep(800);
+                    continue;
+                }
+                // A model suffix such as `:free` is often a display name, not an API id.
+                if (i + 1 < candidates.length && ![401, 403, 404].includes(res.status))
+                    break;
+                throw lastError;
+            }
+            let json = {};
+            try {
+                json = JSON.parse(raw);
+            }
+            catch {
+                lastError = Object.assign(new Error(`语音接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'ASR_BAD_JSON' });
+                if (i + 1 < candidates.length)
+                    break;
+                throw lastError;
+            }
+            const text = String(json?.text ?? '').trim();
+            if (!text) {
+                lastError = Object.assign(new Error('语音转文字结果为空'), { code: 'ASR_EMPTY' });
+                if (i + 1 < candidates.length)
+                    break;
+                throw lastError;
+            }
+            return { text, configId: cfg.id, model: usedModel };
+        }
+    }
+    throw lastError ?? Object.assign(new Error('语音转文字失败'), { code: 'ASR_UNKNOWN' });
+}

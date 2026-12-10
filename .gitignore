@@ -1,5 +1,5 @@
 node_modules/
-dist/
+!web/dist/
 data/
 *.db
 *.db-wal
@@ -15,3 +15,5 @@ web/android/capacitor-cordova-android-plugins/build/
 *.keystore
 
 *.tsbuildinfo
+
+!server/dist/
