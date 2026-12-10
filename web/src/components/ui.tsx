@@ -54,19 +54,19 @@ export const IconTerminal = svg(<><path d="M4 17l6-6-6-6" /><path d="M12 19h8" /
 export const IconSearchOff = IconSearch;
 
 export function Avatar({ name, size = 48, src }: { name: string; size?: number; src?: string | null }) {
-  const [failed, setFailed] = React.useState(false);
+  const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
   const seed = Array.from(name || '?').reduce((a, c) => a + c.charCodeAt(0), 0);
   const hue = seed % 360;
   const hue2 = (hue + 45) % 360;
   const initials = (name || '?').trim().slice(0, 1).toUpperCase() + ((name || '').trim().length > 1 ? (name || '').trim().slice(1, 2) : '');
-  if (src && !failed) {
+  if (src && src !== failedSrc) {
     return (
       <img
         className="avatar avatar-img"
         src={avatarSrc(src) ?? undefined}
         alt={name}
         style={{ width: size, height: size }}
-        onError={() => setFailed(true)}
+        onError={() => setFailedSrc(src)}
       />
     );
   }

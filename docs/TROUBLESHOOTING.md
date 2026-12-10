@@ -392,6 +392,29 @@
 验证覆盖：27 项浏览器回归、18 项服务端回归、真实 HTTP 服务的 API 与签名 Webhook 冒烟、桌面及 390px 手机视口。
 所有测试使用独立数据或本地 fixture，没有向真实客户发送消息。APK 核对版本与签名；通知直达、后台保活及系统文件打开仍需 Android 真机确认。
 
+### v0.9.36（历史会话排序 / 头像 API 补拉）
+
+43. **发现会话的时间不是消息时间**：新会话以 0 表示未知时间，不能以 `Date.now()` 初始化 `last_message_at` 再用 MAX 合并历史日期。
+    会话列表、详情和通讯录统一优先读取实际最后消息时间，兼容旧版本已污染的同步时间；无本地消息时使用网关聊天日期。
+    列表保留置顶优先，再按真实日期倒序。历史导入期间收到的实时消息仍按其真实时间排在前面。
+44. **通讯录不保证有头像**：OpenWA 官方文档说明 `profilePicUrl` 是可选缓存字段，缺失不代表 WhatsApp 上没有头像。
+    使用 `GET /sessions/:sessionId/contacts/:contactId/profile-picture` 补拉当前头像；联系人资料、单会话历史、账号历史与全部同步使用同一条补拉链路。
+    群头像使用 `GET /sessions/:sessionId/groups/:groupId/picture`。旧的通讯录缓存仅填空，避免新头像查询失败时覆盖已有图片。
+45. **批量头像返回可能不完整**：每批最多 50 个，网关在超时前只返回已完成的 ID。
+    对省略项分成最多 5 个一组重试一次；一批失败时保留其他批已成功的结果。仍未取得头像的会话再使用单头像端点。
+    `url: null` 可能表示对方无头像或隐私不可见；临时失败保留已有图片，不能承诺所有联系人都能显示头像。
+46. **LID 不等于同一串数字的手机号**：头像查询和本地缓存区分 `@lid`、手机号以及所属账号。
+    去重不能把尚未解析的 LID 数字改成 `@c.us`；只有已知的手机号映射才用于合并或补查。
+47. **图片失败状态随地址变化**：前端按失败的具体 URL 显示占位，收到新的头像 URL 后重新加载，避免第一次失败后永久显示首字母。
+
+官方 API 依据：[OpenWA API specification](https://github.com/rmyndharis/OpenWA/blob/main/docs/06-api-specification.md)。
+更新后已有会话排序立即使用真实消息时间；在「设置 → 同步 → 全部同步」可补拉已完成历史同步会话的头像，无需重置或清空聊天。
+
+本版验证：42 项服务端回归（含 24 项历史与头像用例）、28 项浏览器回归，独立 HTTP 服务的鉴权、日期、置顶、头像与桌面/390px 手机冒烟全部通过。
+APK 为 0.9.36 / code 85；普通 `apksigner verify --verbose --print-certs` 退出 0，v1/v2 签名通过，证书与 code 84 相同。
+META-INF 元数据仍有与上版相同的告警；APK 内 12 个网页文件与 `web/dist` 的 SHA-256 一致。Android 真机安装和原生后台行为未验证。
+根 APK SHA-256：`BA9C71D419F67DC33F0F9DA967300EE69EF887C07DFDAE9AAED8E0DE53E26625`。
+
 ---
 
 ## 十、测试与验证方法
@@ -416,7 +439,7 @@
    - APK versionCode 递增。
 5. **自动回归**（从仓库根目录运行，先分别构建 server / web）：
    ```powershell
-   node --test scripts/audit-regression.test.mjs
+   node --test --test-timeout=15000 scripts/audit-regression.test.mjs scripts/history-avatar-regression.test.mjs
    $env:PUPPETEER_MODULE='C:\Users\x9981\AppData\Local\Temp\shots\node_modules\puppeteer-core'
    node --test --test-timeout=18000 scripts/ui-regression.test.mjs
    ```

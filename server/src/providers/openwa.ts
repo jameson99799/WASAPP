@@ -369,16 +369,45 @@ export async function listContacts(account: ProviderAccount, sessionId: string, 
   return asArray(data, 'contacts');
 }
 
-/** Batch profile pictures (max 50 per request). */
+/** Batch pictures. A timeout can omit later ids; those need a smaller retry. */
 export async function getProfilePictures(
   account: ProviderAccount,
   sessionId: string,
   ids: string[],
 ): Promise<Record<string, string | null>> {
-  if (ids.length === 0) return {};
-  const qs = new URLSearchParams({ ids: ids.slice(0, 50).join(',') });
-  const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`);
-  return data?.pictures ?? {};
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  const pictures: Record<string, string | null> = {};
+  const read = async (batch: string[]) => {
+    const qs = new URLSearchParams({ ids: batch.join(',') });
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`, 30_000, 2);
+    for (const id of batch) {
+      if (!Object.prototype.hasOwnProperty.call(data?.pictures ?? {}, id)) continue;
+      const url = data.pictures[id];
+      pictures[id] = typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+    }
+  };
+  for (let i = 0; i < unique.length; i += 50) {
+    const batch = unique.slice(i, i + 50);
+    // A failed chunk must not discard photos already obtained for other ids.
+    await read(batch).catch(() => {});
+    const missing = batch.filter((id) => !(id in pictures));
+    // One bounded retry in chunks of five matches the gateway's concurrency.
+    for (let j = 0; j < missing.length; j += 5) {
+      await read(missing.slice(j, j + 5)).catch(() => {});
+    }
+  }
+  return pictures;
+}
+
+/** Unlike contact metadata, this endpoint asks WhatsApp for the current photo. */
+export async function getProfilePicture(account: ProviderAccount, sessionId: string, id: string): Promise<string | null> {
+  const data = await apiGet(
+    account,
+    `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(id)}/profile-picture`,
+    20_000,
+    1,
+  );
+  return typeof data?.url === 'string' && /^https?:\/\//i.test(data.url) ? data.url : null;
 }
 
 /** Single contact lookup (name, pushName, verifiedName, avatar). */

@@ -216,7 +216,6 @@ export function ensureConversation(accountId, waChatId, contactName, isGroup = f
         return existing;
     }
     const waId = waChatId.replace(/@.*$/, '');
-    const now = Date.now();
     // A directory sync can already have created this contact without a
     // conversation; reusing it avoids a UNIQUE(account_id, wa_id) violation
     // that used to drop the first inbound message.
@@ -240,7 +239,7 @@ export function ensureConversation(accountId, waChatId, contactName, isGroup = f
             contactId = stored.id;
     }
     const convId = uid('conv');
-    db.prepare('INSERT INTO conversations (id, account_id, contact_id, wa_chat_id, target_lang, unread, pinned, is_group, last_message_at) VALUES (?,?,?,?,?,0,0,?,?)').run(convId, accountId, contactId, waChatId, getSetting('default_lang', 'zh'), isGroup ? 1 : 0, now);
+    db.prepare('INSERT INTO conversations (id, account_id, contact_id, wa_chat_id, target_lang, unread, pinned, is_group, last_message_at) VALUES (?,?,?,?,?,0,0,?,?)').run(convId, accountId, contactId, waChatId, getSetting('default_lang', 'zh'), isGroup ? 1 : 0, 0);
     return db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId);
 }
 function dtoFrom(conv, contact, last) {
@@ -258,7 +257,9 @@ function dtoFrom(conv, contact, last) {
         syncTotal: conv.sync_total ?? 0,
         syncFetched: conv.sync_fetched ?? 0,
         lastSyncedAt: conv.last_synced_at ?? null,
-        lastMessageAt: conv.last_message_at,
+        // Older builds stored the sync time here. Prefer the actual last message,
+        // including when a re-sync has corrected that message's timestamp.
+        lastMessageAt: last?.created_at ?? conv.last_message_at,
         contact: {
             id: contact.id,
             name: contact.name,
@@ -343,7 +344,8 @@ export function listConversations(accountId) {
         about: r._ct_about,
         is_my_contact: r._ct_is_my_contact,
         lid: r._ct_lid,
-    }, r._last_msg_id ? lastById.get(r._last_msg_id) : undefined));
+    }, r._last_msg_id ? lastById.get(r._last_msg_id) : undefined))
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastMessageAt - a.lastMessageAt || a.id.localeCompare(b.id));
 }
 const AUDIO_FILE_EXTENSION = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|webm|flac|mpeg|mpga)$/i;
 const ANY_FILE_EXTENSION = /\.[A-Za-z0-9]{1,8}$/;
@@ -967,10 +969,11 @@ export async function discoverAccountChats(accountId, limit = 500) {
         else
             updated += 1;
         const at = toMillis(chat?.timestamp) ?? toMillis(chat?.lastMessage?.timestamp) ?? 0;
-        // Never write 0 into last_message_at: a chat discovered without a
-        // timestamp would otherwise sink to the very bottom of the list forever.
+        // Replace fabricated discovery times from older builds, while keeping any
+        // newer message received locally during this request.
         if (at > 0) {
-            db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
+            db.prepare(`UPDATE conversations SET last_message_at = MAX(?, COALESCE(
+        (SELECT MAX(created_at) FROM messages WHERE conversation_id = ?), 0)) WHERE id = ?`).run(at, conv.id, conv.id);
         }
         if (rawName && !/^[+\d\s()-]+$/.test(rawName)) {
             db.prepare('UPDATE contacts SET name = CASE WHEN is_my_contact = 1 THEN name ELSE ? END WHERE id = ?').run(rawName, conv.contact_id);
@@ -1579,7 +1582,32 @@ export async function starMessageById(messageId, star) {
     broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
     return messageDto(updated);
 }
-/** Sends a typing/recording/paused presence indicator. */
+/** Use only identities actually known for this peer; a LID is not a phone. */
+function contactPictureIds(jid, phone = '', lid = '') {
+    const primary = String(jid ?? '').trim().replace(/^([^@]*):\d+@/, '$1@');
+    const ids = [primary];
+    if (phone && !/@lid$/i.test(phone)) {
+        const digits = phone.replace(/@.*$/, '').replace(/\D/g, '');
+        if (digits)
+            ids.push(`${digits}@c.us`);
+    }
+    if (lid)
+        ids.push(`${lid.replace(/@.*$/, '')}@lid`);
+    if (/@(?:c\.us|s\.whatsapp\.net)$/i.test(primary)) {
+        const digits = primary.replace(/@.*$/, '');
+        ids.push(`${digits}@c.us`, `${digits}@s.whatsapp.net`);
+    }
+    return Array.from(new Set(ids.filter(Boolean)));
+}
+async function fetchContactPicture(pa, sessionId, ids) {
+    const { getProfilePicture } = await import('./providers/openwa.js');
+    for (const id of ids) {
+        const url = await getProfilePicture(pa, sessionId, id).catch(() => null);
+        if (url)
+            return url;
+    }
+    return null;
+}
 /** Profile picture URL for one contact JID (used by shared contact cards). */
 export async function getContactAvatar(accountId, jid) {
     const account = accountRow(accountId);
@@ -1598,23 +1626,29 @@ export async function getContactAvatar(accountId, jid) {
     // A contact we already know may carry the avatar from an earlier sync; this
     // avoids a gateway round-trip (and works when OpenWA is momentarily busy).
     try {
+        const isLid = /@lid$/i.test(id);
+        const identity = isLid
+            ? `(ct.lid = ? OR EXISTS (SELECT 1 FROM conversations c WHERE c.account_id = ct.account_id
+          AND c.contact_id = ct.id AND c.wa_chat_id = ?))`
+            : `(ct.wa_id IN (?, ?, ?)) AND COALESCE(ct.lid, '') != ?
+         AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.account_id = ct.account_id
+           AND c.contact_id = ct.id AND c.wa_chat_id = ?)`;
         const local = getDb()
-            .prepare("SELECT avatar FROM contacts WHERE account_id = ? AND avatar IS NOT NULL AND avatar != '' AND (wa_id = ? OR wa_id = ? OR lid = ? OR wa_id LIKE ?) LIMIT 1")
-            .get(accountId, `${digits}@c.us`, digits, `${digits}@lid`, `${digits}@%`);
+            .prepare(`SELECT ct.avatar FROM contacts ct WHERE ct.account_id = ? AND ct.avatar IS NOT NULL
+           AND ct.avatar != '' AND ${identity} LIMIT 1`)
+            .get(accountId, ...(isLid ? [digits, id] : [digits, `${digits}@c.us`, `${digits}@s.whatsapp.net`, digits, `${digits}@lid`]));
         if (local?.avatar)
             return local.avatar;
     }
     catch {
         /* best effort */
     }
-    const { getProfilePictures, getContactById, normalizeChatId } = await import('./providers/openwa.js');
+    const { getProfilePictures, getContactById } = await import('./providers/openwa.js');
     // Ask one id form at a time: a single unknown JID can make some OpenWA
     // versions reject the whole batch, which would hide a valid avatar.
-    const batches = [
-        [`${digits}@c.us`],
-        Array.from(new Set([`${digits}@s.whatsapp.net`, `${digits}@lid`, normalizeChatId(id)])),
-    ];
-    for (const batch of batches) {
+    const candidates = contactPictureIds(id.includes('@') ? id : `${digits}@c.us`);
+    for (const candidate of candidates) {
+        const batch = [candidate];
         const pictures = await getProfilePictures(pa, sessionId, batch).catch(() => ({}));
         for (const candidate of batch) {
             const url = pictures[candidate];
@@ -1622,9 +1656,11 @@ export async function getContactAvatar(accountId, jid) {
                 return url;
         }
     }
-    // The batch endpoint may not know a number that is not in the address book;
-    // the single-contact endpoint resolves it and returns its current photo.
-    for (const candidate of batches.flat().slice(0, 2)) {
+    const currentPicture = await fetchContactPicture(pa, sessionId, candidates);
+    if (currentPicture)
+        return currentPicture;
+    // Older gateways can expose only the cached URL on contact metadata.
+    for (const candidate of candidates) {
         const contact = await getContactById(pa, sessionId, candidate);
         const url = contact?.profilePicUrl ?? contact?.avatar ?? contact?.profilePicture ?? null;
         if (url)
@@ -3272,11 +3308,13 @@ export function listPinnedMessages(conversationId, limit = 5) {
 /** Contacts with their conversation id (if a chat exists). */
 export function listContacts(accountId) {
     const rows = getDb()
-        .prepare(`SELECT ct.*, c.id AS conversation_id, c.last_message_at, c.unread, c.is_group
+        .prepare(`SELECT ct.*, c.id AS conversation_id, c.unread, c.is_group,
+         COALESCE((SELECT created_at FROM messages m WHERE m.conversation_id = c.id
+           ORDER BY created_at DESC LIMIT 1), c.last_message_at, 0) AS last_message_at
        FROM contacts ct
        LEFT JOIN conversations c ON c.contact_id = ct.id
        WHERE (? IS NULL OR ct.account_id = ?)
-       ORDER BY COALESCE(c.last_message_at, 0) DESC, ct.name COLLATE NOCASE ASC
+       ORDER BY last_message_at DESC, ct.name COLLATE NOCASE ASC
        LIMIT 1000`)
         .all(accountId ?? null, accountId ?? null);
     return rows.map((r) => ({
@@ -3445,8 +3483,11 @@ export async function dedupeAccountConversations(accountId) {
             }
             if (!phone && !/@lid$/i.test(row.wa_chat_id) && chatDigits.length < 14)
                 phone = chatDigits;
-            if (!phone)
-                phone = phoneDigits(row.contact_wa);
+            // ensureConversation stores the raw LID digits in wa_id until resolved.
+            // Those digits are not evidence of a phone number.
+            const contactPhone = phoneDigits(row.contact_wa);
+            if (!phone && (!/@lid$/i.test(row.wa_chat_id) || contactPhone !== chatDigits))
+                phone = contactPhone;
             if (phone)
                 canonicalizeConversation(row.id, phone);
         }
@@ -3495,7 +3536,8 @@ export async function refreshConversationContact(conversationId) {
         let contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id);
         const convChatId = conv.wa_chat_id;
         const digits = phoneDigits(contact?.wa_id);
-        const candidates = [convChatId, digits ? `${digits}@c.us` : ''].filter((v, i, arr) => v && arr.indexOf(v) === i);
+        const knownPhone = /@lid$/i.test(convChatId) && digits === convChatId.split('@')[0] ? '' : digits;
+        const candidates = contactPictureIds(convChatId, knownPhone, contact?.lid ?? '');
         let info = null;
         for (const candidate of candidates) {
             info = await getContactById(pa, sessionId, candidate);
@@ -3553,7 +3595,7 @@ export async function refreshConversationContact(conversationId) {
             if (info.isBusiness || info.isEnterprise)
                 db.prepare('UPDATE contacts SET is_business = 1 WHERE id = ?').run(conv.contact_id);
             if (info.profilePicUrl)
-                db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(info.profilePicUrl, conv.contact_id);
+                db.prepare("UPDATE contacts SET avatar = COALESCE(NULLIF(avatar, ''), ?) WHERE id = ?").run(info.profilePicUrl, conv.contact_id);
             db.prepare('UPDATE contacts SET is_my_contact = ? WHERE id = ?').run(isMyContact ? 1 : 0, conv.contact_id);
         }
         // Remember the private id even when the phone cannot be resolved (display falls back to pushName).
@@ -3565,18 +3607,21 @@ export async function refreshConversationContact(conversationId) {
             conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(resolvedId) ?? conv;
             contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(conv.contact_id);
         }
-        if (!contact?.avatar) {
-            try {
-                const chatId = phone ? `${phone}@c.us` : conv.wa_chat_id;
-                const pics = await getProfilePictures(pa, sessionId, [chatId]);
-                const url = pics[chatId];
-                if (url)
-                    db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, conv.contact_id);
-            }
-            catch {
-                /* ignore */
+        // Saved URLs expire. Always ask the picture API during an explicit refresh,
+        // preserving the original LID if the conversation was canonicalized above.
+        const pictureIds = contactPictureIds(convChatId, phone, contact?.lid ?? '');
+        let picture = await fetchContactPicture(pa, sessionId, pictureIds);
+        if (!picture) {
+            for (const id of pictureIds) {
+                const pics = await getProfilePictures(pa, sessionId, [id]).catch(() => ({}));
+                if (pics[id]) {
+                    picture = pics[id];
+                    break;
+                }
             }
         }
+        if (picture)
+            db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(picture, conv.contact_id);
     }
     const dto = conversationDto(resolvedId);
     if (dto)
@@ -3821,7 +3866,7 @@ export async function refreshAccountDirectory(accountId) {
             if (existing) {
                 db.prepare(`UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
              push_name = COALESCE(NULLIF(?, ''), push_name),
-             avatar = COALESCE(NULLIF(?, ''), avatar),
+             avatar = COALESCE(NULLIF(avatar, ''), NULLIF(?, '')),
              is_my_contact = CASE WHEN ? != '' THEN 1 ELSE is_my_contact END,
              lid = COALESCE(NULLIF(?, ''), lid) WHERE id = ?`).run(savedName, savedName, pushName, avatar, savedName, /@lid$/i.test(waRaw) ? waRaw.replace(/@.*$/, '') : '', existing.id);
                 updated += 1;
@@ -3837,20 +3882,18 @@ export async function refreshAccountDirectory(accountId) {
     }
     // Unsaved chats still deserve an avatar: batch-fetch by conversation id.
     const convs = db
-        .prepare("SELECT c.id, c.wa_chat_id, c.contact_id FROM conversations c WHERE c.account_id = ? AND c.is_group = 0")
+        .prepare(`SELECT c.id, c.wa_chat_id, c.contact_id, ct.wa_id, ct.lid FROM conversations c
+      JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND c.is_group = 0`)
         .all(accountId);
     for (let i = 0; i < convs.length; i += 50) {
         const chunk = convs.slice(i, i + 50);
-        try {
-            const pics = await getProfilePictures(pa, sessionId, chunk.map((c) => normalizeChatId(c.wa_chat_id)));
-            for (const c of chunk) {
-                const url = pics[normalizeChatId(c.wa_chat_id)];
-                if (url)
-                    db.prepare("UPDATE contacts SET avatar = ? WHERE id = ? AND (avatar IS NULL OR avatar = '')").run(url, c.contact_id);
-            }
-        }
-        catch {
-            /* best effort */
+        const pics = await getProfilePictures(pa, sessionId, chunk.map((c) => normalizeChatId(c.wa_chat_id)))
+            .catch(() => ({}));
+        for (const c of chunk) {
+            const ids = contactPictureIds(c.wa_chat_id, /@lid$/i.test(c.wa_chat_id) && c.wa_id === c.wa_chat_id.split('@')[0] ? '' : c.wa_id, c.lid ?? '');
+            const url = pics[normalizeChatId(c.wa_chat_id)] || await fetchContactPicture(pa, sessionId, ids);
+            if (url)
+                db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, c.contact_id);
         }
     }
     return updated;
@@ -4054,7 +4097,7 @@ export async function syncAccountHistory(accountId, opts = {}) {
         const avatar = contact?.profilePicUrl ?? null;
         const conv = ensureConversation(accountId, waChatId, name, Boolean(chat?.isGroup));
         conversations += 1;
-        db.prepare('UPDATE contacts SET avatar = COALESCE(?, avatar) WHERE id = ?').run(avatar, conv.contact_id);
+        db.prepare("UPDATE contacts SET avatar = COALESCE(NULLIF(avatar, ''), ?) WHERE id = ?").run(avatar, conv.contact_id);
         const phone = String(chat?.phone || contact?.number || '').trim();
         if (/^\d+$/.test(phone)) {
             try {
@@ -4067,8 +4110,7 @@ export async function syncAccountHistory(accountId, opts = {}) {
         if (rawName && !/^\d+$/.test(rawName)) {
             db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(rawName, conv.contact_id);
         }
-        if (!avatar)
-            avatarIds.push(chatId);
+        avatarIds.push(chatId);
         let maxAt = 0;
         try {
             const rows = await listMessagesForChat(pa, sessionId, chatId, perChat);
@@ -4113,23 +4155,21 @@ export async function syncAccountHistory(accountId, opts = {}) {
         }
         await sleep(160);
     }
-    // Avatars for chats that were not in the address book (max 50 per request).
+    // Address-book URLs are optional and can be stale. Resolve every requested
+    // chat, including null/omitted batch entries, through the current photo API.
     for (let i = 0; i < avatarIds.length; i += 50) {
-        try {
-            const pics = await getProfilePictures(pa, sessionId, avatarIds.slice(i, i + 50));
-            for (const [id, url] of Object.entries(pics)) {
-                if (!url)
-                    continue;
-                const waChatId = normalizeChatId(id);
-                const found = db
-                    .prepare('SELECT contact_id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
-                    .get(accountId, waChatId);
-                if (found)
-                    db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(url, found.contact_id);
-            }
-        }
-        catch {
-            /* avatars are best-effort */
+        const ids = avatarIds.slice(i, i + 50);
+        const pics = await getProfilePictures(pa, sessionId, ids).catch(() => ({}));
+        for (const id of ids) {
+            const found = db
+                .prepare('SELECT id, contact_id, is_group FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
+                .get(accountId, normalizeChatId(id));
+            if (!found)
+                continue;
+            if (pics[id])
+                db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(pics[id], found.contact_id);
+            else
+                await refreshConversationContact(found.id).catch(() => { });
         }
         await sleep(400);
     }
@@ -4149,27 +4189,8 @@ export async function syncConversationHistory(conversationId, limit = 100) {
     const sessionId = String(pa.config.sessionId ?? '');
     if (!sessionId)
         throw new Error('账号尚未连接（缺少 sessionId）');
-    const { listMessagesForChat, listContacts, normalizeChatId } = await import('./providers/openwa.js');
+    const { listMessagesForChat } = await import('./providers/openwa.js');
     const rows = await listMessagesForChat(pa, sessionId, conv.wa_chat_id, Math.min(Math.max(limit, 1), 100));
-    // Refresh this contact's name/avatar from the address book (best effort).
-    try {
-        const contacts = await listContacts(pa, sessionId, 1000);
-        const digits = conv.wa_chat_id.replace(/@.*$/, '');
-        const contact = contacts.find((c) => String(c?.id ?? '') === conv.wa_chat_id ||
-            normalizeChatId(String(c?.id ?? '')) === conv.wa_chat_id ||
-            String(c?.number ?? '') === digits);
-        if (contact) {
-            const rawName = String(contact.name || contact.pushName || '').trim();
-            const db2 = getDb();
-            if (rawName && !/^\d+$/.test(rawName))
-                db2.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(rawName, conv.contact_id);
-            if (contact.profilePicUrl)
-                db2.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(contact.profilePicUrl, conv.contact_id);
-        }
-    }
-    catch {
-        /* best effort */
-    }
     let inserted = 0;
     for (const m of rows) {
         const text = extractMessageText(m);
@@ -4192,6 +4213,7 @@ export async function syncConversationHistory(conversationId, limit = 100) {
         if (result)
             inserted += 1;
     }
+    await refreshConversationContact(conversationId).catch(() => { });
     broadcast({ type: 'history.synced', accountId: conv.account_id, conversationId, messages: inserted });
     return { messages: inserted };
 }

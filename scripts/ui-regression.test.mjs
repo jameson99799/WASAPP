@@ -59,7 +59,15 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/ws-ticket') result = { ticket: 'fixture' };
     else if (endpoint === '/conversations') result = conversations
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
-      .map((c) => state.sameNames ? { ...c, contact: { ...c.contact, name: 'Shared display name' } } : c);
+      .map((c) => ({ ...c, contact: { ...c.contact,
+        ...(state.sameNames ? { name: 'Shared display name' } : {}),
+        ...(state.avatars?.[c.id] ? { avatar: state.avatars[c.id] } : {}),
+      } }));
+    else if (endpoint === '/avatar') {
+      state.avatarRequests = (state.avatarRequests ?? 0) + 1;
+      res.writeHead(404).end('expired');
+      return;
+    }
     else if (endpoint === '/ai-configs') result = [];
     else if (endpoint === '/templates') result = [{ id: 'template', title: '中文话术', body: 'English only', bodyZh: '中文只作对照', category: '问候', lang: 'en', sort: 0 }];
     else if (endpoint === '/settings') {
@@ -72,7 +80,7 @@ const server = createServer(async (req, res) => {
       translateHotkey: 'F4', hotkeyRepeatSeconds: 5, timeColor: '#667781', chatSyncLimit: 500,
       accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1' };
     }
-    else if (endpoint === '/version') result = { version: '0.9.35', apkUrl: '' };
+    else if (endpoint === '/version') result = { version: '0.9.36', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
     else if (endpoint.endsWith('/connect')) result = { status: 'qr', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
     else if (endpoint.endsWith('/qr')) { state.qrPolls++; result = { status: 'disconnected' }; }
@@ -553,4 +561,19 @@ test('refreshing recent messages preserves previously loaded older history', asy
   for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'messages.translated', conversationId: 'chat-a' }));
   await page.waitForNetworkIdle();
   assert.match(await page.$eval('.messages', (el) => el.textContent), /Earlier from A/);
+});
+
+test('a new avatar URL is loaded after the previous avatar failed', async (t) => {
+  const page = await pageFor(t);
+  scenario.avatars = { 'chat-a': 'https://pps.whatsapp.net/expired.jpg' };
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForFunction(() => document.querySelector('.conv .avatar')?.tagName === 'SPAN');
+  await page.waitForResponse((res) => res.url().includes('/api/avatar?'));
+  await page.waitForNetworkIdle();
+  assert.ok(scenario.avatarRequests > 0, 'the expired URL must actually fail first');
+  scenario.avatars['chat-a'] = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=';
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForNetworkIdle();
+  assert.equal(await page.$eval('.conv .avatar', (el) => el.tagName), 'IMG');
+  assert.equal(await page.$eval('.conv img.avatar', (el) => el.complete && el.naturalWidth > 0), true);
 });
