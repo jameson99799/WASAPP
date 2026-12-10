@@ -10,7 +10,28 @@ import { consumeWsTicket, verifyToken } from './auth.js';
 import { registerRoutes } from './routes.js';
 import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024 });
+/**
+ * Optional TLS so the service can answer `https://` directly (no nginx, no new
+ * dependencies). Plain HTTP to an overseas server is increasingly disrupted on
+ * mainland networks (RST injection / throttling per ISP and time of day), which
+ * is why operators suddenly need a VPN. Set TLS_CERT_PATH + TLS_KEY_PATH to a
+ * real domain's certificate (Let's Encrypt) and the SAME port serves HTTPS.
+ */
+function httpsOptions() {
+    const certPath = process.env.TLS_CERT_PATH ?? '';
+    const keyPath = process.env.TLS_KEY_PATH ?? '';
+    if (!certPath || !keyPath)
+        return undefined;
+    try {
+        return { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) };
+    }
+    catch (e) {
+        console.error(`TLS 证书读取失败（TLS_CERT_PATH=${certPath}, TLS_KEY_PATH=${keyPath}）：${e?.message ?? e}`);
+        process.exit(1);
+    }
+}
+const tls = httpsOptions();
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024, ...(tls ? { https: tls } : {}) });
 await app.register(cors, {
     origin: true,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -167,7 +188,7 @@ if (!process.env.ACCESS_KEY || !process.env.TOKEN_SECRET) {
     app.log.warn('ACCESS_KEY / TOKEN_SECRET 未在 .env 中设置，正在使用默认值；公网部署请务必修改（settings 里的访问密钥优先于 .env）。');
 }
 await app.listen({ port: config.port, host: config.host });
-app.log.info(`WA 客服台 API ready: http://localhost:${config.port}  (access key: ${(config.accessKey ?? '').slice(0, 3)}***)`);
+app.log.info(`WA 客服台 API ready: ${tls ? 'https' : 'http'}://localhost:${config.port}  (access key: ${(config.accessKey ?? '').slice(0, 3)}***)`);
 void ensureWebhooks()
     .then((n) => {
     if (n > 0)

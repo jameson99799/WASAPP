@@ -515,6 +515,20 @@ META-INF 元数据保留与上版相同的告警；根 APK 与构建产物相同
 本版验证：99 项服务端回归、54 项浏览器回归全部通过；独立 HTTP 服务使用隔离 SQLite 和本地网关/模型，以默认 750ms 读取间隔验证鉴权、文字绕过缓存、语音转写/翻译、签名附件补齐、ZIP 下载与查看器、切换会话后的类型与译文隐藏、群资料首帧 4ms 及桌面/390px 手机交互，截图已检查，无页面脚本异常或横向溢出。
 APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 签名有效，证书 SHA-256 仍为 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；META-INF 元数据保留与上版相同的告警，根 APK 与构建产物相同，包内 12 个网页文件与 `web/dist` SHA-256 一致。
 根 APK SHA-256：`BACB9EB207A4033B32EED46303D29F1304E3C71F6A5F5BB4CB2362D38375AEE5`。
+
+### v0.9.40 补充（境内直连境外服务器被干扰）
+
+现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。
+长期解是改用 TLS；服务器已内置 HTTPS 直出（无新依赖、默认关闭），在 systemd 环境变量里加：
+
+```ini
+TLS_CERT_PATH=/etc/letsencrypt/live/你的域名/fullchain.pem
+TLS_KEY_PATH=/etc/letsencrypt/live/你的域名/privkey.pem
+PUBLIC_BASE_URL=https://你的域名:端口
+```
+
+`systemctl restart wasapp-api` 后同一端口直接提供 HTTPS（webhook 注册会随之使用 https 地址）；手机端在登录页把服务器地址改成 `https://你的域名:端口`。证书用 Let's Encrypt 免费签发；注意 Android 7.0 以下系统不内置 ISRG Root X1，老设备可能不信任该证书（APK minSdk 为 22，极旧手机需留意）。备选：域名套 CDN（免费 TLS，需放行 CDN 回源 IP）、临时换端口（不稳定）。证书文件缺失时服务会明确报错并拒绝启动，不会退回明文。
+验证：本地生成证书实测 `/health` 经 HTTPS 返回 200；错误路径（证书文件不存在）明确中文报错并退出。
 真机仍未连接，覆盖安装、原生通知直达及后台行为未实机验证。没有向真实客户发送测试消息。
 
 ---
