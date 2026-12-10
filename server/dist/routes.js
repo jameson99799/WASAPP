@@ -753,7 +753,9 @@ export async function registerRoutes(app) {
     });
     // ---------- templates ----------
     app.get('/api/templates', async () => {
-        return getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all();
+        const rows = getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all();
+        // body_zh → bodyZh：中文对照只用于显示，发送永远用 body（英文原文）
+        return rows.map((r) => ({ ...r, bodyZh: r.body_zh ?? null }));
     });
     app.post('/api/templates', async (req, reply) => {
         const body = (req.body ?? {});
@@ -761,8 +763,8 @@ export async function registerRoutes(app) {
             return reply.code(400).send({ error: '标题和内容不能为空' });
         const id = uid('tpl');
         getDb()
-            .prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)')
-            .run(id, String(body.title), String(body.body), String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
+            .prepare('INSERT INTO templates (id, title, body, body_zh, category, lang, sort) VALUES (?,?,?,?,?,?,?)')
+            .run(id, String(body.title), String(body.body), body.bodyZh ? String(body.bodyZh) : null, String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
         return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
     });
     app.patch('/api/templates/:id', async (req, reply) => {
@@ -772,8 +774,8 @@ export async function registerRoutes(app) {
             return reply.code(404).send({ error: '话术不存在' });
         const body = (req.body ?? {});
         getDb()
-            .prepare('UPDATE templates SET title = ?, body = ?, category = ?, lang = ?, sort = ? WHERE id = ?')
-            .run(body.title ?? row.title, body.body ?? row.body, body.category ?? row.category, body.lang ?? row.lang, body.sort ?? row.sort, id);
+            .prepare('UPDATE templates SET title = ?, body = ?, body_zh = ?, category = ?, lang = ?, sort = ? WHERE id = ?')
+            .run(body.title ?? row.title, body.body ?? row.body, body.bodyZh !== undefined ? (body.bodyZh ? String(body.bodyZh) : null) : (row.body_zh ?? null), body.category ?? row.category, body.lang ?? row.lang, body.sort ?? row.sort, id);
         return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
     });
     app.delete('/api/templates/:id', async (req) => {
@@ -788,13 +790,14 @@ export async function registerRoutes(app) {
     app.post('/api/templates/import', async (req, reply) => {
         const payload = (req.body ?? {});
         const items = [];
-        const push = (title, category, body, lang, sort) => {
+        const push = (title, category, body, bodyZh, lang, sort) => {
             const t = title.replace(/\s+/g, ' ').trim().slice(0, 40);
             const b = body.replace(/\r/g, '').trim();
+            const zh = bodyZh.replace(/\r/g, '').trim();
             const c = category.replace(/\s+/g, ' ').trim().slice(0, 24) || '导入';
-            if (!t || !b)
+            if (!t || (!b && !zh))
                 return;
-            items.push({ title: t, category: c, body: b, lang, sort });
+            items.push({ title: t, category: c, body: b || zh, bodyZh: zh, lang, sort });
         };
         if (Array.isArray(payload?.tabs)) {
             for (const tab of payload.tabs) {
@@ -811,36 +814,46 @@ export async function registerRoutes(app) {
                     if (!original && !translated)
                         continue;
                     const title = (translated || original).replace(/\s+/g, ' ').trim();
-                    push(title, category, original || translated, original && translated ? 'en' : 'zh', sort);
+                    // 插件习惯：英文原文用于发送（body），中文翻译只用于对照显示（bodyZh）
+                    push(title, category, original, translated, original && translated ? 'en' : 'zh', sort);
                     sort += 1;
                 }
             }
         }
         else if (Array.isArray(payload?.items)) {
             payload.items.forEach((it, index) => {
-                push(String(it?.title ?? ''), String(it?.category ?? '导入'), String(it?.body ?? ''), String(it?.lang ?? 'zh'), Number(it?.sort ?? 100 + index));
+                push(String(it?.title ?? ''), String(it?.category ?? '导入'), String(it?.body ?? ''), String(it?.bodyZh ?? it?.translation ?? ''), String(it?.lang ?? 'zh'), Number(it?.sort ?? 100 + index));
             });
         }
         if (items.length === 0)
             return reply.code(400).send({ error: '备份里没有可导入的话术内容' });
         const db = getDb();
-        const existing = new Set(db.prepare('SELECT title, body, category FROM templates').all().map((r) => `${r.title}|${r.body}|${r.category}`));
+        const existingRows = db.prepare('SELECT id, title, body, category, body_zh FROM templates').all();
+        const existing = new Set(existingRows.map((r) => `${r.title}|${r.body}|${r.category}`));
         const seen = new Set();
-        const insert = db.prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)');
+        const insert = db.prepare('INSERT INTO templates (id, title, body, body_zh, category, lang, sort) VALUES (?,?,?,?,?,?,?)');
+        const fillZh = db.prepare('UPDATE templates SET body_zh = ? WHERE id = ? AND (body_zh IS NULL OR body_zh = ?)');
         let imported = 0;
         let skipped = 0;
+        let updated = 0;
         for (const item of items) {
             const key = `${item.title}|${item.body}|${item.category}`;
             if (existing.has(key) || seen.has(key)) {
+                // 已存在（比如之前旧版本导入过）：只补上中文对照，不动正文
+                const match = existingRows.find((r) => `${r.title}|${r.body}|${r.category}` === key);
+                if (match && item.bodyZh && !match.body_zh) {
+                    fillZh.run(item.bodyZh, match.id);
+                    updated += 1;
+                }
                 skipped += 1;
                 continue;
             }
             seen.add(key);
-            insert.run(uid('tpl'), item.title, item.body, item.category, item.lang, item.sort);
+            insert.run(uid('tpl'), item.title, item.body, item.bodyZh || null, item.category, item.lang, item.sort);
             existing.add(key);
             imported += 1;
         }
-        return { imported, skipped, total: items.length };
+        return { imported, skipped, updated, total: items.length };
     });
     // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
     app.get('/api/avatar', async (req, reply) => {
@@ -2024,7 +2037,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.26',
+        version: '0.9.28',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

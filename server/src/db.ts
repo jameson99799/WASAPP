@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS templates (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
+  body_zh TEXT,
   category TEXT NOT NULL DEFAULT '通用',
   lang TEXT NOT NULL DEFAULT 'zh',
   sort INTEGER NOT NULL DEFAULT 0
@@ -248,6 +249,8 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'forwarded', 'INTEGER NOT NULL DEFAULT 0');
   // v0.9.23: 群发明细补记实际随机的间隔秒数
   add('bulk_record_items', 'wait', 'INTEGER NOT NULL DEFAULT 0');
+  // v0.9.27: 话术双语文案（对齐 WhatsApp 插件：英文发送 + 中文对照显示）
+  add('templates', 'body_zh', 'TEXT');
 
   // Indexes on columns added above must be created *after* the ALTER TABLEs,
   // otherwise a fresh database fails with "no such column".

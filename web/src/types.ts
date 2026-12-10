@@ -106,7 +106,10 @@ export interface AiConfig {
 export interface ChatTemplate {
   id: string;
   title: string;
+  /** 发送用的正文（WhatsApp 插件习惯：英文原文）。 */
   body: string;
+  /** 中文翻译/备注（只用于显示，不发送）。 */
+  bodyZh?: string | null;
   category: string;
   lang: string;
   sort: number;

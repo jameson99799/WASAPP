@@ -1996,23 +1996,25 @@ export function Chat({ conversation, messages, templates, conversations, setting
 
       <Sheet open={tplOpen} title="话术模板" onClose={() => setTplOpen(false)} tall>
         <div className="tpl-list">
-          {templates.length === 0 && <p className="muted">还没有话术，去「设置 → 话术」添加</p>}
-          {templates.map((t) => (
+          {templates.length === 0 && <p className="muted">还没有话术，去「设置 → 话术」添加，或导入 WhatsApp 插件备份</p>}
+          {templates.map((t, index) => (
             <button
               key={t.id}
               className="tpl-item"
               onClick={() => {
-                setText(t.body);
+                // 插件习惯：发送英文原文
+                setText(t.body || t.bodyZh || '');
                 setPreview(null);
                 setTplOpen(false);
                 setTimeout(() => { taRef.current?.focus(); grow(); }, 50);
               }}
             >
               <div className="tpl-item-head">
-                <strong>{t.title}</strong>
+                <strong>{index + 1}. {t.title}</strong>
                 <span className="mini-tag">{t.category}</span>
               </div>
-              <p>{t.body}</p>
+              <p className="tpl-item-en">{t.body || t.bodyZh || ''}</p>
+              {t.bodyZh && t.body ? <p className="tpl-item-zh">{t.bodyZh}</p> : null}
             </button>
           ))}
           {supportsTemplate && templates.length > 0 && (
