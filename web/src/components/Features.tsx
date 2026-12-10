@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { del, get, getApiBase, getToken, post, put } from '../api';
 import type { Account, Conversation } from '../types';
+import { formatPhone } from '../contact';
 import { Avatar, Field, Sheet } from './ui';
 import { emojiCatalog } from './EmojiPicker';
 
@@ -336,35 +337,40 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
 
   /* ------------------------------------------------------------- status --- */
 
-  async function sendStatus() {
-    if (!statusText.trim() || !accountId) return;
-    setBusy(true);
-    try {
-      await post('/status/text', { accountId, text: statusText });
-      setStatusText('');
-      onToast('ok', '动态已发布');
-      await load({ force: true });
-    } catch (e: any) {
-      onToast('err', e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  /** 选中的待发布媒体文件（发布时和文字一起提交：文字成为图片/视频的说明）。 */
+  const [statusFile, setStatusFile] = useState<File | null>(null);
 
-  async function sendStatusFile(event: React.ChangeEvent<HTMLInputElement>) {
+  function pickStatusFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !accountId) return;
+    if (!file) return;
     if (file.size > 25 * 1024 * 1024) return onToast('err', '文件不能超过 25MB');
+    if (statusKind === 'voice' && !file.type.startsWith('audio/')) return onToast('err', '语音动态需要音频文件');
+    if (statusKind === 'image' && !file.type.startsWith('image/')) return onToast('err', '图片动态需要图片文件');
+    if (statusKind === 'video' && !file.type.startsWith('video/')) return onToast('err', '视频动态需要视频文件');
+    setStatusFile(file);
+  }
+
+  async function publishStatus() {
+    if (!accountId) return;
+    const caption = statusText.trim();
+    if (!statusFile && !caption) return;
     setBusy(true);
     try {
-      const base64 = await readBase64(file);
-      await post('/status/media', {
-        accountId,
-        kind: statusKind,
-        base64,
-        mimetype: file.type || 'application/octet-stream',
-      });
+      if (statusFile) {
+        const base64 = await readBase64(statusFile);
+        await post('/status/media', {
+          accountId,
+          kind: statusKind,
+          base64,
+          mimetype: statusFile.type,
+          caption, // 只发媒体时为空字符串；有文字时成为说明
+        });
+      } else {
+        await post('/status/text', { accountId, text: caption });
+      }
+      setStatusText('');
+      setStatusFile(null);
       onToast('ok', '动态已发布');
       await load({ force: true });
     } catch (e: any) {
@@ -610,8 +616,17 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   async function refreshBulkConfig() {
     try {
       const cfg = await get<any>(`/bulk/config?accountId=${encodeURIComponent(accountId)}`);
-      setBulkContents(Array.isArray(cfg?.contents) ? cfg.contents : []);
+      const server = Array.isArray(cfg?.contents) ? cfg.contents : [];
       if (cfg?.variables) setBulkVars(cfg.variables);
+      // 有正在防抖保存的内容时，保留本地正在编辑的正文，
+      // 避免上一次保存返回的旧内容把刚插入的变量闪掉。
+      setBulkContents((prev) =>
+        server.map((s: any) => {
+          const local = prev.find((p) => p.id === s.id);
+          const pending = bulkSaveTimers.current.has(s.id);
+          return pending && local ? { ...s, body: local.body ?? s.body } : s;
+        }),
+      );
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1075,15 +1090,25 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                 rows={3}
                 value={statusText}
                 onChange={(e) => setStatusText(e.target.value)}
-                placeholder="分享一条动态…"
+                placeholder={statusFile ? '给这条图片/视频写点说明（可留空）…' : '分享一条动态…'}
               />
+              {statusFile && (
+                <div className="feature-action-row">
+                  <span className="badge-soft">🧷 {statusFile.name}</span>
+                  <button className="btn-mini danger" onClick={() => setStatusFile(null)}>
+                    移除媒体
+                  </button>
+                </div>
+              )}
               <div className="feature-action-row">
                 <button
                   className="btn btn-primary"
-                  disabled={!statusText.trim() || busy}
-                  onClick={() => void sendStatus()}
+                  disabled={busy || (!statusFile && !statusText.trim())}
+                  onClick={() => void publishStatus()}
                 >
-                  发布文字动态
+                  {statusFile
+                    ? `发布${typeLabel(statusKind)}动态（文字作为说明）`
+                    : '发布文字动态'}
                 </button>
                 <span className="muted small">或发布媒体：</span>
                 <div className="segmented">
@@ -1091,7 +1116,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                     <button
                       key={kind}
                       className={statusKind === kind ? 'on' : ''}
-                      onClick={() => setStatusKind(kind)}
+                      onClick={() => {
+                        setStatusKind(kind);
+                        if (statusFile) setStatusFile(null);
+                      }}
                     >
                       {typeLabel(kind)}
                     </button>
@@ -1110,8 +1138,9 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                 >
                   选择文件并发布
                 </button>
-                <input ref={statusFileRef} type="file" hidden onChange={sendStatusFile} />
+                <input ref={statusFileRef} type="file" hidden onChange={pickStatusFile} />
               </div>
+              <p className="field-hint">只填文字 = 文字动态；选了图片/视频后，上面写的文字会作为这条媒体的说明一起发布。</p>
             </div>
 
             {/* WhatsApp 式动态：我的动态 + 最近更新，点开进入全屏查看器 */}
@@ -1453,7 +1482,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                       rows={3}
                       value={c.body ?? ''}
                       onChange={(e) => updateBulkBody(c.id, e.target.value)}
-                      onBlur={() => scheduleBulkSave(c, 0)}
+                      onBlur={() => scheduleBulkSave(c, 500)}
                       ref={(el) => {
                         if (el) bulkTextareaRefs.current.set(c.id, el);
                         else bulkTextareaRefs.current.delete(c.id);
@@ -1919,14 +1948,21 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
             {bulkRecordDetail.items.map((item: any) => (
               <div key={item.id} className={`tpl-card bulk-record-item ${item.status === 'ok' ? '' : 'failed'}`}>
                 <div className="tpl-item-head">
-                  <strong>{item.contact_name || item.wa_chat_id}</strong>
+                  <strong>
+                    {item.contact_name || '联系人'}
+                    <span className="muted"> {formatPhone(item.wa_chat_id)}</span>
+                  </strong>
                   <span className={`badge-soft ${item.status === 'ok' ? 'ok' : 'danger-soft'}`}>
                     {item.status === 'ok' ? '✓ 成功' : `✗ 失败：${item.error ?? ''}`}
                   </span>
                 </div>
                 {item.text_sent && <p>{item.text_sent}</p>}
                 {item.has_media ? <p className="muted small">🧷 附带媒体</p> : null}
-                <p className="muted small">{new Date(Number(item.sent_at)).toLocaleString('zh-CN', { hour12: false })}</p>
+                <p className="muted small">
+                  {new Date(Number(item.sent_at)).toLocaleString('zh-CN', { hour12: false })}
+                  {' · 间隔 '}
+                  {Number(item.wait) > 0 ? `${item.wait} 秒` : '—'}
+                </p>
               </div>
             ))}
           </div>

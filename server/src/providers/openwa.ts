@@ -1015,10 +1015,26 @@ export const openWaProvider: WhatsAppProvider = {
     if (!sessionId) throw new Error('账号尚未连接');
     // `recipients` is mandatory on the Baileys engine; whatsapp-web.js ignores it.
     const recipients = await statusRecipients(account, sessionId);
-    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-text`, {
-      text,
-      ...(recipients.length > 0 ? { recipients } : {}),
-    });
+    const enc = encodeURIComponent(sessionId);
+    const attempts = [
+      { path: `/sessions/${enc}/status/send-text`, body: { text, ...(recipients.length > 0 ? { recipients } : {}) } },
+      { path: `/sessions/${enc}/status/send-text`, body: { text } },
+      { path: `/sessions/${enc}/status`, body: { text, ...(recipients.length > 0 ? { recipients } : {}) } },
+    ];
+    const errors: string[] = [];
+    for (const attempt of attempts) {
+      try {
+        const data = await postJson(account, attempt.path, attempt.body, 30_000);
+        if (data && typeof data === 'object' && data.success === false) {
+          errors.push(`${attempt.path}: ${data.message ?? 'success=false'}`);
+          continue;
+        }
+        return data;
+      } catch (e: any) {
+        errors.push(`${attempt.path}: ${e?.message ?? '请求失败'}`);
+      }
+    }
+    throw new Error(`发送文字动态失败（${errors.join('；')}）`);
   },
 
   async sendStatusMedia(account: ProviderAccount, kind: 'image' | 'video' | 'voice', media: { base64: string; mimetype: string; caption?: string }) {
@@ -1028,12 +1044,40 @@ export const openWaProvider: WhatsAppProvider = {
     // media in a nested object; send-voice does not accept a caption.
     const wrapper = kind === 'voice' ? 'audio' : kind;
     const recipients = await statusRecipients(account, sessionId);
-    const body: Record<string, unknown> = {
+    const enc = encodeURIComponent(sessionId);
+    const withRecipients: Record<string, unknown> = {
       [wrapper]: { base64: media.base64, mimetype: media.mimetype },
+      ...(media.caption && kind !== 'voice' ? { caption: media.caption } : {}),
       ...(recipients.length > 0 ? { recipients } : {}),
     };
-    if (kind !== 'voice' && media.caption) body.caption = media.caption;
-    return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/status/send-${kind}`, body);
+    const withoutRecipients: Record<string, unknown> = {
+      [wrapper]: { base64: media.base64, mimetype: media.mimetype },
+      ...(media.caption && kind !== 'voice' ? { caption: media.caption } : {}),
+    };
+    const plainStatus: Record<string, unknown> = {
+      type: kind,
+      [wrapper]: { base64: media.base64, mimetype: media.mimetype },
+      ...(media.caption && kind !== 'voice' ? { caption: media.caption } : {}),
+    };
+    const attempts = [
+      { path: `/sessions/${enc}/status/send-${kind}`, body: withRecipients },
+      { path: `/sessions/${enc}/status/send-${kind}`, body: withoutRecipients },
+      { path: `/sessions/${enc}/status`, body: plainStatus },
+    ];
+    const errors: string[] = [];
+    for (const attempt of attempts) {
+      try {
+        const data = await postJson(account, attempt.path, attempt.body, 60_000);
+        if (data && typeof data === 'object' && data.success === false) {
+          errors.push(`${attempt.path}: ${data.message ?? 'success=false'}`);
+          continue;
+        }
+        return data;
+      } catch (e: any) {
+        errors.push(`${attempt.path}: ${e?.message ?? '请求失败'}`);
+      }
+    }
+    throw new Error(`发送${kind === 'image' ? '图片' : kind === 'video' ? '视频' : '语音'}动态失败（${errors.join('；')}）`);
   },
 
   async deleteStatus(account: ProviderAccount, statusId: string) {

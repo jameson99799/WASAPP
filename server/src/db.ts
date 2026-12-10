@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS bulk_record_items (
   has_media INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL,
   error TEXT,
+  wait INTEGER NOT NULL DEFAULT 0,
   sent_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bulk_record_items_record ON bulk_record_items(record_id, sent_at);
@@ -245,6 +246,8 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'mentions_json', 'TEXT');
   add('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
   add('messages', 'forwarded', 'INTEGER NOT NULL DEFAULT 0');
+  // v0.9.23: 群发明细补记实际随机的间隔秒数
+  add('bulk_record_items', 'wait', 'INTEGER NOT NULL DEFAULT 0');
 
   // Indexes on columns added above must be created *after* the ALTER TABLEs,
   // otherwise a fresh database fails with "no such column".

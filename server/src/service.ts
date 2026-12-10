@@ -2603,7 +2603,7 @@ async function runBulkJob(
   const db = getDb();
   const cfg = loadBulkVariables(accountId);
   const insertItem = db.prepare(
-    'INSERT INTO bulk_record_items (id, record_id, wa_chat_id, contact_name, content_index, text_sent, has_media, status, error, sent_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO bulk_record_items (id, record_id, wa_chat_id, contact_name, content_index, text_sent, has_media, status, error, wait, sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
   );
   const updateProgress = db.prepare('UPDATE bulk_records SET ok = ?, failed = ? WHERE id = ?');
   let ok = 0;
@@ -2613,13 +2613,15 @@ async function runBulkJob(
     if (!account) throw new Error('账号不存在');
     const pa = toProviderAccount(account);
     const provider = await providerFor(pa);
+    let pendingWait = 0; // 本次发送之前等待的随机秒数（首条为 0）
     for (let i = 0; i < targets.length; i += 1) {
       if (flag.stopped) break;
       const target = targets[i];
       const contentIndex = i % contents.length;
       const content = contents[contentIndex];
       const text = renderBulkText(content.body, cfg);
-      const sentAt = Date.now();
+      const waitUsed = pendingWait;
+      pendingWait = 0;
       try {
         if (content.media_path && existsSync(content.media_path)) {
           const buffer = readFileSync(content.media_path);
@@ -2632,12 +2634,14 @@ async function runBulkJob(
         } else {
           await sendMessage(accountId, target.id, text, {});
         }
+        // sent_at 记录网关确认后的真实时间
+        const sentAt = Date.now();
         ok += 1;
-        insertItem.run(uid('bi'), recordId, target.wa_chat_id, target.name, contentIndex, text, content.media_path ? 1 : 0, 'ok', null, sentAt);
+        insertItem.run(uid('bi'), recordId, target.wa_chat_id, target.name, contentIndex, text, content.media_path ? 1 : 0, 'ok', null, waitUsed, sentAt);
         bulkLog(recordId, 'ok', `已发送给 ${target.name}（${target.wa_chat_id}）：${text.slice(0, 60)}${text.length > 60 ? '…' : ''}`);
       } catch (e: any) {
         failed += 1;
-        insertItem.run(uid('bi'), recordId, target.wa_chat_id, target.name, contentIndex, text, content.media_path ? 1 : 0, 'failed', String(e?.message ?? e), sentAt);
+        insertItem.run(uid('bi'), recordId, target.wa_chat_id, target.name, contentIndex, text, content.media_path ? 1 : 0, 'failed', String(e?.message ?? e), waitUsed, Date.now());
         bulkLog(recordId, 'err', `发送失败 ${target.name}：${e?.message ?? e}`);
       }
       updateProgress.run(ok, failed, recordId);
@@ -2652,6 +2656,7 @@ async function runBulkJob(
       });
       if (i < targets.length - 1 && !flag.stopped) {
         const wait = intervalMin + Math.floor(Math.random() * (intervalMax - intervalMin + 1));
+        pendingWait = wait;
         const next = targets[i + 1];
         broadcast({
           type: 'bulk.countdown',
