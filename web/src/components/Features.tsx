@@ -170,6 +170,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const [bulkCustomEnabled, setBulkCustomEnabled] = useState(false);
   const [bulkCustomText, setBulkCustomText] = useState('');
   const bulkCustomKey = `wa_bulk_custom:${accountId}`;
+  // 通讯录全量（689 个好友）：群发可从通讯录勾选（没有会话的联系人走号码直发）
+  const [bulkContacts, setBulkContacts] = useState<any[]>([]);
+  const [bulkContactTargets, setBulkContactTargets] = useState<string[]>([]);
+  const [bulkContactSearch, setBulkContactSearch] = useState('');
   const bulkMediaInputRef = useRef<HTMLInputElement>(null);
   const bulkMediaTargetRef = useRef<any>(null);
   const bulkActiveIdRef = useRef<string | null>(null);
@@ -236,12 +240,21 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       } else if (tab === 'bulk') {
         const cfg = await get<any>(`/bulk/config?accountId=${encodeURIComponent(accountId)}`);
         data.bulk = cfg ?? { contents: [], variables: {} };
-        const [active, records] = await Promise.all([
+        const [active, records, contacts] = await Promise.all([
           get<any>(`/bulk/active?accountId=${encodeURIComponent(accountId)}`).catch(() => null),
           get<any[]>(`/bulk/records?accountId=${encodeURIComponent(accountId)}&limit=50`).catch(() => []),
+          get<any[]>(`/contacts?accountId=${encodeURIComponent(accountId)}`).catch(() => []),
         ]);
         setBulkActive(active ?? null);
         setBulkRecords(Array.isArray(records) ? records : []);
+        setBulkContacts(
+          (Array.isArray(contacts) ? contacts : [])
+            .filter((c: any) => !c.isGroup)
+            .filter((c: any, index: number, all: any[]) => {
+              const digits = String(c.waId ?? '').replace(/\D/g, '');
+              return digits && all.findIndex((x) => String(x.waId ?? '').replace(/\D/g, '') === digits) === index;
+            }),
+        );
         // 自定义号码列表保存在本机（每个账号一份）
         try {
           const raw = localStorage.getItem(bulkCustomKey);
@@ -834,22 +847,80 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     [bulkCustomEnabled, bulkCustomText],
   );
 
+  /** 已勾选会话覆盖的号码：通讯录里这些联系人不再重复加入。 */
+  const convCoveredDigits = useMemo(
+    () =>
+      new Set(
+        bulkTargets.map((id) => {
+          const conv = accountConversations.find((c) => c.id === id);
+          return String(conv?.contact?.waId ?? '').replace(/\D/g, '');
+        }),
+      ),
+    [bulkTargets, accountConversations],
+  );
+
+  const bulkContactVisible = useMemo(() => {
+    const q = bulkContactSearch.trim().toLowerCase();
+    return bulkContacts.filter((c) => {
+      if (!q) return true;
+      return `${c.name ?? ''} ${c.waId ?? ''}`.toLowerCase().includes(q);
+    });
+  }, [bulkContacts, bulkContactSearch]);
+
+  /** 通讯录勾选但会话列表没覆盖到的联系人（走号码直发）。 */
+  const extraContactTargets = useMemo(
+    () =>
+      bulkContactTargets.filter((digits) => !convCoveredDigits.has(digits)),
+    [bulkContactTargets, convCoveredDigits],
+  );
+
+  function toggleBulkContact(digits: string, on: boolean) {
+    setBulkContactTargets((prev) => (on ? Array.from(new Set([...prev, digits])) : prev.filter((x) => x !== digits)));
+  }
+
+  function selectAllBulkContacts() {
+    setBulkContactTargets((prev) =>
+      Array.from(new Set([...prev, ...bulkContactVisible.map((c) => String(c.waId ?? '').replace(/\D/g, ''))])),
+    );
+  }
+
+  function clearBulkContacts() {
+    setBulkContactTargets([]);
+  }
+
   async function startBulkRun() {
     const enabled = bulkContents.filter((c) => c.enabled !== false);
     if (enabled.length === 0) {
       onToast('err', '请先在「内容」里添加并勾选内容');
       return;
     }
-    if (bulkTargets.length === 0 && bulkCustomCount === 0) {
-      onToast('err', '请先勾选要群发的会话，或启用自定义号码');
+    const customCount = bulkCustomCount + extraContactTargets.length;
+    if (bulkTargets.length === 0 && customCount === 0) {
+      onToast('err', '请先勾选要群发的会话/联系人，或启用自定义号码');
       return;
     }
     if (bulkCustomEnabled && bulkCustomCount === 0) {
       onToast('err', '自定义号码已启用，但没有一行有效号码');
       return;
     }
+    // 发送顺序：通讯录勾选的联系人（含无会话的号码）→ 自定义号码。
+    // 通讯录里已被勾选会话覆盖的号码不重复发送。
+    const contactNameMap: Record<string, string> = {};
+    for (const digits of extraContactTargets) {
+      const contact = bulkContacts.find((c) => String(c.waId ?? '').replace(/\D/g, '') === digits);
+      if (contact?.name) contactNameMap[digits] = contact.name;
+    }
+    const customNumbers = [
+      ...extraContactTargets,
+      ...(bulkCustomEnabled
+        ? bulkCustomText
+            .split('\n')
+            .map((line) => line.replace(/\D/g, ''))
+            .filter((d) => /^\d{7,20}$/.test(d))
+        : []),
+    ];
     const confirmed = window.confirm(
-      `即将依次发送：通讯录勾选 ${bulkTargets.length} 人 + 自定义号码 ${bulkCustomCount} 个` +
+      `即将依次发送：会话 ${bulkTargets.length} 人 + 通讯录联系人 ${extraContactTargets.length} 人 + 自定义号码 ${bulkCustomCount} 个` +
         `（内容 ${enabled.length} 条轮流，间隔 ${bulkInterval[0]}-${bulkInterval[1]} 秒随机）。\n\n` +
         '群发是 WhatsApp 风控重点，建议只发给同意接收的客户。\n\n确定继续？',
     );
@@ -860,12 +931,8 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         accountId,
         conversationIds: bulkTargets,
         contentIds: enabled.map((c) => c.id),
-        customNumbers: bulkCustomEnabled
-          ? bulkCustomText
-              .split('\n')
-              .map((line) => line.replace(/\D/g, ''))
-              .filter((d) => /^\d{7,20}$/.test(d))
-          : [],
+        customNumbers,
+        customNames: contactNameMap,
         intervalMin: bulkInterval[0],
         intervalMax: bulkInterval[1],
       });
@@ -1656,15 +1723,9 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                   <div className="card-head">
                     <div className="card-title">
                       <strong>发送设置</strong>
-                      <span className="badge-soft">已选 {bulkTargets.length}</span>
-                    </div>
-                    <div className="row-actions">
-                      <button className="btn-mini" onClick={selectAllBulk} disabled={bulkVisible.length === 0}>
-                        全选
-                      </button>
-                      <button className="btn-mini" onClick={clearBulk} disabled={bulkTargets.length === 0}>
-                        清空
-                      </button>
+                      <span className="badge-soft">
+                        已选 {bulkTargets.length + bulkContactTargets.length + (bulkCustomEnabled ? 1 : 0)} 组
+                      </span>
                     </div>
                   </div>
                   <div className="bulk-var-grid">
@@ -1687,7 +1748,59 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                       />
                     </Field>
                   </div>
-                  <p className="field-hint">每条消息之间的等待时间在最小~最大之间随机；发送节奏越慢越安全。</p>
+                  <p className="field-hint">每条消息之间的等待时间在最小~最大之间随机；发送节奏越慢越安全。顺序：会话 → 通讯录联系人 → 自定义号码。</p>
+                </div>
+                <div className="settings-card">
+                  <div className="card-head">
+                    <div className="card-title">
+                      <strong>通讯录联系人</strong>
+                      <span className="badge-soft">{bulkContacts.length} 人 · 已选 {bulkContactTargets.length}</span>
+                    </div>
+                    <div className="row-actions">
+                      <button className="btn-mini" onClick={selectAllBulkContacts} disabled={bulkContactVisible.length === 0}>
+                        全选当前
+                      </button>
+                      <button className="btn-mini" onClick={clearBulkContacts} disabled={bulkContactTargets.length === 0}>
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  <div className="feature-action-row">
+                    <input
+                      className="input"
+                      value={bulkContactSearch}
+                      onChange={(e) => setBulkContactSearch(e.target.value)}
+                      placeholder="搜索通讯录好友 / 号码"
+                    />
+                    <span className="muted small">匹配 {bulkContactVisible.length}</span>
+                  </div>
+                  <div className="bulk-targets">
+                    {bulkContactVisible.map((c) => {
+                      const digits = String(c.waId ?? '').replace(/\D/g, '');
+                      const inConversation = convCoveredDigits.has(digits);
+                      return (
+                        <label key={c.id || digits} className="bulk-target">
+                          <input
+                            type="checkbox"
+                            checked={bulkContactTargets.includes(digits)}
+                            onChange={(e) => toggleBulkContact(digits, e.target.checked)}
+                          />
+                          <Avatar name={c.name || '?'} size={26} src={c.avatar} />
+                          <span>
+                            {c.name || '未备注'}
+                            <span className="muted small"> {formatPhone(digits)}</span>
+                            {inConversation && <span className="mini-tag">已有会话</span>}
+                          </span>
+                        </label>
+                      );
+                    })}
+                    {bulkContactVisible.length === 0 && (
+                      <p className="muted center">通讯录为空，或没有匹配的好友（可先在「联系人」页刷新）</p>
+                    )}
+                  </div>
+                  <p className="field-hint">
+                    勾选的好友按号码依次发送；没有聊天记录的联系人发送前会先检查是否注册 WhatsApp（未注册记一条失败）；已被下方会话勾选覆盖的号码不会重复发送。
+                  </p>
                 </div>
                 <div className="settings-card">
                   <div className="card-head">
@@ -1709,10 +1822,24 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                     placeholder={'每行一个号码，例如：\n+8615206537767\n+8615553478959\n空行会自动忽略'}
                   />
                   <p className="field-hint">
-                    发送顺序：先通讯录勾选的好友，再发送这里启用的号码（空行忽略）。发送前会检查号码是否注册 WhatsApp：未注册的记一条失败，不影响后面。
+                    每行一个号码，空行忽略；发送前检查是否注册 WhatsApp，未注册的记一条失败，不影响后面。
                   </p>
                 </div>
                 <div className="settings-card">
+                  <div className="card-head">
+                    <div className="card-title">
+                      <strong>有聊天记录的会话</strong>
+                      <span className="badge-soft">已选 {bulkTargets.length}</span>
+                    </div>
+                    <div className="row-actions">
+                      <button className="btn-mini" onClick={selectAllBulk} disabled={bulkVisible.length === 0}>
+                        全选
+                      </button>
+                      <button className="btn-mini" onClick={clearBulk} disabled={bulkTargets.length === 0}>
+                        清空
+                      </button>
+                    </div>
+                  </div>
                   <div className="feature-action-row">
                     <input
                       className="input"
@@ -1751,12 +1878,12 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                   )}
                   <button
                     className="btn btn-primary btn-block"
-                    disabled={bulkTargets.length === 0 && bulkCustomCount === 0 || bulkBusy || Boolean(bulkActive)}
+                    disabled={bulkTargets.length + bulkContactTargets.length + bulkCustomCount === 0 || bulkBusy || Boolean(bulkActive)}
                     onClick={() => void startBulkRun()}
                   >
                     {bulkActive
                       ? '已有任务进行中…'
-                      : `开始群发（${bulkTargets.length + bulkCustomCount} 人）`}
+                      : `开始群发（${bulkTargets.length + bulkContactTargets.length + bulkCustomCount} 人）`}
                   </button>
                 </div>
               </>

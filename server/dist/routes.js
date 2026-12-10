@@ -1579,6 +1579,7 @@ export async function registerRoutes(app) {
                 conversationIds: Array.isArray(body.conversationIds) ? body.conversationIds.map(String) : [],
                 contentIds: Array.isArray(body.contentIds) ? body.contentIds.map(String) : [],
                 customNumbers: Array.isArray(body.customNumbers) ? body.customNumbers.map(String) : [],
+                customNames: (body.customNames ?? {}),
                 intervalMin: Number(body.intervalMin ?? 5),
                 intervalMax: Number(body.intervalMax ?? 500),
             });
@@ -2038,7 +2039,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.29',
+        version: '0.9.30',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

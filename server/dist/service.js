@@ -2341,7 +2341,16 @@ export async function startBulkRun(accountId, input) {
     // WhatsApp，未注册的直接记一条失败（并发到日志），不打断整批任务。
     const phoneTargets = Array.from(new Set((input.customNumbers ?? [])
         .map((n) => String(n).replace(/\D/g, ''))
-        .filter((d) => /^\d{7,20}$/.test(d)))).map((digits) => ({ kind: 'phone', digits, wa_chat_id: `${digits}@c.us`, name: `+${digits}` }));
+        .filter((d) => /^\d{7,20}$/.test(d)))).map((digits) => {
+        const customName = input.customNames?.[digits];
+        return {
+            kind: 'phone',
+            digits,
+            wa_chat_id: `${digits}@c.us`,
+            name: customName ? `${customName}（+${digits}）` : `+${digits}`,
+            knownName: customName ?? null,
+        };
+    });
     const targets = [...convTargets, ...phoneTargets];
     if (targets.length === 0)
         throw new Error('请先勾选要群发的会话，或在自定义号码里填写号码');
@@ -2394,16 +2403,34 @@ async function runBulkJob(accountId, recordId, flag, targets, contents, interval
             pendingWait = 0;
             try {
                 if (target.kind === 'phone') {
-                    // 自定义号码：先确认已注册 WhatsApp，再直接通过网关发送
-                    // （不落在会话列表里，发送结果只记录在群发记录/日志中）。
+                    // 自定义号码/无会话的联系人：先确认已注册 WhatsApp。若该号码其实有
+                    // 会话（通讯录勾选了有聊天记录的联系人），走会话发送，消息会留在
+                    // 对应聊天里；否则直接通过网关发送，结果只记录在群发记录/日志中。
                     const check = await checkNumber(accountId, target.digits);
                     if (!check.onWhatsApp)
                         throw new Error('该号码没有注册 WhatsApp');
                     if (check.waId)
                         target.wa_chat_id = check.waId;
-                    if (check.name)
+                    if (!target.knownName && check.name)
                         target.name = `${check.name}（+${target.digits}）`;
-                    if (content.media_path && existsSync(content.media_path)) {
+                    const existingConv = db
+                        .prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
+                        .get(accountId, target.wa_chat_id);
+                    if (existingConv) {
+                        if (content.media_path && existsSync(content.media_path)) {
+                            const buffer = readFileSync(content.media_path);
+                            await sendMediaMessage(accountId, existingConv.id, {
+                                buffer,
+                                mimetype: content.media_mime || 'application/octet-stream',
+                                filename: content.media_name || undefined,
+                                caption: text || undefined,
+                            });
+                        }
+                        else {
+                            await sendMessage(accountId, existingConv.id, text, {});
+                        }
+                    }
+                    else if (content.media_path && existsSync(content.media_path)) {
                         const buffer = readFileSync(content.media_path);
                         if (!provider.sendMedia)
                             throw new Error('该账号不支持发送媒体');
