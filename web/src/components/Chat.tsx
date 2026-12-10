@@ -52,6 +52,7 @@ interface SyncJobInfo {
   fetched: number;
   inserted?: number;
   error?: string;
+  finishedAt?: number;
 }
 
 export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
@@ -157,6 +158,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const lastSendRef = useRef({ text: '', at: 0 });
   /** The sync job the operator already dismissed; its poll must not re-adopt it. */
   const dismissedSyncRef = useRef('');
+  /** The gateway job row carries no id: key a record by status + finishedAt. */
+  const syncJobKey = (job: SyncJobInfo | null | undefined): string =>
+    job?.id ? `id:${job.id}` : `job:${job?.status ?? ''}:${job?.finishedAt ?? job?.fetched ?? 0}`;
   function sendGuard(key: string): boolean {
     const now = Date.now();
     if (lastSendRef.current.text === key && now - lastSendRef.current.at < 700) return false;
@@ -953,9 +957,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         const r = await get<SyncJobInfo>(`/conversations/${conversation.id}/sync-status`);
         if (cancelled) return;
         // A finished record that was already dismissed must not come back
-        // through the next status poll; a NEW job carries a new id and adopts
-        // normally.
-        if (r?.id && dismissedSyncRef.current === r.id && r.status !== 'running') return;
+        // through the next status poll. The gateway job row carries no id, so
+        // key on status + finishedAt; a NEW sync has a new finishedAt and
+        // adopts normally.
+        if (r && r.status !== 'running' && dismissedSyncRef.current && dismissedSyncRef.current === syncJobKey(r)) return;
         setSyncJob(r);
       } catch {
         /* ignore */
@@ -975,29 +980,30 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const prevSync = useRef<string | null>(null);
   useEffect(() => {
     const status = syncJob?.status ?? null;
-    let dismissTimer = 0;
     if (prevSync.current === 'running' && status && status !== 'running') {
       void onRefreshMessages();
-      if (status === 'done') {
-        onToast('ok', `同步完成：${syncJob?.fetched ?? 0} 条`);
-        // The finished record must not squat over the chat forever: show it
-        // for five seconds, then take it down and remember the id so the next
-        // status poll cannot re-adopt it.
-        const dismissedId = syncJob?.id ?? '';
-        dismissTimer = window.setTimeout(() => {
-          dismissedSyncRef.current = dismissedId;
-          setSyncJob(null);
-        }, 5000);
-      } else {
-        onToast('err', `同步失败：${syncJob?.error ?? ''}`);
-      }
+      if (status === 'done') onToast('ok', `同步完成：${syncJob?.fetched ?? 0} 条`);
+      else onToast('err', `同步失败：${syncJob?.error ?? ''}`);
     }
     prevSync.current = status;
-    return () => {
-      if (dismissTimer) window.clearTimeout(dismissTimer);
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncJob?.status]);
+
+  /**
+   * Any finished sync banner — whether it just completed or was adopted from
+   * the persisted record when the chat was opened — shows for five seconds and
+   * is then taken down for good: the status poll keeps returning the finished
+   * record, so dismissal must be remembered per job (no id on the row, hence
+   * the status/finishedAt key). Failed records stay until handled.
+   */
+  useEffect(() => {
+    if (!syncJob || syncJob.status !== 'done') return;
+    const timer = window.setTimeout(() => {
+      dismissedSyncRef.current = syncJobKey(syncJob);
+      setSyncJob(null);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [syncJob]);
 
   function grow() {
     const ta = taRef.current;
@@ -1251,6 +1257,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   async function syncHistory() {
     if (action) return;
     setAction('sync');
+    // A new run must not be swallowed by the previously dismissed record.
+    dismissedSyncRef.current = '';
     try {
       const job = await post<SyncJobInfo>(`/conversations/${conversation.id}/sync-full`);
       setSyncJob(job);

@@ -190,7 +190,7 @@ const server = createServer(async (req, res) => {
     } else if (endpoint.endsWith('/presence')) result = { state: 'unavailable', lastSeen: null, groupOnlineCount: null };
     else if (endpoint.endsWith('/details')) result = state.groupDetails ?? { participants: [], senderPhones: {}, senderAvatars: {} };
     else if (endpoint.endsWith('/sync-full')) {
-      state.syncJob = { id: 'sync-1', conversationId: endpoint.split('/')[2], status: 'running', fetched: 0, total: 4394 };
+      state.syncJob = { conversationId: endpoint.split('/')[2], status: 'running', total: 4394, fetched: 0, inserted: 0, startedAt: Date.now() };
       state.syncTick = 0;
       result = state.syncJob;
     }
@@ -198,9 +198,11 @@ const server = createServer(async (req, res) => {
       const convId = endpoint.split('/')[2];
       if (state.syncJob?.conversationId === convId && state.syncJob.status === 'running') {
         state.syncTick = (state.syncTick ?? 0) + 1;
-        if (state.syncTick >= 2) state.syncJob = { ...state.syncJob, status: 'done', fetched: 4394 };
+        if (state.syncTick >= 2) state.syncJob = { ...state.syncJob, status: 'done', fetched: 4394, finishedAt: Date.now() };
       }
-      result = state.syncJob?.conversationId === convId ? state.syncJob : { id: '', status: null, fetched: 0, total: 0 };
+      result = state.syncJob?.conversationId === convId
+        ? state.syncJob
+        : { conversationId: convId, status: 'idle', total: 0, fetched: 0, inserted: 0 };
     }
     else if (endpoint.endsWith('/translate')) {
       const id = endpoint.split('/')[2];
@@ -486,6 +488,16 @@ test('a finished sync record dismisses its banner after five seconds', async (t)
   await page.waitForFunction(() => document.querySelector('.sync-banner')?.textContent.includes('已同步 4394 条'));
   await page.waitForFunction(() => !document.querySelector('.sync-banner'), { timeout: 12000 });
   assert.doesNotMatch(await page.$eval('.messages', (el) => el.textContent), /同步中|已同步/);
+  // Reopening the chat re-adopts the persisted record once; it must dismiss
+  // again and STAY gone (the operator's original report was a stuck banner).
+  await openChat(page, 'B');
+  await openChat(page, 'A');
+  await page.waitForFunction(() => document.querySelector('.sync-banner')?.textContent.includes('已同步 4394 条'), { timeout: 4000 });
+  await page.waitForFunction(() => !document.querySelector('.sync-banner'), { timeout: 12000 });
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(await page.$('.sync-banner'), null);
+  scenario.syncJob = null;
+  scenario.syncTick = 0;
 });
 
 test('a viewport resize while following the bottom keeps the newest message visible', async (t) => {
