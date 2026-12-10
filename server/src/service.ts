@@ -2549,6 +2549,12 @@ interface BulkJob {
 }
 const bulkJobs = new Map<string, BulkJob>();
 
+/** 号码注册检查缓存（24h）：大批量群发时几百个号码不重复打网关。 */
+const bulkCheckCache = new Map<
+  string,
+  { onWhatsApp: boolean; waId?: string; name?: string | null; at: number }
+>();
+
 function bulkLog(recordId: string, level: 'info' | 'ok' | 'err', text: string) {
   broadcast({ type: 'bulk.log', recordId, level, text, at: Date.now() });
 }
@@ -2684,7 +2690,14 @@ async function runBulkJob(
           // 自定义号码/无会话的联系人：先确认已注册 WhatsApp。若该号码其实有
           // 会话（通讯录勾选了有聊天记录的联系人），走会话发送，消息会留在
           // 对应聊天里；否则直接通过网关发送，结果只记录在群发记录/日志中。
-          const check = await checkNumber(accountId, target.digits);
+          // 注册检查结果缓存 24 小时：大批量（几百个号码）不重复打网关。
+          const checkKey = `${accountId}:${target.digits}`;
+          let check = bulkCheckCache.get(checkKey);
+          if (!check || Date.now() - check.at > 24 * 60 * 60 * 1000) {
+            const result = await checkNumber(accountId, target.digits);
+            check = { onWhatsApp: result.onWhatsApp, waId: result.waId, name: result.name, at: Date.now() };
+            bulkCheckCache.set(checkKey, check);
+          }
           if (!check.onWhatsApp) throw new Error('该号码没有注册 WhatsApp');
           if (check.waId) target.wa_chat_id = check.waId;
           if (!target.knownName && check.name) target.name = `${check.name}（+${target.digits}）`;
