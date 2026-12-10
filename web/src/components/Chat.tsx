@@ -55,6 +55,35 @@ interface SyncJobInfo {
   finishedAt?: number;
 }
 
+/**
+ * A finished sync banner shows ONCE per run: five seconds after the run
+ * completes, then never again — not when the operator switches chats and back,
+ * not after a page reload. The gateway job row carries no id, so a record is
+ * keyed by status + finishedAt and remembered per conversation in
+ * localStorage (in-memory fallback for restricted storage).
+ */
+const dismissedSyncRecords = new Set<string>();
+const syncRecordKey = (job: SyncJobInfo | null | undefined): string =>
+  `job:${job?.status ?? ''}:${job?.finishedAt ?? job?.fetched ?? 0}`;
+const syncDismissed = (conversationId: string, job: SyncJobInfo): boolean => {
+  const key = `${conversationId}|${syncRecordKey(job)}`;
+  if (dismissedSyncRecords.has(key)) return true;
+  try {
+    return localStorage.getItem(`wa_sync_seen:${conversationId}`) === syncRecordKey(job);
+  } catch {
+    return false;
+  }
+};
+const markSyncDismissed = (conversationId: string, job: SyncJobInfo): void => {
+  const key = `${conversationId}|${syncRecordKey(job)}`;
+  dismissedSyncRecords.add(key);
+  try {
+    localStorage.setItem(`wa_sync_seen:${conversationId}`, syncRecordKey(job));
+  } catch {
+    /* memory only */
+  }
+};
+
 export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
@@ -156,11 +185,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
    * 1–3s made Enter feel dead on a slow gateway.
    */
   const lastSendRef = useRef({ text: '', at: 0 });
-  /** The sync job the operator already dismissed; its poll must not re-adopt it. */
-  const dismissedSyncRef = useRef('');
-  /** The gateway job row carries no id: key a record by status + finishedAt. */
-  const syncJobKey = (job: SyncJobInfo | null | undefined): string =>
-    job?.id ? `id:${job.id}` : `job:${job?.status ?? ''}:${job?.finishedAt ?? job?.fetched ?? 0}`;
   function sendGuard(key: string): boolean {
     const now = Date.now();
     if (lastSendRef.current.text === key && now - lastSendRef.current.at < 700) return false;
@@ -956,11 +980,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       try {
         const r = await get<SyncJobInfo>(`/conversations/${conversation.id}/sync-status`);
         if (cancelled) return;
-        // A finished record that was already dismissed must not come back
-        // through the next status poll. The gateway job row carries no id, so
-        // key on status + finishedAt; a NEW sync has a new finishedAt and
-        // adopts normally.
-        if (r && r.status !== 'running' && dismissedSyncRef.current && dismissedSyncRef.current === syncJobKey(r)) return;
+        // A record the operator has already seen must never come back through
+        // the status poll; a NEW sync has a new finishedAt and adopts normally.
+        if (r && r.status !== 'running' && syncDismissed(conversation.id, r)) return;
         setSyncJob(r);
       } catch {
         /* ignore */
@@ -990,16 +1012,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }, [syncJob?.status]);
 
   /**
-   * Any finished sync banner — whether it just completed or was adopted from
-   * the persisted record when the chat was opened — shows for five seconds and
-   * is then taken down for good: the status poll keeps returning the finished
-   * record, so dismissal must be remembered per job (no id on the row, hence
-   * the status/finishedAt key). Failed records stay until handled.
+   * A finished sync banner shows once per run: five seconds after it appears
+   * (fresh completion or a first-ever adoption from the persisted record), it
+   * is taken down and remembered — the status poll keeps returning the record,
+   * but chat switches and page reloads must not show it again. Failed records
+   * stay until handled.
    */
   useEffect(() => {
     if (!syncJob || syncJob.status !== 'done') return;
+    const seen = syncJob;
     const timer = window.setTimeout(() => {
-      dismissedSyncRef.current = syncJobKey(syncJob);
+      markSyncDismissed(conversation.id, seen);
       setSyncJob(null);
     }, 5000);
     return () => window.clearTimeout(timer);
@@ -1257,8 +1280,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   async function syncHistory() {
     if (action) return;
     setAction('sync');
-    // A new run must not be swallowed by the previously dismissed record.
-    dismissedSyncRef.current = '';
     try {
       const job = await post<SyncJobInfo>(`/conversations/${conversation.id}/sync-full`);
       setSyncJob(job);

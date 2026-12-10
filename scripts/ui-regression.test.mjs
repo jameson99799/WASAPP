@@ -488,13 +488,23 @@ test('a finished sync record dismisses its banner after five seconds', async (t)
   await page.waitForFunction(() => document.querySelector('.sync-banner')?.textContent.includes('已同步 4394 条'));
   await page.waitForFunction(() => !document.querySelector('.sync-banner'), { timeout: 12000 });
   assert.doesNotMatch(await page.$eval('.messages', (el) => el.textContent), /同步中|已同步/);
-  // Reopening the chat re-adopts the persisted record once; it must dismiss
-  // again and STAY gone (the operator's original report was a stuck banner).
+  // The record shows ONCE per sync run: switching chats and back — or a page
+  // reload — must not show the seen record again (the operator's original
+  // report was a banner that kept reappearing on return).
   await openChat(page, 'B');
   await openChat(page, 'A');
-  await page.waitForFunction(() => document.querySelector('.sync-banner')?.textContent.includes('已同步 4394 条'), { timeout: 4000 });
-  await page.waitForFunction(() => !document.querySelector('.sync-banner'), { timeout: 12000 });
-  await new Promise((r) => setTimeout(r, 1500));
+  await page.waitForNetworkIdle();
+  await new Promise((r) => setTimeout(r, 2000));
+  assert.equal(await page.$('.sync-banner'), null);
+  // pageFor wipes localStorage on every document load to isolate tests; the
+  // real app keeps it, so carry the seen key across this reload explicitly.
+  const seenKey = await page.evaluate(() => localStorage.getItem('wa_sync_seen:chat-a'));
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForSelector('.conv .conv-name-text');
+  await page.evaluate((value) => localStorage.setItem('wa_sync_seen:chat-a', value), seenKey);
+  await openChat(page, 'A');
+  await page.waitForNetworkIdle();
+  await new Promise((r) => setTimeout(r, 2000));
   assert.equal(await page.$('.sync-banner'), null);
   scenario.syncJob = null;
   scenario.syncTick = 0;
