@@ -2014,7 +2014,8 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 <span className="mini-tag">{t.category}</span>
               </div>
               <p className="tpl-item-en">{t.body || t.bodyZh || ''}</p>
-              {t.bodyZh && t.body ? <p className="tpl-item-zh">{t.bodyZh}</p> : null}
+              {/* 中文对照只在与标题不同时显示，避免导入的模板出现两遍中文 */}
+              {t.bodyZh && t.bodyZh !== t.title ? <p className="tpl-item-zh">{t.bodyZh}</p> : null}
             </button>
           ))}
           {supportsTemplate && templates.length > 0 && (

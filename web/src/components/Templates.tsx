@@ -124,11 +124,10 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
                   </button>
                 </div>
               </div>
-              {/* 与 WhatsApp 插件一致：英文原文为主（发送用），中文翻译为辅（灰色小字） */}
+              {/* 与 WhatsApp 插件一致：英文原文为主（发送用），中文翻译为辅（灰色小字）。
+                  中文对照与标题相同时只显示一遍，避免出现两遍中文。 */}
               <p className="tpl-en">{t.body}</p>
-              {(t.bodyZh || (t.title !== t.body ? t.title : '')) && (
-                <p className="tpl-zh">{t.bodyZh || t.title}</p>
-              )}
+              {t.bodyZh && t.bodyZh !== t.title ? <p className="tpl-zh">{t.bodyZh}</p> : null}
             </div>
           ))}
         </div>
