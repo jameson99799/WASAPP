@@ -199,6 +199,9 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   );
   const [error, setError] = useState<string>(failures.get(message.id) ?? '');
   const [loading, setLoading] = useState(false);
+  // 播放中的音频/视频滚出可视区后自动暂停（也覆盖切换会话/向上翻历史）。
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -209,13 +212,22 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) setVisible(true);
+        // Bidirectional: leaving the viewport must also be reported, otherwise
+        // a playing voice note keeps sounding after the user scrolls away.
+        setVisible(entries.some((entry) => entry.isIntersecting));
       },
       { rootMargin: '240px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  // Out of sight → stop playback (pause, so returning resumes where it was).
+  useEffect(() => {
+    if (visible) return;
+    videoRef.current?.pause();
+    audioRef.current?.pause();
+  }, [visible]);
 
   useEffect(() => {
     if (!auto || !visible || media || loading) return;
@@ -267,7 +279,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   } else if (wantedVideo) {
     body = media ? (
       <div className="media-inline-wrap">
-        <video className="media-inline" src={media.url} controls playsInline preload="metadata" />
+        <video ref={videoRef} className="media-inline" src={media.url} controls playsInline preload="metadata" />
         <button className="media-inline-open" onClick={onOpen}>全屏</button>
       </div>
     ) : loading ? (
@@ -281,7 +293,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     );
   } else if (wantedAudio) {
     body = media && !audioMislabel ? (
-      <audio className="media-audio" src={media.url} controls preload="metadata" />
+      <audio ref={audioRef} className="media-audio" src={media.url} controls preload="metadata" />
     ) : media && audioMislabel ? (
       // The bytes are a document (gateway mislabel) — show the file card.
       <FileCard message={message} error={error} onOpen={onOpen} />

@@ -36,6 +36,8 @@ interface Props {
   onLoadEarlier?: () => Promise<{ added: number; hasMore: boolean }>;
   /** Opens a conversation created from a shared contact card. */
   onOpenConversation?: (conversation: Conversation) => void;
+  /** Android hardware back: register a handler that returns true when it consumed the event. */
+  registerBack?: (handler: () => boolean) => () => void;
 }
 
 interface SyncJobInfo {
@@ -46,7 +48,7 @@ interface SyncJobInfo {
   error?: string;
 }
 
-export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation }: Props) {
+export function Chat({ conversation, messages, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   /**
@@ -288,6 +290,72 @@ export function Chat({ conversation, messages, templates, conversations, setting
     setHighlightId(null);
     setMention(null);
   }, [conversation.id]);
+
+  // Android 硬件返回键：先关闭聊天里最上层的弹层（查看器/菜单/Sheet/表情面板），
+  // 都没开时返回 false，由外层继续处理（关会话 → 退出）。
+  const overlaysRef = useRef<{
+    mediaView: typeof mediaView;
+    forwardMsg: typeof forwardMsg;
+    menuMsg: typeof menuMsg;
+    reactFor: typeof reactFor;
+    headerMenu: boolean;
+    contactOpen: boolean;
+    searchOpen: boolean;
+    receiptView: typeof receiptView;
+    reactionsView: typeof reactionsView;
+    voteMsg: typeof voteMsg;
+    templateOpen: boolean;
+    editMsg: typeof editMsg;
+    attachOpen: boolean;
+    richMode: typeof richMode;
+    memberView: typeof memberView;
+    emojiOpen: boolean;
+    tplOpen: boolean;
+  } | null>(null);
+  overlaysRef.current = {
+    mediaView,
+    forwardMsg,
+    menuMsg,
+    reactFor,
+    headerMenu,
+    contactOpen,
+    searchOpen,
+    receiptView,
+    reactionsView,
+    voteMsg,
+    templateOpen,
+    editMsg,
+    attachOpen,
+    richMode,
+    memberView,
+    emojiOpen,
+    tplOpen,
+  };
+  useEffect(() => {
+    if (!registerBack) return;
+    return registerBack(() => {
+      const o = overlaysRef.current;
+      if (!o) return false;
+      if (o.mediaView) { setMediaView(null); return true; }
+      if (o.forwardMsg) { setForwardMsg(null); return true; }
+      if (o.menuMsg) { setMenuMsg(null); return true; }
+      if (o.reactFor) { setReactFor(null); return true; }
+      if (o.headerMenu) { setHeaderMenu(false); return true; }
+      if (o.contactOpen) { setContactOpen(false); return true; }
+      if (o.searchOpen) { setSearchOpen(false); return true; }
+      if (o.receiptView) { setReceiptView(null); return true; }
+      if (o.reactionsView) { setReactionsView(null); return true; }
+      if (o.voteMsg) { setVoteMsg(null); return true; }
+      if (o.templateOpen) { setTemplateOpen(false); return true; }
+      if (o.editMsg) { setEditMsg(null); return true; }
+      if (o.attachOpen) { setAttachOpen(false); return true; }
+      if (o.richMode) { setRichMode(null); return true; }
+      if (o.memberView) { setMemberView(null); return true; }
+      if (o.emojiOpen) { setEmojiOpen(false); return true; }
+      if (o.tplOpen) { setTplOpen(false); return true; }
+      return false;
+    });
+  }, [registerBack]);
 
   useEffect(() => {
     let cancelled = false;

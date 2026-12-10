@@ -403,16 +403,6 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
         </div>
-        {m.waMessageId && m.type !== 'revoked' && (
-          <button
-            className="msg-forward-btn"
-            title="转发"
-            aria-label="转发这条消息"
-            onClick={() => onForward(m)}
-          >
-            ↪
-          </button>
-        )}
       </div>
     </>
   );

@@ -1,6 +1,6 @@
 {
   "name": "wa-crm-web",
-  "version": "0.9.15",
+  "version": "0.9.16",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "cap:open": "cap open android"
   },
   "dependencies": {
+    "@capacitor/app": "^6.0.1",
     "@capacitor/filesystem": "^6.0.4",
     "@capacitor/local-notifications": "^6.1.3",
     "@capacitor/share": "^6.0.4",

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import { get, getToken, patch, post, setToken, wsUrl } from './api';
 import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
 import { Login } from './components/Login';
@@ -57,12 +59,45 @@ export default function App() {
   });
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen;
 
   /** Bottom-nav page switch: also closes the full-screen settings overlay. */
   function switchTab(next: Tab) {
     setTab(next);
     setSettingsOpen(false);
   }
+
+  // Android 硬件返回键：先让最上层的弹层消费（媒体查看器、菜单、Sheet…），
+  // 再关设置页/回到会话列表，最后才是退出应用。
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    void CapApp.addListener('backButton', () => {
+      for (const fn of Array.from(backHandlers.current).reverse()) {
+        try {
+          if (fn()) return;
+        } catch {
+          /* fall through to the next level */
+        }
+      }
+      if (settingsOpenRef.current) {
+        setSettingsOpen(false);
+        return;
+      }
+      if (activeRef.current) {
+        setActiveConv(null);
+        setTab('chats');
+        return;
+      }
+      void CapApp.exitApp();
+    }).then((h) => {
+      handle = h;
+    });
+    return () => {
+      void handle?.remove().catch(() => {});
+    };
+  }, []);
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
@@ -81,6 +116,16 @@ export default function App() {
   const listRefreshTimer = useRef<number | null>(null);
   const accountRef = useRef('');
   const toastTimer = useRef<number | null>(null);
+  // Android hardware back: components (chat overlays, sheets…) can register a
+  // handler that returns true when it consumed the event; otherwise we fall
+  // back to closing settings / the conversation, and finally exit the app.
+  const backHandlers = useRef<Set<() => boolean>>(new Set());
+  const registerBack = useCallback((fn: () => boolean) => {
+    backHandlers.current.add(fn);
+    return () => {
+      backHandlers.current.delete(fn);
+    };
+  }, []);
 
   const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -860,6 +905,7 @@ export default function App() {
               onToast={showToast}
               onLoadEarlier={loadEarlier}
               onOpenConversation={openConversation}
+              registerBack={registerBack}
             />
           ) : (
             <div className="empty-chat">

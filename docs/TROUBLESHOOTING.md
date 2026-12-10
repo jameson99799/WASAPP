@@ -204,6 +204,14 @@
    `flex-wrap`（输入框换行占满整行）、`btn-mini` 保持 `nowrap` 但容器换行。
 6. 测试手机端用 puppeteer `isMobile:true, 390x844`；**脚本里同样不能出现中文字面量**
    （aria-label/title 含中文时用索引或 `\uXXXX` 选择）。
+7. **悬浮转发按钮已移除**（v0.9.16）：转发入口统一在 ⋮ 菜单；不要再把 `.msg-forward-btn`
+   加回来（它平时占位、手机上常显）。
+8. **媒体滚出可视区自动暂停**（v0.9.16）：MediaInline 的 IntersectionObserver 是**双向**
+   的（离开视口也要上报），`visible=false` 时暂停 audio/video。注意这同时意味着
+   首屏视口外的媒体**不会预加载**（滚到才加载）——测试时先 `scrollIntoView`。
+9. **Android 硬件返回键**（v0.9.16）：App 层监听 `CapApp 'backButton'`，处理链为
+   Chat 的 `registerBack` 弹层栈（查看器→转发→菜单→表情…）→ 关设置页 → 回会话列表
+   → `exitApp()`。新增原生页面/弹层时要同时补进 Chat 的 overlays 处理链。
 
 ## 九点一、手机端打开会话 10-20 秒（v0.9.13 补充）
 
