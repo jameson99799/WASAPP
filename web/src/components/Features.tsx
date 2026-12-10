@@ -618,13 +618,12 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       const cfg = await get<any>(`/bulk/config?accountId=${encodeURIComponent(accountId)}`);
       const server = Array.isArray(cfg?.contents) ? cfg.contents : [];
       if (cfg?.variables) setBulkVars(cfg.variables);
-      // 有正在防抖保存的内容时，保留本地正在编辑的正文，
-      // 避免上一次保存返回的旧内容把刚插入的变量闪掉。
+      // 有正在编辑（未保存）的内容时，保留本地正文，避免刷新把输入闪掉。
       setBulkContents((prev) =>
         server.map((s: any) => {
           const local = prev.find((p) => p.id === s.id);
-          const pending = bulkSaveTimers.current.has(s.id);
-          return pending && local ? { ...s, body: local.body ?? s.body } : s;
+          const dirty = bulkDirtyRef.current.has(s.id);
+          return dirty && local ? { ...s, body: local.body ?? s.body } : s;
         }),
       );
     } catch (e: any) {
@@ -646,11 +645,6 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   }
 
   async function persistBulkContent(item: any, extra: Record<string, unknown> = {}) {
-    const old = bulkSaveTimers.current.get(item.id);
-    if (old) {
-      window.clearTimeout(old);
-      bulkSaveTimers.current.delete(item.id);
-    }
     setBulkBusy(true);
     try {
       await put('/bulk/contents', {
@@ -681,28 +675,21 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     }
   }
 
-  // 变量插入：按当前光标位置插入（而不是追加到末尾），并用防抖统一保存，
-  // 避免 blur 保存和插入保存互相覆盖。
+  // 变量插入：按当前光标位置插入（而不是追加到末尾）。
+  // 保存改为手动（每条内容一个“保存”按钮），不再自动保存/闪烁。
   const bulkTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
-  const bulkSaveTimers = useRef<Map<string, number>>(new Map());
-
-  function scheduleBulkSave(item: any, delay = 500) {
-    const timers = bulkSaveTimers.current;
-    const old = timers.get(item.id);
-    if (old) window.clearTimeout(old);
-    timers.set(
-      item.id,
-      window.setTimeout(() => {
-        timers.delete(item.id);
-        void persistBulkContent(item);
-      }, delay),
-    );
-  }
+  const bulkDirtyRef = useRef<Set<string>>(new Set());
 
   function updateBulkBody(contentId: string, body: string) {
+    bulkDirtyRef.current.add(contentId);
     setBulkContents((prev) => prev.map((c) => (c.id === contentId ? { ...c, body } : c)));
-    const target = bulkContents.find((c) => c.id === contentId);
-    if (target) scheduleBulkSave({ ...target, body });
+  }
+
+  /** 显式保存某条内容（保存按钮）：提交当前正文与启用状态。 */
+  async function saveBulkContent(item: any) {
+    const current = bulkContents.find((c) => c.id === item.id) ?? item;
+    await persistBulkContent(current);
+    bulkDirtyRef.current.delete(item.id);
   }
 
   function insertBulkToken(contentId: string, token: string) {
@@ -1463,15 +1450,17 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                           type="checkbox"
                           checked={c.enabled !== false}
                           onChange={(e) => {
-                            const next = { ...c, enabled: e.target.checked };
-                            setBulkContents((prev) => prev.map((x) => (x.id === c.id ? next : x)));
-                            void persistBulkContent(next);
+                            bulkDirtyRef.current.add(c.id);
+                            setBulkContents((prev) => prev.map((x) => (x.id === c.id ? { ...x, enabled: e.target.checked } : x)));
                           }}
                         />
                         <span className="badge-soft">{c.enabled !== false ? '启用' : '停用'}</span>
                       </label>
                       {c.media_name && <span className="badge-soft">🧷 {c.media_name}</span>}
                       <div className="card-actions">
+                        <button className="btn-mini" disabled={bulkBusy} onClick={() => void saveBulkContent(c)}>
+                          保存
+                        </button>
                         <button className="btn-mini danger" disabled={bulkBusy} onClick={() => void removeBulkContent(c)}>
                           删除
                         </button>
@@ -1482,12 +1471,11 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                       rows={3}
                       value={c.body ?? ''}
                       onChange={(e) => updateBulkBody(c.id, e.target.value)}
-                      onBlur={() => scheduleBulkSave(c, 500)}
                       ref={(el) => {
                         if (el) bulkTextareaRefs.current.set(c.id, el);
                         else bulkTextareaRefs.current.delete(c.id);
                       }}
-                      placeholder={'要发送的内容…支持 {{日期}} {{字母}} 等变量'}
+                      placeholder={'要发送的内容…支持 {{日期}} {{字母}} 等变量，改完点“保存”'}
                     />
                     <div className="feature-action-row bulk-token-row">
                       {BULK_TOKENS.map((t) => (
