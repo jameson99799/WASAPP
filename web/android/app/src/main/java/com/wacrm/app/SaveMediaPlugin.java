@@ -124,8 +124,12 @@ public class SaveMediaPlugin extends Plugin {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, type == null || type.isEmpty() ? "application/octet-stream" : type);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            // 每次都弹系统选择框（createChooser），不设置默认应用；
+            // 用户想固定某个应用时在系统弹框里自己选“始终”即可。
+            Intent chooser = Intent.createChooser(intent, "选择打开方式");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
-                getContext().startActivity(intent);
+                getContext().startActivity(chooser);
             } catch (ActivityNotFoundException e) {
                 call.reject("手机上没有能打开这种文件的应用");
                 return;

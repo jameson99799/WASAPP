@@ -1142,25 +1142,63 @@ export const openWaProvider: WhatsAppProvider = {
     return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/channels/subscribe`, { inviteCode });
   },
 
-  async getCatalog(account: ProviderAccount) {
+  async getCatalog(account: ProviderAccount, chatId?: string) {
     const sessionId = String(account.config.sessionId ?? '');
-    if (!sessionId) return null;
-    try {
-      return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/catalog`, 30_000, 1);
-    } catch {
-      return null;
+    if (!sessionId) throw new Error('账号尚未连接');
+    const errors: string[] = [];
+    const enc = encodeURIComponent(sessionId);
+    const candidates = chatId
+      ? [
+          `/sessions/${enc}/catalog/${encodeURIComponent(chatId)}`,
+          `/sessions/${enc}/catalog?chatId=${encodeURIComponent(chatId)}`,
+        ]
+      : [`/sessions/${enc}/catalog`];
+    for (const url of candidates) {
+      try {
+        const data = await apiGet(account, url, 30_000, 1);
+        if (data && typeof data === 'object') return data;
+        errors.push(`${url}: 空响应`);
+      } catch (e: any) {
+        errors.push(`${url}: ${e?.message ?? '请求失败'}`);
+      }
     }
+    throw new Error(`获取商品目录失败（${errors.join('；')}）。商品目录需要 WhatsApp Business 账号。`);
   },
 
-  async getCatalogProducts(account: ProviderAccount) {
+  async getCatalogProducts(account: ProviderAccount, chatId?: string) {
     const sessionId = String(account.config.sessionId ?? '');
-    if (!sessionId) return [];
-    try {
-      const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/catalog/products?limit=50`, 30_000, 1);
-      return Array.isArray(data?.products) ? data.products : Array.isArray(data) ? data : [];
-    } catch {
-      return [];
+    if (!sessionId) throw new Error('账号尚未连接');
+    const errors: string[] = [];
+    const enc = encodeURIComponent(sessionId);
+    const candidates = chatId
+      ? [
+          `/sessions/${enc}/catalog/${encodeURIComponent(chatId)}/products?limit=100`,
+          `/sessions/${enc}/catalog/${encodeURIComponent(chatId)}`,
+        ]
+      : [
+          `/sessions/${enc}/catalog/products?limit=100`,
+          `/sessions/${enc}/catalog`,
+        ];
+    for (const url of candidates) {
+      try {
+        const data = await apiGet(account, url, 30_000, 1);
+        // OpenWA 可能返回 {products:[]} / {catalog:{products:[]}} / 数组
+        const list = Array.isArray(data?.products)
+          ? data.products
+          : Array.isArray(data?.catalog?.products)
+            ? data.catalog.products
+            : Array.isArray(data)
+              ? data
+              : [];
+        if (list.length > 0) return list;
+        // 明确的 products 数组（哪怕为空）也算成功：账号确实没有上架商品
+        if (Array.isArray(data?.products) || Array.isArray(data?.catalog?.products)) return list;
+        errors.push(`${url}: 响应里没有商品列表`);
+      } catch (e: any) {
+        errors.push(`${url}: ${e?.message ?? '请求失败'}`);
+      }
     }
+    throw new Error(`获取商品列表失败（${errors.join('；')}）。商品目录需要 WhatsApp Business 账号，且商品已在目录中上架。`);
   },
 
   async updateProfileName(account: ProviderAccount, name: string) {

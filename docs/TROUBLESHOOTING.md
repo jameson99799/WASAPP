@@ -212,6 +212,16 @@
 9. **Android 硬件返回键**（v0.9.16）：App 层监听 `CapApp 'backButton'`，处理链为
    Chat 的 `registerBack` 弹层栈（查看器→转发→菜单→表情…）→ 关设置页 → 回会话列表
    → `exitApp()`。新增原生页面/弹层时要同时补进 Chat 的 overlays 处理链。
+10. **JSX 里输出 `{{变量}}` 字面量必须用字符串包裹**（v0.9.19）：`{{日期}}` 直接写在
+    JSX children 里会被当成空对象表达式/对象简写而编译失败或语义错误，用
+    `{'…{{日期}}…'}`。
+11. **打开文件用 chooser**（v0.9.18/19）：`SaveMedia.open` 用 `Intent.createChooser`
+    弹系统选择框，**不要**直接 `startActivity(ACTION_VIEW)`（会被系统记住默认应用）。
+12. **群发子系统**（v0.9.19）：内容/变量/发送/记录/日志 五个子页；服务端按次渲染变量、
+    随机间隔（5-500s 可配）、逐条 WS 广播（`bulk.log/bulk.countdown/bulk.progress`，
+    客户端经 `window 'wa-ws'` CustomEvent 订阅）。修改群发逻辑时注意：任务循环是
+    async 后台执行，`bulkJobs` 表保存停止标志；`records` 表只存明细快照。
+    实时日志只在内存（客户端事件流），历史要看「记录」。
 
 ## 九点一、手机端打开会话 10-20 秒（v0.9.13 补充）
 

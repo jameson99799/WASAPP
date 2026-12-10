@@ -16,12 +16,23 @@ interface Props {
 
 type Tab = 'status' | 'channels' | 'catalog' | 'labels' | 'bulk' | 'profile';
 
+/** 群发内容里可插入的变量（服务端按次渲染，每个接收人独立生成随机值）。 */
+const BULK_TOKENS = [
+  { token: '{{日期}}', label: '日期' },
+  { token: '{{日期时间}}', label: '日期+时间' },
+  { token: '{{字母}}', label: '随机字母' },
+  { token: '{{数字}}', label: '随机数字' },
+  { token: '{{组合}}', label: '随机组合' },
+  { token: '{{表情}}', label: '随机表情' },
+] as const;
+
 /** One tab's fetched data, kept so re-opening a tab paints instantly. */
 interface FeatureData {
   statuses?: any[];
   channels?: any[];
   catalog?: { info: any; products: any[] };
   labels?: any[];
+  bulk?: { contents?: any[]; variables?: any };
   profile?: { name: string; status: string };
 }
 const FEATURE_TTL = 60_000;
@@ -127,6 +138,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const [catalog, setCatalog] = useState<any>(null);
   const [products, setProducts] = useState<any[]>([]);
   const [targetConversation, setTargetConversation] = useState('');
+  const [catalogChat, setCatalogChat] = useState('');
 
   // local labels
   const [labels, setLabels] = useState<any[]>([]);
@@ -136,13 +148,26 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   const [assignBusy, setAssignBusy] = useState(false);
   const [labelSearch, setLabelSearch] = useState('');
 
-  // bulk
-  const [bulkText, setBulkText] = useState('');
+  // bulk（新版：内容 / 变量 / 发送 / 记录 / 日志）
+  type BulkView = 'contents' | 'variables' | 'send' | 'records' | 'log';
+  const [bulkView, setBulkView] = useState<BulkView>('contents');
+  const [bulkContents, setBulkContents] = useState<any[]>([]);
+  const [bulkVars, setBulkVars] = useState<any>({ lettersLen: 6, digitsLen: 6, alnumLen: 8, emojiCount: 1, emojis: [] });
+  const [bulkEmojiInput, setBulkEmojiInput] = useState('');
   const [bulkTargets, setBulkTargets] = useState<string[]>([]);
   const [bulkSearch, setBulkSearch] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [bulkProgress, setBulkProgress] = useState('');
-  const [bulkResult, setBulkResult] = useState<any>(null);
+  const [bulkInterval, setBulkInterval] = useState<[number, number]>([5, 500]);
+  const [bulkActive, setBulkActive] = useState<any>(null);
+  const [bulkRecords, setBulkRecords] = useState<any[]>([]);
+  const [bulkRecordDetail, setBulkRecordDetail] = useState<{ record: any; items: any[] } | null>(null);
+  const [bulkLog, setBulkLog] = useState<{ level: string; text: string; at: number }[]>([]);
+  const [bulkCountdown, setBulkCountdown] = useState<any>(null);
+  const [countdownTick, setCountdownTick] = useState(0);
+  const bulkMediaInputRef = useRef<HTMLInputElement>(null);
+  const bulkMediaTargetRef = useRef<any>(null);
+  const bulkActiveIdRef = useRef<string | null>(null);
+  bulkActiveIdRef.current = bulkActive?.id ?? null;
 
   // profile
   const [profile, setProfile] = useState({ name: '', status: '' });
@@ -165,7 +190,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
       setCatalog(data.catalog.info);
       setProducts(data.catalog.products);
     } else if (current === 'labels' && data.labels) setLabels(data.labels);
-    else if (current === 'profile' && data.profile) setProfile(data.profile);
+    else if (current === 'bulk' && data.bulk) {
+      setBulkContents(Array.isArray(data.bulk.contents) ? data.bulk.contents : []);
+      if (data.bulk.variables) setBulkVars(data.bulk.variables);
+    } else if (current === 'profile' && data.profile) setProfile(data.profile);
   }
 
   async function load(opts: { force?: boolean; background?: boolean } = {}) {
@@ -192,13 +220,22 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         data.channels = Array.isArray(list) ? list : [];
       } else if (tab === 'catalog') {
         const [info, list] = await Promise.all([
-          get<any>(`/catalog?accountId=${encodeURIComponent(accountId)}`),
-          get<any[]>(`/catalog/products?accountId=${encodeURIComponent(accountId)}`),
+          get<any>(`/catalog?accountId=${encodeURIComponent(accountId)}${catalogChat ? `&chatId=${encodeURIComponent(catalogChat)}` : ''}`).catch((e: any) => { throw e; }),
+          get<any[]>(`/catalog/products?accountId=${encodeURIComponent(accountId)}${catalogChat ? `&chatId=${encodeURIComponent(catalogChat)}` : ''}`),
         ]);
         data.catalog = { info, products: Array.isArray(list) ? list : [] };
       } else if (tab === 'labels') {
         const list = await get<any[]>(`/local-labels?accountId=${encodeURIComponent(accountId)}`);
         data.labels = Array.isArray(list) ? list : [];
+      } else if (tab === 'bulk') {
+        const cfg = await get<any>(`/bulk/config?accountId=${encodeURIComponent(accountId)}`);
+        data.bulk = cfg ?? { contents: [], variables: {} };
+        const [active, records] = await Promise.all([
+          get<any>(`/bulk/active?accountId=${encodeURIComponent(accountId)}`).catch(() => null),
+          get<any[]>(`/bulk/records?accountId=${encodeURIComponent(accountId)}&limit=50`).catch(() => []),
+        ]);
+        setBulkActive(active ?? null);
+        setBulkRecords(Array.isArray(records) ? records : []);
       } else if (tab === 'profile') {
         const stored = await get<{ name: string; status: string }>(
           `/profile?accountId=${encodeURIComponent(accountId)}`,
@@ -230,8 +267,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   useEffect(() => {
     setBulkTargets([]);
     setBulkSearch('');
-    setBulkResult(null);
-    setBulkProgress('');
+    setBulkActive(null);
+    setBulkCountdown(null);
+    setBulkView('contents');
+    setCatalogChat('');
     setTargetConversation('');
     setAssignLabel(null);
     setLabelForm({ id: '', name: '', color: 0 });
@@ -256,11 +295,17 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   }, [statuses]);
 
   const storyItem = story ? story.items[story.index] ?? null : null;
+  const [storyMediaError, setStoryMediaError] = useState(false);
 
   // 换标签页/账号时关闭查看器，避免盖在别的页签上。
   useEffect(() => {
     setStory(null);
   }, [tab, accountId]);
+
+  // 切换到下一条时重置媒体加载错误状态
+  useEffect(() => {
+    setStoryMediaError(false);
+  }, [story?.key, story?.index]);
 
   // 文字/图片自动 5 秒下一条；视频/语音由播放结束事件驱动（onEnded）。
   useEffect(() => {
@@ -559,60 +604,229 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
 
   function clearBulk() {
     setBulkTargets([]);
-    setBulkResult(null);
-    setBulkProgress('');
   }
 
-  async function sendBulk() {
-    const targets = bulkTargets.filter((id) => accountConversations.some((c) => c.id === id));
-    if (targets.length === 0 || !bulkText.trim()) {
-      onToast('err', '请选择接收人并填写内容');
-      return;
-    }
-    const confirmed = window.confirm(
-      `即将向 ${targets.length} 个联系人发送同一条消息。\n\n` +
-        '群发是 WhatsApp 风控重点，非官方接口下可能导致号码被限制。\n' +
-        '建议只发给最近主动联系过你、且明确同意的客户。\n\n确定继续？',
-    );
-    if (!confirmed) return;
-    setBulkBusy(true);
-    setBulkResult(null);
+  async function refreshBulkConfig() {
     try {
-      const messages = targets.map((id) => {
-        const conv = conversations.find((c) => c.id === id);
-        return { chatId: chatIdOf(conv, id), text: bulkText };
-      });
-      let res: any = null;
-      const chunks = Math.ceil(messages.length / 100);
-      for (let i = 0; i < messages.length; i += 100) {
-        const index = Math.floor(i / 100) + 1;
-        setBulkProgress(`正在提交第 ${index}/${chunks} 批…`);
-        res = await post<any>('/messages/bulk', { accountId, messages: messages.slice(i, i + 100) });
-        if (i + 100 < messages.length) {
-          setBulkProgress(`第 ${index}/${chunks} 批已提交，等待 15 秒继续…`);
-          await new Promise((resolve) => setTimeout(resolve, 15_000));
-        }
-      }
-      setBulkResult(res);
-      setBulkProgress('');
-      onToast('ok', `已提交 ${messages.length} 个接收人的群发任务`);
-      if (res?.batchId) {
-        const batchId = res.batchId;
-        setTimeout(() => {
-          void get<any>(
-            `/messages/bulk/${encodeURIComponent(batchId)}?accountId=${encodeURIComponent(accountId)}`,
-          )
-            .then((status) => setBulkResult((prev: any) => ({ ...(prev ?? {}), ...status })))
-            .catch(() => {});
-        }, 2500);
-      }
+      const cfg = await get<any>(`/bulk/config?accountId=${encodeURIComponent(accountId)}`);
+      setBulkContents(Array.isArray(cfg?.contents) ? cfg.contents : []);
+      if (cfg?.variables) setBulkVars(cfg.variables);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function addBulkContent() {
+    setBulkBusy(true);
+    try {
+      await put('/bulk/contents', { accountId, body: '', enabled: true });
+      await refreshBulkConfig();
+      setBulkView('contents');
     } catch (e: any) {
       onToast('err', e.message);
     } finally {
       setBulkBusy(false);
-      setBulkProgress('');
     }
   }
+
+  async function persistBulkContent(item: any, extra: Record<string, unknown> = {}) {
+    setBulkBusy(true);
+    try {
+      await put('/bulk/contents', {
+        accountId,
+        id: item.id,
+        body: item.body ?? '',
+        enabled: item.enabled !== false,
+        ...extra,
+      });
+      await refreshBulkConfig();
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function removeBulkContent(item: any) {
+    if (!window.confirm('删除这条内容？')) return;
+    setBulkBusy(true);
+    try {
+      await del(`/bulk/contents/${encodeURIComponent(item.id)}?accountId=${encodeURIComponent(accountId)}`);
+      await refreshBulkConfig();
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  function insertBulkToken(contentId: string, token: string) {
+    const target = bulkContents.find((c) => c.id === contentId);
+    if (!target) return;
+    const updated = { ...target, body: `${target.body ?? ''}${token}` };
+    setBulkContents((prev) => prev.map((c) => (c.id === contentId ? updated : c)));
+    void persistBulkContent(updated);
+  }
+
+  async function attachBulkMedia(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !bulkMediaTargetRef.current) return;
+    if (!/^(image|video)\//.test(file.type)) {
+      onToast('err', '群发媒体只支持图片或视频');
+      return;
+    }
+    try {
+      const base64 = await readBase64(file);
+      await persistBulkContent(bulkMediaTargetRef.current, {
+        mediaBase64: base64,
+        mediaMime: file.type,
+        mediaName: file.name,
+      });
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  async function saveBulkVariables() {
+    setBulkBusy(true);
+    try {
+      const saved = await put<any>('/bulk/variables', { accountId, ...bulkVars });
+      setBulkVars(saved);
+      onToast('ok', '变量设置已保存');
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  function addBulkEmoji() {
+    const value = Array.from(bulkEmojiInput.trim())[0] ?? '';
+    if (!value) return;
+    if (bulkVars.emojis.includes(value)) {
+      setBulkEmojiInput('');
+      return;
+    }
+    setBulkVars((prev: any) => ({ ...prev, emojis: [...(prev.emojis ?? []), value] }));
+    setBulkEmojiInput('');
+  }
+
+  function removeBulkEmoji(index: number) {
+    setBulkVars((prev: any) => ({ ...prev, emojis: (prev.emojis ?? []).filter((_: string, i: number) => i !== index) }));
+  }
+
+  async function startBulkRun() {
+    const enabled = bulkContents.filter((c) => c.enabled !== false);
+    if (enabled.length === 0) {
+      onToast('err', '请先在「内容」里添加并勾选内容');
+      return;
+    }
+    if (bulkTargets.length === 0) {
+      onToast('err', '请先勾选要群发的会话');
+      return;
+    }
+    const confirmed = window.confirm(
+      `即将向 ${bulkTargets.length} 个联系人依次发送（内容 ${enabled.length} 条轮流，间隔 ${bulkInterval[0]}-${bulkInterval[1]} 秒随机）。\n\n群发是 WhatsApp 风控重点，建议只发给同意接收的客户。\n\n确定继续？`,
+    );
+    if (!confirmed) return;
+    setBulkBusy(true);
+    try {
+      const res = await post<any>('/bulk/run', {
+        accountId,
+        conversationIds: bulkTargets,
+        contentIds: enabled.map((c) => c.id),
+        intervalMin: bulkInterval[0],
+        intervalMax: bulkInterval[1],
+      });
+      setBulkActive({
+        id: res.recordId,
+        total: res.total,
+        ok: 0,
+        failed: 0,
+        interval: [bulkInterval[0], bulkInterval[1]],
+      });
+      setBulkLog([]);
+      setBulkCountdown(null);
+      setBulkView('log');
+      onToast('ok', `群发已开始（共 ${res.total} 个接收人）`);
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function stopBulkRun() {
+    if (!bulkActive) return;
+    setBulkBusy(true);
+    try {
+      await post('/bulk/stop', { accountId, recordId: bulkActive.id });
+      setBulkActive(null);
+      setBulkCountdown(null);
+      onToast('ok', '已请求停止，正在等待当前发送完成…');
+    } catch (e: any) {
+      onToast('err', e.message);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function openBulkRecord(record: any) {
+    try {
+      const detail = await get<any>(`/bulk/records/${encodeURIComponent(record.id)}?accountId=${encodeURIComponent(accountId)}`);
+      setBulkRecordDetail(detail);
+    } catch (e: any) {
+      onToast('err', e.message);
+    }
+  }
+
+  // 群发实时日志/进度：通过 window 上的 WS 事件订阅（App 分发）。
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const evt = (e as CustomEvent).detail;
+      if (!evt || typeof evt !== 'object') return;
+      if (evt.type === 'bulk.log' && evt.recordId === bulkActiveIdRef.current) {
+        setBulkLog((prev) => [...prev.slice(-400), { level: String(evt.level ?? 'info'), text: String(evt.text ?? ''), at: Number(evt.at ?? Date.now()) }]);
+      } else if (evt.type === 'bulk.countdown' && evt.recordId === bulkActiveIdRef.current) {
+        setBulkCountdown({
+          seconds: Number(evt.seconds ?? 0),
+          at: Number(evt.at ?? Date.now()),
+          nextName: String(evt.nextName ?? ''),
+          nextChat: String(evt.nextChat ?? ''),
+          nextText: String(evt.nextText ?? ''),
+        });
+      } else if (evt.type === 'bulk.progress') {
+        setBulkActive((prev: any) =>
+          prev && prev.id === evt.recordId ? { ...prev, ok: evt.ok, failed: evt.failed, total: evt.total, done: evt.done, status: evt.status } : prev,
+        );
+        if (evt.status && evt.status !== 'running' && evt.recordId === bulkActiveIdRef.current) {
+          setBulkActive((prev: any) => (prev && prev.id === evt.recordId ? { ...prev, status: evt.status } : prev));
+          setBulkCountdown(null);
+          void refreshBulkConfig().catch(() => {});
+        }
+      }
+    };
+    window.addEventListener('wa-ws', handler);
+    return () => window.removeEventListener('wa-ws', handler);
+  }, []);
+
+  // 倒计时每秒走一次表
+  useEffect(() => {
+    if (!bulkActive || !bulkCountdown) return;
+    const timer = window.setInterval(() => setCountdownTick((n) => n + 1), 500);
+    return () => window.clearInterval(timer);
+  }, [bulkActive, bulkCountdown?.at]);
+
+  const countdownLeft = (() => {
+    if (!bulkCountdown) return null;
+    const remain = bulkCountdown.at + bulkCountdown.seconds * 1000 - Date.now();
+    if (remain <= 0) return null;
+    const mm = Math.floor(remain / 60000);
+    const ss = Math.floor((remain % 60000) / 1000);
+    return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  })();
+  void countdownTick;
 
   /* ------------------------------------------------------------ profile --- */
 
@@ -941,6 +1155,24 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                 </div>
               </div>
               {catalog?.url && <p className="muted small">{catalog.url}</p>}
+              <Field label="查看谁的商品目录" hint="选“自己”= 本账号 Business 目录；选联系人 = 查看该商家的目录商品。">
+                <select
+                  className="input"
+                  value={catalogChat}
+                  onChange={(e) => {
+                    setCatalogChat(e.target.value);
+                    setProducts([]);
+                    void load({ force: true });
+                  }}
+                >
+                  <option value="">自己（本账号）</option>
+                  {accountConversations.map((conv) => (
+                    <option key={conv.id} value={conv.contact?.waId || conv.id}>
+                      {conv.contact?.name || conv.contact?.waId || conv.id}
+                    </option>
+                  ))}
+                </select>
+              </Field>
               <div className="feature-action-row">
                 <span className="muted small">发送到会话：</span>
                 <select
@@ -986,7 +1218,7 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
             {!loading && products.length === 0 && (
               <div className="feature-empty">
                 <p>没有可用的商品</p>
-                <span className="muted">商品目录需要 WhatsApp Business 账号；当前账号或引擎可能不支持。</span>
+                <span className="muted">商品目录需要 WhatsApp Business 账号且已上架商品；如一直失败，看功能页顶部的错误提示。</span>
               </div>
             )}
           </>
@@ -1073,79 +1305,346 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
 
         {tab === 'bulk' && (
           <>
-            <div className="settings-card">
-              <div className="card-head">
-                <div className="card-title">
-                  <strong>群发消息</strong>
-                  <span className="badge-soft">已选 {bulkTargets.length}</span>
-                </div>
-                <div className="row-actions">
-                  <button className="btn-mini" onClick={selectAllBulk} disabled={bulkVisible.length === 0}>
-                    全选当前
-                  </button>
-                  <button className="btn-mini" onClick={clearBulk} disabled={bulkTargets.length === 0}>
-                    清空
-                  </button>
-                </div>
-              </div>
-              <textarea
-                className="input textarea"
-                rows={4}
-                value={bulkText}
-                onChange={(e) => setBulkText(e.target.value)}
-                placeholder="要发送给多个联系人的内容…"
-              />
-              <div className="feature-action-row">
-                <input
-                  className="input"
-                  value={bulkSearch}
-                  onChange={(e) => setBulkSearch(e.target.value)}
-                  placeholder="搜索联系人 / 号码"
-                />
-                <span className="muted small">
-                  显示 {bulkVisible.length} 个会话，已选 {selectedVisible} 个
-                </span>
-              </div>
-              <div className="bulk-targets">
-                {bulkVisible.map((conv) => (
-                  <label key={conv.id} className="bulk-target">
-                    <input
-                      type="checkbox"
-                      checked={bulkTargets.includes(conv.id)}
-                      onChange={(e) => toggleBulk(conv.id, e.target.checked)}
-                    />
-                    <Avatar name={conv.contact?.name || '?'} size={26} src={conv.contact?.avatar} />
-                    <span>{conv.contact?.name || conv.contact?.waId || conv.id}</span>
-                  </label>
-                ))}
-                {bulkVisible.length === 0 && (
-                  <p className="muted center">该账号还没有会话，或没有匹配的会话</p>
-                )}
-              </div>
-              {bulkProgress && <p className="muted small">{bulkProgress}</p>}
-              <button
-                className="btn btn-primary btn-block"
-                disabled={bulkTargets.length === 0 || !bulkText.trim() || bulkBusy}
-                onClick={() => void sendBulk()}
-              >
-                {bulkBusy ? '提交中…' : `发送给 ${bulkTargets.length} 个联系人`}
-              </button>
-              {bulkResult && (
-                <div className="bulk-result">
-                  <div className="kv"><span>批次</span><code>{bulkResult.batchId || '—'}</code></div>
-                  <div className="kv"><span>状态</span><span>{bulkResult.status || '已提交'}</span></div>
-                  {'totalMessages' in bulkResult && (
-                    <div className="kv"><span>总数</span><span>{bulkResult.totalMessages}</span></div>
-                  )}
-                  {'completed' in bulkResult && (
-                    <div className="kv"><span>已完成</span><span>{bulkResult.completed}</span></div>
-                  )}
-                  {'failed' in bulkResult && (
-                    <div className="kv"><span>失败</span><span>{bulkResult.failed}</span></div>
-                  )}
-                </div>
-              )}
+            <div className="bulk-tabs segmented" role="tablist">
+              {(
+                [
+                  ['contents', '内容'],
+                  ['variables', '变量'],
+                  ['send', '发送'],
+                  ['records', '记录'],
+                  ['log', '日志'],
+                ] as [BulkView, string][]
+              ).map(([id, label]) => (
+                <button key={id} className={bulkView === id ? 'on' : ''} onClick={() => setBulkView(id)}>
+                  {label}
+                </button>
+              ))}
             </div>
+
+            {bulkView === 'contents' && (
+              <>
+                <div className="feature-action-row">
+                  <button className="btn btn-primary" disabled={bulkBusy} onClick={() => void addBulkContent()}>
+                    新增内容
+                  </button>
+                  <span className="muted small">勾选的内容按顺序轮流发送；未勾选的不发送</span>
+                </div>
+                {bulkContents.length === 0 && (
+                  <div className="feature-empty">
+                    <p>还没有内容</p>
+                    <span className="muted">点「新增内容」添加第一条，支持变量和图片/视频。</span>
+                  </div>
+                )}
+                {bulkContents.map((c) => (
+                  <div key={c.id} className={`settings-card bulk-content ${c.enabled === false ? 'off' : ''}`}>
+                    <div className="card-head">
+                      <label className="bulk-content-check">
+                        <input
+                          type="checkbox"
+                          checked={c.enabled !== false}
+                          onChange={(e) => {
+                            const next = { ...c, enabled: e.target.checked };
+                            setBulkContents((prev) => prev.map((x) => (x.id === c.id ? next : x)));
+                            void persistBulkContent(next);
+                          }}
+                        />
+                        <span className="badge-soft">{c.enabled !== false ? '启用' : '停用'}</span>
+                      </label>
+                      {c.media_name && <span className="badge-soft">🧷 {c.media_name}</span>}
+                      <div className="card-actions">
+                        <button className="btn-mini danger" disabled={bulkBusy} onClick={() => void removeBulkContent(c)}>
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      className="input textarea"
+                      rows={3}
+                      value={c.body ?? ''}
+                      onChange={(e) => setBulkContents((prev) => prev.map((x) => (x.id === c.id ? { ...x, body: e.target.value } : x)))}
+                      onBlur={() => void persistBulkContent(c)}
+                      placeholder="要发送的内容…支持 {{日期}} {{字母}} 等变量"
+                    />
+                    <div className="feature-action-row bulk-token-row">
+                      {BULK_TOKENS.map((t) => (
+                        <button key={t.token} className="btn-mini" disabled={bulkBusy} onClick={() => insertBulkToken(c.id, t.token)}>
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="feature-action-row">
+                      <button
+                        className="btn-mini"
+                        disabled={bulkBusy}
+                        onClick={() => {
+                          bulkMediaTargetRef.current = c;
+                          bulkMediaInputRef.current?.click();
+                        }}
+                      >
+                        {c.media_name ? '更换图片/视频' : '附加图片/视频'}
+                      </button>
+                      {c.media_name && (
+                        <button
+                          className="btn-mini danger"
+                          disabled={bulkBusy}
+                          onClick={() => void persistBulkContent(c, { removeMedia: true })}
+                        >
+                          移除媒体
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      ref={bulkMediaInputRef}
+                      type="file"
+                      accept="image/*,video/*"
+                      hidden
+                      onChange={(e) => void attachBulkMedia(e)}
+                    />
+                  </div>
+                ))}
+              </>
+            )}
+
+            {bulkView === 'variables' && (
+              <>
+                <div className="settings-card">
+                  <div className="card-head">
+                    <div className="card-title"><strong>随机变量</strong></div>
+                  </div>
+                  <div className="bulk-var-grid">
+                    <Field label="随机字母（位数）">
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        className="input"
+                        value={bulkVars.lettersLen ?? 6}
+                        onChange={(e) => setBulkVars((prev: any) => ({ ...prev, lettersLen: Number(e.target.value) || 6 }))}
+                      />
+                    </Field>
+                    <Field label="随机数字（位数）">
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        className="input"
+                        value={bulkVars.digitsLen ?? 6}
+                        onChange={(e) => setBulkVars((prev: any) => ({ ...prev, digitsLen: Number(e.target.value) || 6 }))}
+                      />
+                    </Field>
+                    <Field label="随机组合（位数）">
+                      <input
+                        type="number"
+                        min={1}
+                        max={48}
+                        className="input"
+                        value={bulkVars.alnumLen ?? 8}
+                        onChange={(e) => setBulkVars((prev: any) => ({ ...prev, alnumLen: Number(e.target.value) || 8 }))}
+                      />
+                    </Field>
+                    <Field label="表情个数">
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        className="input"
+                        value={bulkVars.emojiCount ?? 1}
+                        onChange={(e) => setBulkVars((prev: any) => ({ ...prev, emojiCount: Number(e.target.value) || 1 }))}
+                      />
+                    </Field>
+                  </div>
+                  <p className="field-hint">
+                    {'内容里的变量会按这里的位数生成随机值，每个接收人独立随机；{{日期}}/{{日期时间}} 取当天时间。'}
+                  </p>
+                  <button className="btn btn-primary" disabled={bulkBusy} onClick={() => void saveBulkVariables()}>
+                    保存变量设置
+                  </button>
+                </div>
+                <div className="settings-card">
+                  <div className="card-head">
+                    <div className="card-title"><strong>表情库</strong><span className="badge-soft">{(bulkVars.emojis ?? []).length}</span></div>
+                  </div>
+                  {(bulkVars.emojis ?? []).length > 0 && (
+                    <div className="emoji-library">
+                      {(bulkVars.emojis ?? []).map((em: string, index: number) => (
+                        <button key={`${em}-${index}`} title="点击移除" onClick={() => removeBulkEmoji(index)}>
+                          {em}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="feature-action-row">
+                    <input
+                      className="input"
+                      value={bulkEmojiInput}
+                      onChange={(e) => setBulkEmojiInput(e.target.value)}
+                      placeholder="输入或粘贴 WhatsApp 表情"
+                    />
+                    <button className="btn-mini" onClick={addBulkEmoji}>
+                      添加
+                    </button>
+                  </div>
+                  <p className="field-hint">{'点表情即可移除；{{表情}} 会从库中随机挑选。'}</p>
+                </div>
+              </>
+            )}
+
+            {bulkView === 'send' && (
+              <>
+                <div className="settings-card">
+                  <div className="card-head">
+                    <div className="card-title">
+                      <strong>发送设置</strong>
+                      <span className="badge-soft">已选 {bulkTargets.length}</span>
+                    </div>
+                    <div className="row-actions">
+                      <button className="btn-mini" onClick={selectAllBulk} disabled={bulkVisible.length === 0}>
+                        全选
+                      </button>
+                      <button className="btn-mini" onClick={clearBulk} disabled={bulkTargets.length === 0}>
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  <div className="bulk-var-grid">
+                    <Field label="最小间隔（秒）">
+                      <input
+                        type="number"
+                        min={1}
+                        className="input"
+                        value={bulkInterval[0]}
+                        onChange={(e) => setBulkInterval(([, max]) => [Number(e.target.value) || 1, Math.max(max, Number(e.target.value) || 1)])}
+                      />
+                    </Field>
+                    <Field label="最大间隔（秒）">
+                      <input
+                        type="number"
+                        min={1}
+                        className="input"
+                        value={bulkInterval[1]}
+                        onChange={(e) => setBulkInterval(([min]) => [min, Math.max(Number(e.target.value) || 1, min)])}
+                      />
+                    </Field>
+                  </div>
+                  <p className="field-hint">每条消息之间的等待时间在最小~最大之间随机；发送节奏越慢越安全。</p>
+                </div>
+                <div className="settings-card">
+                  <div className="feature-action-row">
+                    <input
+                      className="input"
+                      value={bulkSearch}
+                      onChange={(e) => setBulkSearch(e.target.value)}
+                      placeholder="搜索联系人 / 号码"
+                    />
+                    <span className="muted small">
+                      {bulkVisible.length} 个会话 / 已选 {selectedVisible}
+                    </span>
+                  </div>
+                  <div className="bulk-targets">
+                    {bulkVisible.map((conv) => (
+                      <label key={conv.id} className="bulk-target">
+                        <input
+                          type="checkbox"
+                          checked={bulkTargets.includes(conv.id)}
+                          onChange={(e) => toggleBulk(conv.id, e.target.checked)}
+                        />
+                        <Avatar name={conv.contact?.name || '?'} size={26} src={conv.contact?.avatar} />
+                        <span>{conv.contact?.name || conv.contact?.waId || conv.id}</span>
+                      </label>
+                    ))}
+                    {bulkVisible.length === 0 && (
+                      <p className="muted center">该账号还没有会话，或没有匹配的会话</p>
+                    )}
+                  </div>
+                  {bulkActive && (
+                    <div className="bulk-active-bar">
+                      <div className="kv"><span>进行中</span><span>{bulkActive.done ?? 0}/{bulkActive.total}</span></div>
+                      <div className="sync-bar"><i style={{ width: `${bulkActive.total ? Math.min(100, Math.round((((bulkActive.ok ?? 0) + (bulkActive.failed ?? 0)) / bulkActive.total) * 100)) : 0}%` }} /></div>
+                      <button className="btn btn-ghost btn-block danger" disabled={bulkBusy} onClick={() => void stopBulkRun()}>
+                        停止群发
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    className="btn btn-primary btn-block"
+                    disabled={bulkTargets.length === 0 || bulkBusy || Boolean(bulkActive)}
+                    onClick={() => void startBulkRun()}
+                  >
+                    {bulkActive ? '已有任务进行中…' : `开始群发（${bulkTargets.length} 人）`}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {bulkView === 'records' && (
+              <>
+                {bulkRecords.length === 0 && (
+                  <div className="feature-empty">
+                    <p>还没有发送记录</p>
+                    <span className="muted">群发开始后，这里按次保存成功/失败明细。</span>
+                  </div>
+                )}
+                {bulkRecords.map((r) => (
+                  <button key={r.id} className="settings-card bulk-record-row" onClick={() => void openBulkRecord(r)}>
+                    <div className="card-head">
+                      <div className="card-title">
+                        <strong>{new Date(Number(r.started_at)).toLocaleString('zh-CN', { hour12: false })}</strong>
+                        <span className="badge-soft">
+                          {r.status === 'running' ? '进行中' : r.status === 'done' ? '已完成' : r.status === 'stopped' ? '已停止' : '异常'}
+                        </span>
+                      </div>
+                      <span className="badge-soft">{r.ok}/{r.failed}</span>
+                    </div>
+                    <div className="kv"><span>接收人数 / 间隔</span><span>{r.targets_total} 人 · {r.interval_min}-{r.interval_max} 秒</span></div>
+                  </button>
+                ))}
+              </>
+            )}
+
+            {bulkView === 'log' && (
+              <>
+                {bulkActive && (
+                  <div className="settings-card bulk-countdown-card">
+                    <div className="card-head">
+                      <div className="card-title">
+                        <strong>实时进度</strong>
+                        <span className="badge-soft">{bulkActive.ok ?? 0} 成功 / {bulkActive.failed ?? 0} 失败</span>
+                      </div>
+                      <span className="muted small">{bulkActive.done ?? 0}/{bulkActive.total}</span>
+                    </div>
+                    <div className="sync-bar">
+                      <i style={{ width: `${bulkActive.total ? Math.min(100, Math.round((((bulkActive.ok ?? 0) + (bulkActive.failed ?? 0)) / bulkActive.total) * 100)) : 0}%` }} />
+                    </div>
+                    {countdownLeft && (
+                      <div className="bulk-countdown">
+                        <span className="bulk-countdown-time">{countdownLeft}</span>
+                        <span className="bulk-countdown-next">
+                          即将发送给 <strong>{bulkCountdown.nextName || bulkCountdown.nextChat}</strong>
+                          {bulkCountdown.nextText ? `：${bulkCountdown.nextText.slice(0, 50)}${bulkCountdown.nextText.length > 50 ? '…' : ''}` : ''}
+                        </span>
+                      </div>
+                    )}
+                    <button className="btn btn-ghost btn-block danger" disabled={bulkBusy} onClick={() => void stopBulkRun()}>
+                      停止群发
+                    </button>
+                  </div>
+                )}
+                <div className="bulk-log">
+                  {bulkLog
+                    .slice()
+                    .reverse()
+                    .map((line, index) => (
+                      <div key={`${line.at}-${index}`} className={`bulk-log-line ${line.level}`}>
+                        <span className="bulk-log-time">{new Date(line.at).toLocaleTimeString('zh-CN', { hour12: false })}</span>
+                        <span>{line.text}</span>
+                      </div>
+                    ))}
+                  {bulkLog.length === 0 && (
+                    <p className="muted center">暂无日志。开始群发后，这里会实时显示间隔倒计时、即将发送的号码与内容、成功/失败。</p>
+                  )}
+                </div>
+              </>
+            )}
           </>
         )}
 
@@ -1297,8 +1796,10 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
             <span className="story-time">{statusTime(storyItem.timestamp)}</span>
           </div>
           <div className="story-stage">
-            {storyItem.kind === 'image' && <img src={statusMediaUrl(storyItem)} alt="动态图片" />}
-            {storyItem.kind === 'video' && (
+            {storyItem.kind === 'image' && !storyMediaError && (
+              <img src={statusMediaUrl(storyItem)} alt="动态图片" onError={() => setStoryMediaError(true)} />
+            )}
+            {storyItem.kind === 'video' && !storyMediaError && (
               <video
                 src={statusMediaUrl(storyItem)}
                 autoPlay
@@ -1309,10 +1810,14 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                     prev ? (prev.index + 1 < prev.items.length ? { ...prev, index: prev.index + 1 } : null) : null,
                   )
                 }
+                onError={() => setStoryMediaError(true)}
               />
             )}
             {storyItem.kind === 'voice' && <audio src={statusMediaUrl(storyItem)} autoPlay controls />}
             {storyItem.kind === 'text' && <div className="story-text">{storyItem.text || '（无内容）'}</div>}
+            {storyMediaError && storyItem.kind !== 'text' && (
+              <div className="story-text">{storyItem.caption || '该动态的媒体暂时无法加载'}</div>
+            )}
             <button className="story-zone left" onClick={() => setStory((prev) => (prev && prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev))} aria-label="上一条" />
             <button
               className="story-zone right"

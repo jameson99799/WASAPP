@@ -2167,11 +2167,20 @@ export async function getStatuses(accountId: string) {
       else if (/video/.test(type)) kind = 'video';
       else if (/audio|voice|ptt/.test(type)) kind = 'voice';
       const text = String(s?.caption ?? s?.body ?? s?.text ?? s?._data?.body ?? s?.content ?? '').trim();
-      const from = String(
+      const fromRaw = String(
         s?.from?._id ?? s?.from?.id ?? s?.from ?? s?.wid ?? s?.senderId ?? s?.author ?? '',
       )
         .split('@')[0]
         .replace(/:\d+$/, '');
+      // OpenWA 的动态 id 形如 false_<chatId>_<msgId>：from 字段缺失时从 id 解析。
+      const fromId = fromRaw
+        ? fromRaw
+        : (() => {
+            const parts = rawId.split('_');
+            const candidate = parts.length >= 2 ? parts[1] : '';
+            return /^\d{7,20}$/.test(candidate) ? candidate : '';
+          })();
+      const from = fromId;
       const isOwn = Boolean(s?.fromMe ?? s?.self ?? s?._data?.fromMe ?? /^true_/.test(rawId));
       const contact = from ? (lookup.get(accountId, `${from}@c.us`, `${from}@%`, `${from}@lid`) as { name?: string; avatar?: string } | undefined) : undefined;
       return {
@@ -2229,6 +2238,414 @@ export async function getStatusMedia(accountId: string, statusId: string) {
   const provider = await providerFor(pa);
   if (!provider.getStatusMedia) throw new Error('该账号不支持动态媒体');
   return provider.getStatusMedia(pa, statusId);
+}
+
+/* ================================================================ 群发 ================================================================ */
+
+interface BulkVariables {
+  lettersLen: number;
+  digitsLen: number;
+  alnumLen: number;
+  emojiCount: number;
+  emojis: string[];
+}
+
+function loadBulkVariables(accountId: string): BulkVariables {
+  const row = getDb().prepare('SELECT * FROM bulk_variables WHERE account_id = ?').get(accountId) as any;
+  const clamp = (value: unknown, fallback: number, max: number) => {
+    const n = Math.trunc(Number(value));
+    return Number.isFinite(n) ? Math.min(Math.max(n, 1), max) : fallback;
+  };
+  return {
+    lettersLen: clamp(row?.letters_len, 6, 32),
+    digitsLen: clamp(row?.digits_len, 6, 32),
+    alnumLen: clamp(row?.alnum_len, 8, 48),
+    emojiCount: clamp(row?.emoji_count, 1, 10),
+    emojis: (() => {
+      try {
+        const list = JSON.parse(String(row?.emojis ?? '[]'));
+        return Array.isArray(list) ? list.map(String).filter(Boolean).slice(0, 100) : [];
+      } catch {
+        return [];
+      }
+    })(),
+  };
+}
+
+export function getBulkConfig(accountId: string) {
+  const contents = getDb()
+    .prepare('SELECT id, body, media_name, media_mime, enabled, created_at FROM bulk_contents WHERE account_id = ? ORDER BY created_at ASC')
+    .all(accountId);
+  return { contents, variables: loadBulkVariables(accountId) };
+}
+
+export async function saveBulkContent(
+  accountId: string,
+  input: {
+    id?: string;
+    body?: string;
+    enabled?: boolean;
+    mediaBase64?: string;
+    mediaMime?: string;
+    mediaName?: string;
+    removeMedia?: boolean;
+  },
+) {
+  const db = getDb();
+  const id = input.id || uid('bc');
+  const existing = db.prepare('SELECT * FROM bulk_contents WHERE id = ? AND account_id = ?').get(id, accountId) as any;
+  let mediaName: string | null = existing?.media_name ?? null;
+  let mediaMime: string | null = existing?.media_mime ?? null;
+  let mediaPath: string | null = existing?.media_path ?? null;
+  const mediaDir = path.join(config.dataDir, 'bulk-media');
+  if (!existsSync(mediaDir)) mkdirSync(mediaDir, { recursive: true });
+  const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+  const dropMedia = () => {
+    if (mediaPath && existsSync(mediaPath)) {
+      try {
+        unlinkSync(mediaPath);
+      } catch {
+        /* best effort */
+      }
+    }
+    mediaPath = null;
+    mediaName = null;
+    mediaMime = null;
+  };
+  if (input.removeMedia && (mediaPath || mediaName)) dropMedia();
+  if (input.mediaBase64) {
+    dropMedia();
+    const mime = String(input.mediaMime ?? 'application/octet-stream');
+    const ext = mime.includes('png')
+      ? 'png'
+      : mime.includes('jpeg')
+        ? 'jpg'
+        : mime.includes('webp')
+          ? 'webp'
+          : mime.includes('mp4')
+            ? 'mp4'
+            : mime.includes('webm')
+              ? 'webm'
+              : mime.includes('ogg')
+                ? 'ogg'
+                : mime.includes('mpeg')
+                  ? 'mp3'
+                  : 'bin';
+    mediaPath = path.join(mediaDir, `${safeId}.${ext}`);
+    writeFileSync(mediaPath, Buffer.from(input.mediaBase64, 'base64'));
+    mediaName = String(input.mediaName ?? `媒体.${ext}`);
+    mediaMime = mime;
+  }
+  if (existing) {
+    db.prepare('UPDATE bulk_contents SET body = ?, enabled = ?, media_name = ?, media_mime = ?, media_path = ? WHERE id = ?')
+      .run(String(input.body ?? existing.body ?? ''), input.enabled === false ? 0 : 1, mediaName, mediaMime, mediaPath, id);
+  } else {
+    db.prepare('INSERT INTO bulk_contents (id, account_id, body, media_name, media_mime, media_path, enabled, created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(id, accountId, String(input.body ?? ''), mediaName, mediaMime, mediaPath, input.enabled === false ? 0 : 1, Date.now());
+  }
+  return db
+    .prepare('SELECT id, body, media_name, media_mime, enabled, created_at FROM bulk_contents WHERE id = ?')
+    .get(id);
+}
+
+export function deleteBulkContent(accountId: string, id: string) {
+  const row = getDb().prepare('SELECT * FROM bulk_contents WHERE id = ? AND account_id = ?').get(id, accountId) as any;
+  if (row?.media_path && existsSync(row.media_path)) {
+    try {
+      unlinkSync(row.media_path);
+    } catch {
+      /* best effort */
+    }
+  }
+  getDb().prepare('DELETE FROM bulk_contents WHERE id = ? AND account_id = ?').run(id, accountId);
+  return { ok: true };
+}
+
+export function saveBulkVariables(
+  accountId: string,
+  cfg: { lettersLen?: number; digitsLen?: number; alnumLen?: number; emojiCount?: number; emojis?: string[] },
+) {
+  const current = loadBulkVariables(accountId);
+  const clamp = (value: number | undefined, fallback: number, max: number) => {
+    const n = Math.trunc(Number(value));
+    return Number.isFinite(n) ? Math.min(Math.max(n, 1), max) : fallback;
+  };
+  getDb()
+    .prepare(
+      `INSERT INTO bulk_variables (account_id, letters_len, digits_len, alnum_len, emoji_count, emojis, updated_at)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(account_id) DO UPDATE SET
+         letters_len = excluded.letters_len, digits_len = excluded.digits_len, alnum_len = excluded.alnum_len,
+         emoji_count = excluded.emoji_count, emojis = excluded.emojis, updated_at = excluded.updated_at`,
+    )
+    .run(
+      accountId,
+      clamp(cfg.lettersLen, current.lettersLen, 32),
+      clamp(cfg.digitsLen, current.digitsLen, 32),
+      clamp(cfg.alnumLen, current.alnumLen, 48),
+      clamp(cfg.emojiCount, current.emojiCount, 10),
+      JSON.stringify(Array.isArray(cfg.emojis) ? cfg.emojis.map(String).filter(Boolean).slice(0, 100) : current.emojis),
+      Date.now(),
+    );
+  return loadBulkVariables(accountId);
+}
+
+const LETTERS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const DIGITS = '0123456789';
+const ALNUM = LETTERS + DIGITS;
+
+function randOf(chars: string, len: number): string {
+  let out = '';
+  for (let i = 0; i < len; i += 1) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+/** 变量按次渲染：每个接收人拿到的随机值都是新的。 */
+export function renderBulkText(body: string, cfg: BulkVariables): string {
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const datetime = `${date} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  let out = String(body ?? '');
+  out = out.split('{{日期时间}}').join(datetime);
+  out = out.split('{{日期}}').join(date);
+  out = out.split('{{字母}}').join(randOf(LETTERS, cfg.lettersLen));
+  out = out.split('{{数字}}').join(randOf(DIGITS, cfg.digitsLen));
+  out = out.split('{{组合}}').join(randOf(ALNUM, cfg.alnumLen));
+  if (cfg.emojis.length > 0) {
+    out = out
+      .split('{{表情}}')
+      .join(Array.from({ length: cfg.emojiCount }, () => cfg.emojis[Math.floor(Math.random() * cfg.emojis.length)]).join(''));
+  } else {
+    out = out.split('{{表情}}').join('');
+  }
+  return out;
+}
+
+interface BulkJob {
+  recordId: string;
+  stopped: boolean;
+}
+const bulkJobs = new Map<string, BulkJob>();
+
+function bulkLog(recordId: string, level: 'info' | 'ok' | 'err', text: string) {
+  broadcast({ type: 'bulk.log', recordId, level, text, at: Date.now() });
+}
+
+export async function startBulkRun(
+  accountId: string,
+  input: { conversationIds: string[]; contentIds: string[]; intervalMin: number; intervalMax: number },
+) {
+  const db = getDb();
+  const active = db.prepare("SELECT id FROM bulk_records WHERE account_id = ? AND status = 'running'").get(accountId) as any;
+  if (active) throw new Error('已有群发任务正在进行，请先在「日志」里停止或等它结束');
+  const wanted = new Set<string>(input.contentIds ?? []);
+  const contents = (db.prepare('SELECT * FROM bulk_contents WHERE account_id = ? AND enabled = 1 ORDER BY created_at ASC').all(accountId) as any[])
+    .filter((c) => wanted.size === 0 || wanted.has(c.id));
+  if (contents.length === 0) throw new Error('请先在「内容」里添加并勾选至少一条内容');
+  const clampInterval = (value: number, fallback: number) => {
+    const n = Math.trunc(Number(value));
+    return Number.isFinite(n) ? Math.min(Math.max(n, 1), 3600) : fallback;
+  };
+  const intervalMin = clampInterval(input.intervalMin, 5);
+  const intervalMax = Math.max(clampInterval(input.intervalMax, intervalMin), intervalMin);
+  const targets = (input.conversationIds ?? [])
+    .map((cid) =>
+      db
+        .prepare(
+          'SELECT c.id, c.wa_chat_id, k.name FROM conversations c LEFT JOIN contacts k ON k.id = c.contact_id WHERE c.id = ? AND c.account_id = ?',
+        )
+        .get(cid, accountId) as any,
+    )
+    .filter(Boolean);
+  if (targets.length === 0) throw new Error('请先勾选要群发的会话');
+
+  const recordId = uid('br');
+  db.prepare(
+    'INSERT INTO bulk_records (id, account_id, status, started_at, interval_min, interval_max, contents, targets_total) VALUES (?,?,?,?,?,?,?,?)',
+  ).run(
+    recordId,
+    accountId,
+    'running',
+    Date.now(),
+    intervalMin,
+    intervalMax,
+    JSON.stringify(contents.map((c) => ({ id: c.id, body: c.body, mediaName: c.media_name ?? null }))),
+    targets.length,
+  );
+  const flag: BulkJob = { recordId, stopped: false };
+  bulkJobs.set(recordId, flag);
+  void runBulkJob(accountId, recordId, flag, targets, contents, intervalMin, intervalMax);
+  return { recordId, total: targets.length, interval: [intervalMin, intervalMax] };
+}
+
+function sleepBulk(ms: number, flag: BulkJob): Promise<void> {
+  return new Promise((resolve) => {
+    const step = 500;
+    let waited = 0;
+    const timer = window_setInterval_safe(() => {
+      waited += step;
+      if (flag.stopped || waited >= ms) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, step);
+  });
+}
+
+/** 兼容包装：node 环境没有 window.setInterval。 */
+function window_setInterval_safe(fn: () => void, ms: number) {
+  return setInterval(fn, ms);
+}
+
+async function runBulkJob(
+  accountId: string,
+  recordId: string,
+  flag: BulkJob,
+  targets: any[],
+  contents: any[],
+  intervalMin: number,
+  intervalMax: number,
+) {
+  const db = getDb();
+  const cfg = loadBulkVariables(accountId);
+  const insertItem = db.prepare(
+    'INSERT INTO bulk_record_items (id, record_id, wa_chat_id, contact_name, content_index, text_sent, has_media, status, error, sent_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+  );
+  const updateProgress = db.prepare('UPDATE bulk_records SET ok = ?, failed = ? WHERE id = ?');
+  let ok = 0;
+  let failed = 0;
+  try {
+    const account = accountRow(accountId);
+    if (!account) throw new Error('账号不存在');
+    const pa = toProviderAccount(account);
+    const provider = await providerFor(pa);
+    for (let i = 0; i < targets.length; i += 1) {
+      if (flag.stopped) break;
+      const target = targets[i];
+      const contentIndex = i % contents.length;
+      const content = contents[contentIndex];
+      const text = renderBulkText(content.body, cfg);
+      const sentAt = Date.now();
+      try {
+        if (content.media_path && existsSync(content.media_path)) {
+          const buffer = readFileSync(content.media_path);
+          await sendMediaMessage(accountId, target.id, {
+            buffer,
+            mimetype: content.media_mime || 'application/octet-stream',
+            filename: content.media_name || undefined,
+            caption: text || undefined,
+          });
+        } else {
+          await sendMessage(accountId, target.id, text, {});
+        }
+        ok += 1;
+        insertItem.run(uid('bi'), recordId, target.wa_chat_id, target.name, contentIndex, text, content.media_path ? 1 : 0, 'ok', null, sentAt);
+        bulkLog(recordId, 'ok', `已发送给 ${target.name}（${target.wa_chat_id}）：${text.slice(0, 60)}${text.length > 60 ? '…' : ''}`);
+      } catch (e: any) {
+        failed += 1;
+        insertItem.run(uid('bi'), recordId, target.wa_chat_id, target.name, contentIndex, text, content.media_path ? 1 : 0, 'failed', String(e?.message ?? e), sentAt);
+        bulkLog(recordId, 'err', `发送失败 ${target.name}：${e?.message ?? e}`);
+      }
+      updateProgress.run(ok, failed, recordId);
+      broadcast({
+        type: 'bulk.progress',
+        recordId,
+        done: ok + failed,
+        total: targets.length,
+        ok,
+        failed,
+        status: 'running',
+      });
+      if (i < targets.length - 1 && !flag.stopped) {
+        const wait = intervalMin + Math.floor(Math.random() * (intervalMax - intervalMin + 1));
+        const next = targets[i + 1];
+        broadcast({
+          type: 'bulk.countdown',
+          recordId,
+          seconds: wait,
+          nextName: next?.name ?? '',
+          nextChat: next?.wa_chat_id ?? '',
+          nextText: renderBulkText(contents[(i + 1) % contents.length].body, cfg),
+          at: Date.now(),
+        });
+        bulkLog(recordId, 'info', `随机间隔 ${wait} 秒后发送给 ${next?.name}（${next?.wa_chat_id}）`);
+        await sleepBulk(wait * 1000, flag);
+      }
+    }
+    db.prepare('UPDATE bulk_records SET status = ?, finished_at = ?, ok = ?, failed = ? WHERE id = ?').run(
+      flag.stopped ? 'stopped' : 'done',
+      Date.now(),
+      ok,
+      failed,
+      recordId,
+    );
+    broadcast({
+      type: 'bulk.progress',
+      recordId,
+      done: ok + failed,
+      total: targets.length,
+      ok,
+      failed,
+      status: flag.stopped ? 'stopped' : 'done',
+    });
+    bulkLog(recordId, 'info', flag.stopped ? '群发已停止' : `群发完成：成功 ${ok}，失败 ${failed}`);
+  } catch (e: any) {
+    db.prepare("UPDATE bulk_records SET status = 'error', finished_at = ? WHERE id = ?").run(Date.now(), recordId);
+    bulkLog(recordId, 'err', `群发异常：${e?.message ?? e}`);
+  } finally {
+    bulkJobs.delete(recordId);
+  }
+}
+
+export function stopBulkRun(accountId: string, recordId: string) {
+  const row = getDb().prepare('SELECT * FROM bulk_records WHERE id = ? AND account_id = ?').get(recordId, accountId) as any;
+  if (!row) throw new Error('记录不存在');
+  const job = bulkJobs.get(recordId);
+  if (job) {
+    job.stopped = true;
+  } else if (row.status === 'running') {
+    getDb().prepare("UPDATE bulk_records SET status = 'stopped', finished_at = ? WHERE id = ?").run(Date.now(), recordId);
+    broadcast({
+      type: 'bulk.progress',
+      recordId,
+      done: Number(row.ok ?? 0) + Number(row.failed ?? 0),
+      total: Number(row.targets_total ?? 0),
+      ok: Number(row.ok ?? 0),
+      failed: Number(row.failed ?? 0),
+      status: 'stopped',
+    });
+  }
+  return { ok: true };
+}
+
+export function getBulkActive(accountId: string) {
+  const row = getDb()
+    .prepare("SELECT id, started_at, targets_total, ok, failed, interval_min, interval_max FROM bulk_records WHERE account_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1")
+    .get(accountId) as any;
+  if (!row) return null;
+  return {
+    id: row.id,
+    startedAt: Number(row.started_at),
+    total: Number(row.targets_total),
+    ok: Number(row.ok),
+    failed: Number(row.failed),
+    interval: [Number(row.interval_min), Number(row.interval_max)],
+  };
+}
+
+export function listBulkRecords(accountId: string, limit = 50) {
+  return getDb()
+    .prepare('SELECT * FROM bulk_records WHERE account_id = ? ORDER BY started_at DESC LIMIT ?')
+    .all(accountId, Math.min(Math.max(Number(limit) || 50, 1), 200)) as any[];
+}
+
+export function getBulkRecord(accountId: string, recordId: string) {
+  const row = getDb().prepare('SELECT * FROM bulk_records WHERE id = ? AND account_id = ?').get(recordId, accountId) as any;
+  if (!row) return null;
+  const items = getDb()
+    .prepare('SELECT * FROM bulk_record_items WHERE record_id = ? ORDER BY sent_at ASC')
+    .all(recordId) as any[];
+  return { record: row, items };
 }
 
 export async function deleteStatus(accountId: string, statusId: string) {
@@ -2369,20 +2786,20 @@ export async function subscribeChannel(accountId: string, inviteCode: string) {
   return provider.subscribeChannel(pa, inviteCode);
 }
 
-export async function getCatalog(accountId: string) {
+export async function getCatalog(accountId: string, chatId?: string) {
   const account = accountRow(accountId);
   if (!account) return null;
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
-  return provider.getCatalog?.(pa) ?? null;
+  return provider.getCatalog?.(pa, chatId) ?? null;
 }
 
-export async function getCatalogProducts(accountId: string) {
+export async function getCatalogProducts(accountId: string, chatId?: string) {
   const account = accountRow(accountId);
   if (!account) return [];
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
-  return (await provider.getCatalogProducts?.(pa)) ?? [];
+  return (await provider.getCatalogProducts?.(pa, chatId)) ?? [];
 }
 
 export async function updateProfile(accountId: string, input: { name?: string; status?: string }) {

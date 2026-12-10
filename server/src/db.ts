@@ -103,6 +103,55 @@ CREATE TABLE IF NOT EXISTS conversation_local_labels (
 );
 CREATE INDEX IF NOT EXISTS idx_local_labels_account ON local_labels(account_id);
 CREATE INDEX IF NOT EXISTS idx_conv_local_labels_label ON conversation_local_labels(label_id);
+
+-- 群发：内容 / 变量配置 / 发送记录 / 明细
+CREATE TABLE IF NOT EXISTS bulk_contents (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  media_name TEXT,
+  media_mime TEXT,
+  media_path TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bulk_contents_account ON bulk_contents(account_id);
+CREATE TABLE IF NOT EXISTS bulk_variables (
+  account_id TEXT PRIMARY KEY,
+  letters_len INTEGER NOT NULL DEFAULT 6,
+  digits_len INTEGER NOT NULL DEFAULT 6,
+  alnum_len INTEGER NOT NULL DEFAULT 8,
+  emoji_count INTEGER NOT NULL DEFAULT 1,
+  emojis TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS bulk_records (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  interval_min INTEGER NOT NULL,
+  interval_max INTEGER NOT NULL,
+  contents TEXT NOT NULL,
+  targets_total INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bulk_records_account ON bulk_records(account_id, started_at);
+CREATE TABLE IF NOT EXISTS bulk_record_items (
+  id TEXT PRIMARY KEY,
+  record_id TEXT NOT NULL,
+  wa_chat_id TEXT NOT NULL,
+  contact_name TEXT,
+  content_index INTEGER NOT NULL DEFAULT 0,
+  text_sent TEXT,
+  has_media INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  error TEXT,
+  sent_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bulk_record_items_record ON bulk_record_items(record_id, sent_at);
 `;
 
 /**

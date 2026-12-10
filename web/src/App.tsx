@@ -391,6 +391,8 @@ export default function App() {
         } catch {
           return;
         }
+        // 面板（如群发日志）通过 window 事件订阅原始 WS 消息，与 App 内部处理解耦。
+        window.dispatchEvent(new CustomEvent('wa-ws', { detail: evt }));
         if (evt.type === 'message.new' || evt.type === 'message.updated') {
           const msg: Message = evt.message;
           const active = activeRef.current;

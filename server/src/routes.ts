@@ -144,6 +144,17 @@ import {
 } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
+import {
+  getBulkActive,
+  getBulkConfig,
+  getBulkRecord,
+  listBulkRecords,
+  saveBulkContent,
+  saveBulkVariables,
+  deleteBulkContent,
+  startBulkRun,
+  stopBulkRun,
+} from './service.js';
 import { providerFor } from './providers/index.js';
 import { listConfigs, listModels, streamTranslateText, testConfig, translateText } from './translation.js';
 import type { AiConfigRow, TemplateRow } from './types.js';
@@ -958,6 +969,69 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true };
   });
 
+  /**
+   * 从浏览器扩展的备份 JSON 直接导入话术（只导入 tabs.groupType === 'script' 的
+   * 话术内容，其余（翻译设置/缓存/UI 偏好）全部忽略）。也接受已转换的 items。
+   * 去重：分类+内容 相同的跳过（库内已有或本批重复）。
+   */
+  app.post('/api/templates/import', async (req, reply) => {
+    const payload = (req.body ?? {}) as any;
+    const items: { title: string; category: string; body: string; lang: string; sort: number }[] = [];
+    const push = (title: string, category: string, body: string, lang: string, sort: number) => {
+      const t = title.replace(/\s+/g, ' ').trim().slice(0, 40);
+      const b = body.replace(/\r/g, '').trim();
+      const c = category.replace(/\s+/g, ' ').trim().slice(0, 24) || '导入';
+      if (!t || !b) return;
+      items.push({ title: t, category: c, body: b, lang, sort });
+    };
+    if (Array.isArray(payload?.tabs)) {
+      for (const tab of payload.tabs) {
+        const groupType = String(tab?.groupType ?? '').toLowerCase();
+        // 只导入话术（script）；其他 tab 类型一律忽略
+        if (groupType && groupType !== 'script') continue;
+        const category = String(tab?.name ?? '').trim() || '导入';
+        let sort = 100;
+        const messages = Array.isArray(tab?.messages) ? tab.messages : [];
+        for (const m of messages) {
+          const original = String(m?.original ?? '').replace(/\r/g, '').trim();
+          const translated = String(m?.translated ?? '').replace(/\r/g, '').trim();
+          if (!original && !translated) continue;
+          const title = (translated || original).replace(/\s+/g, ' ').trim();
+          push(title, category, original || translated, original && translated ? 'en' : 'zh', sort);
+          sort += 1;
+        }
+      }
+    } else if (Array.isArray(payload?.items)) {
+      payload.items.forEach((it: any, index: number) => {
+        push(String(it?.title ?? ''), String(it?.category ?? '导入'), String(it?.body ?? ''), String(it?.lang ?? 'zh'), Number(it?.sort ?? 100 + index));
+      });
+    }
+    if (items.length === 0) return reply.code(400).send({ error: '备份里没有可导入的话术内容' });
+
+    const db = getDb();
+    const existing = new Set<string>(
+      (db.prepare('SELECT title, body, category FROM templates').all() as any[]).map(
+        (r) => `${r.title}|${r.body}|${r.category}`,
+      ),
+    );
+    const seen = new Set<string>();
+    const insert = db.prepare('INSERT INTO templates (id, title, body, category, lang, sort) VALUES (?,?,?,?,?,?)');
+    let imported = 0;
+    let skipped = 0;
+    for (const item of items) {
+      const key = `${item.title}|${item.body}|${item.category}`;
+      if (existing.has(key) || seen.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      seen.add(key);
+      insert.run(uid('tpl'), item.title, item.body, item.category, item.lang, item.sort);
+      existing.add(key);
+      imported += 1;
+    }
+    return { imported, skipped, total: items.length };
+  });
+
   // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
   app.get('/api/avatar', async (req, reply) => {
     // <img src> cannot send an Authorization header, so this route sits outside
@@ -1636,8 +1710,90 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/catalog', async (req) => getCatalog(String((req.query as any).accountId ?? '')));
-  app.get('/api/catalog/products', async (req) => getCatalogProducts(String((req.query as any).accountId ?? '')));
+  app.get('/api/catalog', async (req) => getCatalog(String((req.query as any).accountId ?? ''), String((req.query as any).chatId ?? '') || undefined));
+  app.get('/api/catalog/products', async (req) => getCatalogProducts(String((req.query as any).accountId ?? ''), String((req.query as any).chatId ?? '') || undefined));
+
+  // ---------- bulk（群发） ----------
+  app.get('/api/bulk/config', async (req) => getBulkConfig(String((req.query as any).accountId ?? '')));
+
+  app.put('/api/bulk/contents', { bodyLimit: 30 * 1024 * 1024 }, async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      return await saveBulkContent(String(body.accountId ?? ''), {
+        id: body.id ? String(body.id) : undefined,
+        body: String(body.body ?? ''),
+        enabled: body.enabled !== false,
+        mediaBase64: body.mediaBase64 ? String(body.mediaBase64) : undefined,
+        mediaMime: body.mediaMime ? String(body.mediaMime) : undefined,
+        mediaName: body.mediaName ? String(body.mediaName) : undefined,
+        removeMedia: Boolean(body.removeMedia),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/bulk/contents/:id', async (req, reply) => {
+    try {
+      return deleteBulkContent(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.put('/api/bulk/variables', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      return saveBulkVariables(String(body.accountId ?? ''), {
+        lettersLen: body.lettersLen,
+        digitsLen: body.digitsLen,
+        alnumLen: body.alnumLen,
+        emojiCount: body.emojiCount,
+        emojis: Array.isArray(body.emojis) ? body.emojis : undefined,
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/bulk/run', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      return await startBulkRun(String(body.accountId ?? ''), {
+        conversationIds: Array.isArray(body.conversationIds) ? body.conversationIds.map(String) : [],
+        contentIds: Array.isArray(body.contentIds) ? body.contentIds.map(String) : [],
+        intervalMin: Number(body.intervalMin ?? 5),
+        intervalMax: Number(body.intervalMax ?? 500),
+      });
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/bulk/stop', async (req, reply) => {
+    try {
+      const body = (req.body ?? {}) as any;
+      return stopBulkRun(String(body.accountId ?? ''), String(body.recordId ?? ''));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/bulk/active', async (req) => getBulkActive(String((req.query as any).accountId ?? '')));
+
+  app.get('/api/bulk/records', async (req) =>
+    listBulkRecords(String((req.query as any).accountId ?? ''), Number((req.query as any).limit ?? 50)),
+  );
+
+  app.get('/api/bulk/records/:id', async (req, reply) => {
+    try {
+      const result = getBulkRecord(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      if (!result) return reply.code(404).send({ error: '记录不存在' });
+      return result;
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
 
   app.put('/api/profile', async (req, reply) => {
     try {
@@ -1987,7 +2143,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/catalog/products/:productId', async (req, reply) => {
     try {
       const accountId = String((req.query as any).accountId ?? '');
-      const list = await getCatalogProducts(accountId);
+      const list = await getCatalogProducts(accountId, String((req.query as any).chatId ?? '') || undefined);
       return list.find((p: any) => String(p.id) === String((req.params as any).productId)) ?? null;
     } catch (e) {
       return fail(reply, e);
@@ -2098,7 +2254,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.18',
+    version: '0.9.19',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

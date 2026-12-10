@@ -1747,6 +1747,51 @@ select.input {
 .sync-item-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sync-item-name { font-weight: 600; font-size: 13.5px; color: var(--wa-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge-soft.ok { background: var(--wa-green-soft); color: var(--wa-green-dark); }
+
+/* --------------------------------------------------------------- 群发（v2） --- */
+.bulk-tabs { flex: none; }
+.bulk-content { gap: 8px; }
+.bulk-content.off { opacity: 0.55; }
+.bulk-content-check { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.bulk-token-row { flex-wrap: wrap; row-gap: 6px; }
+.bulk-var-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.emoji-library { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow-y: auto; }
+.emoji-library button {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  font-size: 19px;
+  border-radius: 8px;
+  border: 1px solid var(--wa-border);
+  background: var(--wa-panel-alt);
+}
+.emoji-library button:hover { background: var(--wa-hover); }
+.bulk-active-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 8px; background: var(--wa-green-soft); }
+.bulk-countdown-card { gap: 10px; }
+.bulk-countdown { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 8px; background: var(--wa-panel-alt); }
+.bulk-countdown-time { flex: none; font-size: 24px; font-weight: 700; color: var(--wa-green-dark); font-variant-numeric: tabular-nums; min-width: 88px; }
+.bulk-countdown-next { flex: 1; min-width: 0; font-size: 12.5px; color: var(--wa-text-2); overflow: hidden; display: flex; flex-direction: column; gap: 2px; }
+.bulk-countdown-next strong { color: var(--wa-text); }
+.bulk-log {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: 10px;
+  background: #0b141a;
+  min-height: 220px;
+  max-height: 420px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.bulk-log-line { display: flex; gap: 8px; color: #c8d3d9; word-break: break-word; }
+.bulk-log-line .bulk-log-time { flex: none; color: rgba(200, 211, 217, 0.55); font-variant-numeric: tabular-nums; }
+.bulk-log-line.ok { color: #7fe0b6; }
+.bulk-log-line.err { color: #ff9db0; }
+.bulk-record-row { text-align: left; width: 100%; gap: 8px; border: 0; cursor: pointer; }
+.bulk-record-row:hover { background: var(--wa-hover); }
 .notice {
   padding: 10px 12px;
   border-radius: 8px;

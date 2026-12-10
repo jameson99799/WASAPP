@@ -86,8 +86,8 @@ export interface WhatsAppProvider {
   sendProduct?(account: ProviderAccount, chatId: string, productId: string): Promise<{ id?: string }>;
   getGroupRequests?(account: ProviderAccount, groupId: string): Promise<any[]>;
   groupRequestAction?(account: ProviderAccount, groupId: string, requestId: string, approve: boolean): Promise<any>;
-  getCatalog?(account: ProviderAccount): Promise<any>;
-  getCatalogProducts?(account: ProviderAccount): Promise<any[]>;
+  getCatalog?(account: ProviderAccount, chatId?: string): Promise<any>;
+  getCatalogProducts?(account: ProviderAccount, chatId?: string): Promise<any[]>;
   getCatalogProduct?(account: ProviderAccount, productId: string): Promise<any>;
   updateProfileName?(account: ProviderAccount, name: string): Promise<void>;
   updateProfileStatus?(account: ProviderAccount, status: string): Promise<void>;
