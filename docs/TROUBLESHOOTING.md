@@ -519,15 +519,40 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。
-长期解是改用 TLS；服务器已内置 HTTPS 直出（无新依赖、默认关闭），在 systemd 环境变量里加：
+长期解是改用 TLS；服务器已内置 HTTPS 直出（无新依赖、默认关闭）。服务以 `ubuntu` 用户运行、环境变量在 `server/.env`，`/etc/letsencrypt/live` 对它不可读，证书要复制到 `/home/ubuntu/WASAPP/tls/`：
 
-```ini
-TLS_CERT_PATH=/etc/letsencrypt/live/你的域名/fullchain.pem
-TLS_KEY_PATH=/etc/letsencrypt/live/你的域名/privkey.pem
-PUBLIC_BASE_URL=https://你的域名:端口
+```bash
+# 1. DNS：A 记录 你的域名 → 43.159.129.164；腾讯云安全组放行 TCP 80（签发与续期用）
+# 2. 签发（服务器先 git pull 拿到 HTTPS 支持）：
+sudo apt update && sudo apt install -y certbot
+sudo certbot certonly --standalone -d 你的域名
+# 3. 复制证书并授权：
+sudo mkdir -p /home/ubuntu/WASAPP/tls
+sudo cp /etc/letsencrypt/live/你的域名/{fullchain,privkey}.pem /home/ubuntu/WASAPP/tls/
+sudo chown -R ubuntu:ubuntu /home/ubuntu/WASAPP/tls
+# 4. server/.env 追加：
+TLS_CERT_PATH=/home/ubuntu/WASAPP/tls/fullchain.pem
+TLS_KEY_PATH=/home/ubuntu/WASAPP/tls/privkey.pem
+PUBLIC_BASE_URL=https://你的域名:18787
+# 5. cd ~/WASAPP && git pull && sudo systemctl restart wasapp-api
+# 6. 验证：curl https://你的域名:18787/health  →  {"ok":true,...}
 ```
 
-`systemctl restart wasapp-api` 后同一端口直接提供 HTTPS（webhook 注册会随之使用 https 地址）；手机端在登录页把服务器地址改成 `https://你的域名:端口`。证书用 Let's Encrypt 免费签发；注意 Android 7.0 以下系统不内置 ISRG Root X1，老设备可能不信任该证书（APK minSdk 为 22，极旧手机需留意）。备选：域名套 CDN（免费 TLS，需放行 CDN 回源 IP）、临时换端口（不稳定）。证书文件缺失时服务会明确报错并拒绝启动，不会退回明文。
+自动续期（90 天后过期，续期后要重新复制并重启服务）：
+
+```bash
+sudo certbot renew --dry-run
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/wasapp-tls.sh <<'EOF'
+#!/bin/sh
+cp /etc/letsencrypt/live/你的域名/fullchain.pem /home/ubuntu/WASAPP/tls/fullchain.pem
+cp /etc/letsencrypt/live/你的域名/privkey.pem /home/ubuntu/WASAPP/tls/privkey.pem
+chown ubuntu:ubuntu /home/ubuntu/WASAPP/tls/*
+systemctl try-restart wasapp-api
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/wasapp-tls.sh
+```
+
+手机端在登录页把服务器地址改成 `https://你的域名:18787`（老登录态需退出登录后重新填写；数据都在服务器，不丢）。证书用 Let's Encrypt 免费签发；Android 7.0 以下系统不内置 ISRG Root X1，极老设备可能不信任（APK minSdk 22）。端口 80 需在续期时保持可达；若不能长期开放，改用 acme.sh 的 DNS-01 验证。证书文件缺失时服务明确报错并拒绝启动，不会退回明文。
 验证：本地生成证书实测 `/health` 经 HTTPS 返回 200；错误路径（证书文件不存在）明确中文报错并退出。
 真机仍未连接，覆盖安装、原生通知直达及后台行为未实机验证。没有向真实客户发送测试消息。
 
