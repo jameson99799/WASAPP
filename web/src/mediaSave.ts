@@ -86,13 +86,12 @@ export interface SaveResult {
  * write the file to the app cache and open the system share/save sheet.
  */
 export async function saveMedia(
-  url: string,
+  source: string | Blob,
   name: string,
   mime: string,
 ): Promise<SaveResult> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('文件读取失败');
-  const blob = await res.blob();
+  // Some Chromium builds refuse fetch() on blob: URLs — accept the Blob directly.
+  const blob = source instanceof Blob ? source : await (await fetch(source)).blob();
   const type = mime || blob.type || 'application/octet-stream';
   const filename = safeName(name, type);
 

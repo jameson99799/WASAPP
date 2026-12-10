@@ -5,6 +5,7 @@ import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
 import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
 import { openSaved, saveMedia } from '../mediaSave';
+import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
@@ -67,7 +68,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
   const [replyTo, setReplyTo] = useState<{ id: string; waMessageId: string; text: string } | null>(null);
   const [reactFor, setReactFor] = useState<string | null>(null);
   const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
-  const [mediaView, setMediaView] = useState<{ url: string; type: string; name: string; kind: 'image' | 'video' | 'audio' | 'file' } | null>(null);
+  const [mediaView, setMediaView] = useState<{ url: string; blob: Blob; type: string; name: string; kind: 'image' | 'video' | 'audio' | 'file' } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [transcribing, setTranscribing] = useState<string[]>([]);
   const [menuMsg, setMenuMsg] = useState<Message | null>(null);
@@ -1205,7 +1206,7 @@ export function Chat({ conversation, messages, templates, conversations, setting
                 ? 'video/mp4'
                 : 'audio/ogg'
           : 'application/octet-stream';
-      setMediaView({ url: blob.url, type, name, kind });
+      setMediaView({ url: blob.url, blob: blob.blob, type, name, kind });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1248,19 +1249,40 @@ export function Chat({ conversation, messages, templates, conversations, setting
     }
   }
 
-  /** 查看器上的"打开"：先存到下载目录，再调用本机默认应用打开。 */
+  /** 查看器上的"打开"：手机=存到下载目录后调用本机应用；电脑=浏览器直接预览/下载。 */
   async function openView() {
     if (!mediaView) return;
     try {
-      const saved = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
-      if (saved.result !== 'saved') {
-        onToast('ok', saved.result === 'shared' ? '已打开保存/分享面板' : '已开始下载');
+      if (Capacitor.isNativePlatform()) {
+        const saved = await saveMedia(mediaView.blob ?? mediaView.url, mediaView.name, mediaView.type);
+        if (saved.result !== 'saved') {
+          onToast('ok', saved.result === 'shared' ? '已打开保存/分享面板' : '已开始下载');
+          return;
+        }
+        try {
+          await openSaved(saved, mediaView.type, mediaView.name);
+        } catch (openErr: any) {
+          onToast('err', openErr?.message ?? '手机上没有能打开这种文件的应用');
+        }
         return;
       }
-      try {
-        await openSaved(saved, mediaView.type, mediaView.name);
-      } catch (openErr: any) {
-        onToast('err', openErr?.message ?? '手机上没有能打开这种文件的应用');
+      // 桌面浏览器：浏览器能显示的类型（PDF/图片/文本/视频/音频）直接新标签打开，
+      // 用浏览器内置查看器；其他类型（zip/rar/docx…浏览器不解析）走下载。
+      const url = URL.createObjectURL(mediaView.blob);
+      if (/^(application\/pdf|text\/|image\/|video\/|audio\/)/i.test(mediaView.type)) {
+        window.open(url, '_blank');
+        onToast('ok', '已在新标签页打开');
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } else {
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = mediaView.name;
+        anchor.rel = 'noopener';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        onToast('ok', '已开始下载；在浏览器下载设置开启“自动打开某些文件类型”后，下载完成即用本机程序（WPS/360压缩…）打开');
       }
     } catch (e: any) {
       onToast('err', e.message ?? '打开失败');

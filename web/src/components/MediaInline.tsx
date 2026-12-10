@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { getApiBase, getToken } from '../api';
 import type { Message } from '../types';
 
-const cache = new Map<string, { url: string; type: string }>();
+const cache = new Map<string, { url: string; type: string; blob?: Blob }>();
 const failures = new Map<string, string>();
 const pending = new Map<string, Promise<{ url: string; type: string }>>();
 let active = 0;
@@ -126,11 +126,11 @@ function extOf(name: string | null | undefined): string {
   return match ? match[1].toLowerCase() : '';
 }
 
-export async function fetchMediaBlob(messageId: string): Promise<{ url: string; type: string }> {
+export async function fetchMediaBlob(messageId: string): Promise<{ url: string; type: string; blob: Blob }> {
   const cached = cache.get(messageId);
-  if (cached) return cached;
+  if (cached) return cached as { url: string; type: string; blob: Blob };
   const inflight = pending.get(messageId);
-  if (inflight) return inflight;
+  if (inflight) return inflight as Promise<{ url: string; type: string; blob: Blob }>;
   const task = schedule(async () => {
     const res = await fetch(`${getApiBase()}/api/messages/${messageId}/media`, {
       headers: { Authorization: `Bearer ${getToken()}` },
@@ -150,7 +150,7 @@ export async function fetchMediaBlob(messageId: string): Promise<{ url: string; 
       throw new Error(detail);
     }
     const blob = await res.blob();
-    const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream' };
+    const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream', blob };
     cachePut(messageId, entry);
     failures.delete(messageId);
     return entry;
