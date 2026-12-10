@@ -4,7 +4,7 @@ import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant,
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
 import { regionOf, regionOfName, localTime } from '../timezone';
 import { contactTitle, contactSubtitle, formatPhone, formatMentions, senderTitle, digitsOf } from '../contact';
-import { saveMedia } from '../mediaSave';
+import { openSaved, saveMedia } from '../mediaSave';
 import { humanizeMessageText } from '../messageText';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
@@ -1230,12 +1230,40 @@ export function Chat({ conversation, messages, templates, conversations, setting
   async function saveView() {
     if (!mediaView) return;
     try {
-      const result = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
-      if (result === 'saved') onToast('ok', '已保存到手机“下载”目录');
-      else if (result === 'downloaded') onToast('ok', '已开始下载');
-      else if (result === 'shared') onToast('ok', '已打开保存/分享面板');
+      const saved = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
+      if (saved.result === 'saved') {
+        onToast('ok', '已保存到手机“下载”目录');
+        // 保存后直接调用系统应用打开查看（WPS/播放器…，系统会记住默认应用）。
+        try {
+          await openSaved(saved, mediaView.type, mediaView.name);
+        } catch (openErr: any) {
+          if (!/没有能打开/i.test(String(openErr?.message ?? ''))) {
+            onToast('err', openErr?.message ?? '打开失败');
+          }
+        }
+      } else if (saved.result === 'downloaded') onToast('ok', '已开始下载');
+      else if (saved.result === 'shared') onToast('ok', '已打开保存/分享面板');
     } catch (e: any) {
       onToast('err', e.message ?? '保存失败');
+    }
+  }
+
+  /** 查看器上的"打开"：先存到下载目录，再调用本机默认应用打开。 */
+  async function openView() {
+    if (!mediaView) return;
+    try {
+      const saved = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
+      if (saved.result !== 'saved') {
+        onToast('ok', saved.result === 'shared' ? '已打开保存/分享面板' : '已开始下载');
+        return;
+      }
+      try {
+        await openSaved(saved, mediaView.type, mediaView.name);
+      } catch (openErr: any) {
+        onToast('err', openErr?.message ?? '手机上没有能打开这种文件的应用');
+      }
+    } catch (e: any) {
+      onToast('err', e.message ?? '打开失败');
     }
   }
 
@@ -2770,6 +2798,9 @@ export function Chat({ conversation, messages, templates, conversations, setting
               ✕
             </button>
             <span className="media-viewer-title">{mediaView.name}</span>
+            <button className="media-viewer-save" onClick={() => void openView()} title="用本机应用打开">
+              打开
+            </button>
             <button className="media-viewer-save" onClick={() => void saveView()}>
               保存
             </button>

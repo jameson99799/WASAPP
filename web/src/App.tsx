@@ -98,6 +98,40 @@ export default function App() {
       void handle?.remove().catch(() => {});
     };
   }, []);
+
+  // 点击系统通知 → 打开对应的会话（应用在后台或被杀时都会触发）。
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    void (async () => {
+      try {
+        const { LocalNotifications } = await import('@capacitor/local-notifications');
+        const listener = await LocalNotifications.addListener(
+          'localNotificationActionPerformed',
+          (action: any) => {
+            const conversationId = String(action?.notification?.extra?.conversationId ?? '');
+            if (!conversationId) return;
+            void (async () => {
+              try {
+                const known = conversationsRef.current.find((c) => c.id === conversationId);
+                const conv = known ?? (await get<Conversation>(`/conversations/${conversationId}`));
+                await openConversation(conv);
+              } catch {
+                showToast('err', '会话不存在或已删除');
+              }
+            })();
+          },
+        );
+        handle = listener as unknown as { remove: () => Promise<void> };
+      } catch {
+        /* plugin unavailable */
+      }
+    })();
+    return () => {
+      void handle?.remove().catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
@@ -385,7 +419,7 @@ export default function App() {
             notify(
               conv?.contact.name ?? '新消息',
               humanizeMessageText(msg.translation || msg.text),
-              msg.id,
+              { seed: msg.id, conversationId: evt.conversationId },
             );
           }
           debouncedRefreshList();
@@ -640,7 +674,7 @@ export default function App() {
     }
   }
 
-  function notify(title: string, body: string, seed?: string) {
+  function notify(title: string, body: string, opts?: { seed?: string; conversationId?: string }) {
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification(title, { body, icon: '/icon.svg' });
@@ -650,7 +684,7 @@ export default function App() {
     } catch {
       /* ignore */
     }
-    void notifyNative(title, body, seed);
+    void notifyNative(title, body, opts);
   }
 
   /** 稳定的通知 ID：同一消息重复通知时覆盖自己，不同消息不会互相顶掉。 */
@@ -669,7 +703,7 @@ export default function App() {
       .slice(0, 280);
   }
 
-  async function notifyNative(title: string, body: string, seed?: string) {
+  async function notifyNative(title: string, body: string, opts?: { seed?: string; conversationId?: string }) {
     try {
       const { Capacitor } = await import('@capacitor/core');
       if (!Capacitor.isNativePlatform()) return;
@@ -688,7 +722,7 @@ export default function App() {
       await LocalNotifications.schedule({
         notifications: [
           {
-            id: notificationId(seed ?? `${title}-${body}`),
+            id: notificationId(opts?.seed ?? `${title}-${body}`),
             title: String(title ?? '新消息').slice(0, 60),
             body: cleanNotifyBody(body),
             channelId: 'wa-messages',
@@ -696,7 +730,9 @@ export default function App() {
             iconColor: '#5b5bd6',
             sound: 'default',
             group: 'wa-messages',
-          },
+            // 点通知直达对应会话
+            extra: opts?.conversationId ? { conversationId: opts.conversationId } : {},
+          } as any,
         ],
       });
     } catch {

@@ -1,12 +1,16 @@
 package com.wacrm.app;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.webkit.MimeTypeMap;
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
@@ -89,6 +93,59 @@ public class SaveMediaPlugin extends Plugin {
         result.put("path", path);
         result.put("uri", uri);
         call.resolve(result);
+    }
+
+    /**
+     * 用系统里能处理该文件的应用打开（WPS/360压缩/播放器…），系统会记住默认应用。
+     * Q+ 直接用 MediaStore 的 content:// URI；旧版本用 FileProvider 映射下载目录。
+     */
+    @PluginMethod
+    public void open(PluginCall call) {
+        String path = call.getString("path", "");
+        String uriStr = call.getString("uri", "");
+        String mime = call.getString("mime", "");
+        String filename = call.getString("filename", "");
+        try {
+            Uri uri;
+            if (uriStr.startsWith("content:")) {
+                uri = Uri.parse(uriStr);
+            } else {
+                String filePath = uriStr.startsWith("file:") ? Uri.parse(uriStr).getPath() : path;
+                if (filePath == null || filePath.isEmpty()) {
+                    call.reject("缺少文件信息");
+                    return;
+                }
+                uri = FileProvider.getUriForFile(
+                    getContext(), getContext().getPackageName() + ".fileprovider", new File(filePath));
+            }
+            String type = mime == null || mime.isEmpty() || "application/octet-stream".equals(mime)
+                ? guessMime(filename != null && !filename.isEmpty() ? filename : uri.toString())
+                : mime;
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, type == null || type.isEmpty() ? "application/octet-stream" : type);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                getContext().startActivity(intent);
+            } catch (ActivityNotFoundException e) {
+                call.reject("手机上没有能打开这种文件的应用");
+                return;
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("打开失败：" + (e.getMessage() == null ? "" : e.getMessage()));
+        }
+    }
+
+    private String guessMime(String name) {
+        if (name == null) return null;
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot == name.length() - 1) return null;
+        String ext = name.substring(dot + 1).toLowerCase();
+        try {
+            return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private String sanitize(String value) {

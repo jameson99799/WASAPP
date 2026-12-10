@@ -2,6 +2,7 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 
 interface SaveMediaPlugin {
   save(options: { base64: string; filename: string; mime: string }): Promise<{ path: string; uri: string }>;
+  open(options: { path?: string; uri?: string; filename?: string; mime?: string }): Promise<void>;
 }
 
 const nativeSave = registerPlugin<SaveMediaPlugin>('SaveMedia');
@@ -73,6 +74,13 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+export interface SaveResult {
+  result: 'saved' | 'shared' | 'downloaded' | 'cancelled';
+  /** Android：MediaStore/文件的实际位置，用于"打开"功能。 */
+  path?: string;
+  uri?: string;
+}
+
 /**
  * Save/share media. Android WebView ignores `<a download>` for blob URLs, so native builds
  * write the file to the app cache and open the system share/save sheet.
@@ -81,7 +89,7 @@ export async function saveMedia(
   url: string,
   name: string,
   mime: string,
-): Promise<'saved' | 'shared' | 'downloaded' | 'cancelled'> {
+): Promise<SaveResult> {
   const res = await fetch(url);
   if (!res.ok) throw new Error('文件读取失败');
   const blob = await res.blob();
@@ -91,8 +99,8 @@ export async function saveMedia(
   if (Capacitor.isNativePlatform()) {
     const base64 = await blobToBase64(blob);
     try {
-      await nativeSave.save({ base64, filename, mime: type });
-      return 'saved';
+      const saved = await nativeSave.save({ base64, filename, mime: type });
+      return { result: 'saved', path: saved?.path, uri: saved?.uri };
     } catch {
       // Older APK without the native plugin: fall through to the share sheet.
     }
@@ -113,9 +121,9 @@ export async function saveMedia(
         files: [written.uri],
         dialogTitle: '保存或分享文件',
       });
-      return 'shared';
+      return { result: 'shared', path: written.uri, uri: written.uri };
     } catch (error: any) {
-      if (/cancel/i.test(String(error?.message ?? ''))) return 'cancelled';
+      if (/cancel/i.test(String(error?.message ?? ''))) return { result: 'cancelled' };
     }
   }
 
@@ -127,9 +135,9 @@ export async function saveMedia(
   if (nav.canShare?.({ files: [file] }) && nav.share) {
     try {
       await nav.share({ files: [file], title: filename });
-      return 'shared';
+      return { result: 'shared' };
     } catch (error: any) {
-      if (/abort|cancel/i.test(String(error?.name ?? error?.message ?? ''))) return 'cancelled';
+      if (/abort|cancel/i.test(String(error?.name ?? error?.message ?? ''))) return { result: 'cancelled' };
     }
   }
 
@@ -142,5 +150,16 @@ export async function saveMedia(
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
-  return 'downloaded';
+  return { result: 'downloaded' };
+}
+
+/** 用系统默认应用打开已保存的文件（WPS/360压缩/播放器…），系统会记住选择。 */
+export async function openSaved(saved: SaveResult, mime: string, filename: string): Promise<void> {
+  if (!saved.path && !saved.uri) throw new Error('文件还没有保存到手机');
+  await nativeSave.open({
+    path: saved.path,
+    uri: saved.uri,
+    mime: mime && mime !== 'application/octet-stream' ? mime : undefined,
+    filename,
+  });
 }
