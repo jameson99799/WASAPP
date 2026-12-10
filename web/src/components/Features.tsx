@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { del, get, getApiBase, getToken, post, put } from '../api';
 import type { Account, Conversation } from '../types';
 import { Avatar, Field, Sheet } from './ui';
+import { emojiCatalog } from './EmojiPicker';
 
 interface Props {
   accounts: Account[];
@@ -630,6 +631,11 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
   }
 
   async function persistBulkContent(item: any, extra: Record<string, unknown> = {}) {
+    const old = bulkSaveTimers.current.get(item.id);
+    if (old) {
+      window.clearTimeout(old);
+      bulkSaveTimers.current.delete(item.id);
+    }
     setBulkBusy(true);
     try {
       await put('/bulk/contents', {
@@ -660,12 +666,47 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     }
   }
 
-  function insertBulkToken(contentId: string, token: string) {
+  // 变量插入：按当前光标位置插入（而不是追加到末尾），并用防抖统一保存，
+  // 避免 blur 保存和插入保存互相覆盖。
+  const bulkTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+  const bulkSaveTimers = useRef<Map<string, number>>(new Map());
+
+  function scheduleBulkSave(item: any, delay = 500) {
+    const timers = bulkSaveTimers.current;
+    const old = timers.get(item.id);
+    if (old) window.clearTimeout(old);
+    timers.set(
+      item.id,
+      window.setTimeout(() => {
+        timers.delete(item.id);
+        void persistBulkContent(item);
+      }, delay),
+    );
+  }
+
+  function updateBulkBody(contentId: string, body: string) {
+    setBulkContents((prev) => prev.map((c) => (c.id === contentId ? { ...c, body } : c)));
     const target = bulkContents.find((c) => c.id === contentId);
-    if (!target) return;
-    const updated = { ...target, body: `${target.body ?? ''}${token}` };
-    setBulkContents((prev) => prev.map((c) => (c.id === contentId ? updated : c)));
-    void persistBulkContent(updated);
+    if (target) scheduleBulkSave({ ...target, body });
+  }
+
+  function insertBulkToken(contentId: string, token: string) {
+    const el = bulkTextareaRefs.current.get(contentId);
+    const current = bulkContents.find((c) => c.id === contentId);
+    if (!current) return;
+    const value = el ? el.value : current.body ?? '';
+    const pos = el ? (el.selectionStart ?? value.length) : value.length;
+    const newBody = `${value.slice(0, pos)}${token}${value.slice(pos)}`;
+    const newPos = pos + token.length;
+    updateBulkBody(contentId, newBody);
+    // 等受控组件刷新后恢复焦点与光标位置
+    window.setTimeout(() => {
+      const node = bulkTextareaRefs.current.get(contentId);
+      if (node) {
+        node.focus();
+        node.setSelectionRange(newPos, newPos);
+      }
+    }, 0);
   }
 
   async function attachBulkMedia(event: React.ChangeEvent<HTMLInputElement>) {
@@ -699,6 +740,56 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
     } finally {
       setBulkBusy(false);
     }
+  }
+
+  /** 从 WhatsApp 表情面板批量选择表情加入表情库。 */
+  const [bulkEmojiPickerOpen, setBulkEmojiPickerOpen] = useState(false);
+  const [bulkEmojiPicked, setBulkEmojiPicked] = useState<Set<string>>(new Set());
+  const [bulkEmojiSearch, setBulkEmojiSearch] = useState('');
+  const [bulkEmojiCat, setBulkEmojiCat] = useState('');
+  const emojiCatalogData = useMemo(() => emojiCatalog(), []);
+  const bulkEmojiChoices = useMemo(() => {
+    const q = bulkEmojiSearch.trim().toLowerCase();
+    const cat = bulkEmojiCat || emojiCatalogData[0]?.id;
+    const list = q
+      ? emojiCatalogData.flatMap((c) => c.emojis)
+      : emojiCatalogData.find((c) => c.id === cat)?.emojis ?? [];
+    return q ? list.filter((em) => em.includes(q)).slice(0, 200) : list;
+  }, [emojiCatalogData, bulkEmojiSearch, bulkEmojiCat]);
+
+  function toggleBulkEmojiPick(em: string) {
+    setBulkEmojiPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(em)) next.delete(em);
+      else next.add(em);
+      return next;
+    });
+  }
+
+  function addPickedEmojis() {
+    const additions = Array.from(bulkEmojiPicked).filter((em) => !(bulkVars.emojis ?? []).includes(em));
+    if (additions.length === 0) {
+      setBulkEmojiPicked(new Set());
+      setBulkEmojiPickerOpen(false);
+      return;
+    }
+    setBulkVars((prev: any) => ({ ...prev, emojis: [...(prev.emojis ?? []), ...additions] }));
+    setBulkEmojiPicked(new Set());
+    setBulkEmojiPickerOpen(false);
+    // 保存交给统一的变量保存按钮（即时生效也行）
+    void (async () => {
+      try {
+        const saved = await put<any>('/bulk/variables', {
+          accountId,
+          ...bulkVars,
+          emojis: [...(bulkVars.emojis ?? []), ...additions],
+        });
+        setBulkVars(saved);
+        onToast('ok', `已添加 ${additions.length} 个表情`);
+      } catch (e: any) {
+        onToast('err', e.message);
+      }
+    })();
   }
 
   function addBulkEmoji() {
@@ -1361,9 +1452,13 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                       className="input textarea"
                       rows={3}
                       value={c.body ?? ''}
-                      onChange={(e) => setBulkContents((prev) => prev.map((x) => (x.id === c.id ? { ...x, body: e.target.value } : x)))}
-                      onBlur={() => void persistBulkContent(c)}
-                      placeholder="要发送的内容…支持 {{日期}} {{字母}} 等变量"
+                      onChange={(e) => updateBulkBody(c.id, e.target.value)}
+                      onBlur={() => scheduleBulkSave(c, 0)}
+                      ref={(el) => {
+                        if (el) bulkTextareaRefs.current.set(c.id, el);
+                        else bulkTextareaRefs.current.delete(c.id);
+                      }}
+                      placeholder={'要发送的内容…支持 {{日期}} {{字母}} 等变量'}
                     />
                     <div className="feature-action-row bulk-token-row">
                       {BULK_TOKENS.map((t) => (
@@ -1482,6 +1577,9 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
                     />
                     <button className="btn-mini" onClick={addBulkEmoji}>
                       添加
+                    </button>
+                    <button className="btn-mini" onClick={() => setBulkEmojiPickerOpen(true)}>
+                      从表情面板添加
                     </button>
                   </div>
                   <p className="field-hint">{'点表情即可移除；{{表情}} 会从库中随机挑选。'}</p>
@@ -1776,6 +1874,46 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
               {labelChats.length === 0 && <p className="muted center">没有匹配的会话</p>}
             </div>
           )}
+        </div>
+      </Sheet>
+
+      <Sheet open={bulkEmojiPickerOpen} title={'选择表情（可多选）'} onClose={() => setBulkEmojiPickerOpen(false)} tall>
+        <div className="emoji-pick-sheet">
+          <div className="emoji-tabs">
+            {emojiCatalogData.map((cat) => (
+              <button
+                key={cat.id}
+                className={bulkEmojiCat === cat.id ? 'on' : ''}
+                title={cat.name}
+                onClick={() => setBulkEmojiCat(cat.id)}
+              >
+                {cat.icon}
+              </button>
+            ))}
+          </div>
+          <input
+            className="input"
+            value={bulkEmojiSearch}
+            onChange={(e) => setBulkEmojiSearch(e.target.value)}
+            placeholder={'搜索或粘贴表情'}
+          />
+          <div className="emoji-library big">
+            {bulkEmojiChoices.map((em, index) => (
+              <button
+                key={`${em}-${index}`}
+                className={bulkEmojiPicked.has(em) ? 'on' : ''}
+                onClick={() => toggleBulkEmojiPick(em)}
+              >
+                {em}
+              </button>
+            ))}
+          </div>
+          <div className="feature-action-row">
+            <span className="muted small">已选 {bulkEmojiPicked.size} 个</span>
+            <button className="btn btn-primary" disabled={bulkEmojiPicked.size === 0} onClick={addPickedEmojis}>
+              添加到表情库
+            </button>
+          </div>
         </div>
       </Sheet>
 

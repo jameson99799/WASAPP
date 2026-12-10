@@ -1966,6 +1966,58 @@ export async function removeConversationLabel(conversationId, labelId) {
  * kind(text/image/video/voice) + 文本 + 时间 + 联系人姓名/头像（从本地通讯录解析）。
  * OpenWA 各版本字段不一致（type/_data.body/from 等），这里做容错映射。
  */
+/**
+ * 读取 WhatsApp 动态，并把 OpenWA 的原始结构归一化成稳定 DTO：
+ * kind(text/image/video/voice) + 文本 + 时间 + 联系人姓名/头像（从本地通讯录解析）。
+ * OpenWA 各版本字段不一致（type/_data.body/from 等），这里做容错映射。
+ */
+/** 在原始对象里深度寻找“发送者”的数字 JID（from/wid/sender/author… 或嵌套 JID 字符串）。 */
+function extractStatusSender(raw, depth = 0) {
+    const pickDigits = (value) => {
+        const s = String(value ?? '');
+        const jid = /(\d{7,20})@(?:c\.us|s\.whatsapp\.net|lid)/i.exec(s);
+        if (jid)
+            return jid[1];
+        const bare = s.split('@')[0].replace(/:\d+$/, '');
+        return /^\d{7,20}$/.test(bare) ? bare : '';
+    };
+    if (raw == null || depth > 4)
+        return '';
+    if (typeof raw === 'string')
+        return pickDigits(raw);
+    if (Array.isArray(raw)) {
+        for (const item of raw) {
+            const found = extractStatusSender(item, depth + 1);
+            if (found)
+                return found;
+        }
+        return '';
+    }
+    if (typeof raw === 'object') {
+        const record = raw;
+        for (const [key, value] of Object.entries(record)) {
+            if (/^(from|wid|sender|senderid|author|participant|chat|remotejid|wa_chat_id|id)$/i.test(key)) {
+                // id 只在形如 false_<digits>_… 时才解析出号码，避免把时间戳当号码
+                if (/^id$/i.test(key)) {
+                    const parts = String(value).split('_');
+                    const candidate = parts.length >= 2 ? parts[1] : '';
+                    if (/^\d{7,20}$/.test(candidate))
+                        return candidate;
+                    continue;
+                }
+                const found = pickDigits(value);
+                if (found)
+                    return found;
+            }
+        }
+        for (const value of Object.values(record)) {
+            const found = extractStatusSender(value, depth + 1);
+            if (found)
+                return found;
+        }
+    }
+    return '';
+}
 export async function getStatuses(accountId) {
     const account = accountRow(accountId);
     if (!account)
@@ -2000,7 +2052,8 @@ export async function getStatuses(accountId) {
                 const candidate = parts.length >= 2 ? parts[1] : '';
                 return /^\d{7,20}$/.test(candidate) ? candidate : '';
             })();
-        const from = fromId;
+        // 再兜底一层：深层对象里找 JID 形式的发送者（不同引擎字段名不一致）。
+        const from = fromId || extractStatusSender(s);
         const isOwn = Boolean(s?.fromMe ?? s?.self ?? s?._data?.fromMe ?? /^true_/.test(rawId));
         const contact = from ? lookup.get(accountId, `${from}@c.us`, `${from}@%`, `${from}@lid`) : undefined;
         return {
@@ -2009,7 +2062,7 @@ export async function getStatuses(accountId) {
             text,
             timestamp: toMillis(s?.t) ?? toMillis(s?.timestamp) ?? toMillis(s?._data?.t) ?? 0,
             from: from || '',
-            contactName: contact?.name || (isOwn ? '我' : from || '联系人'),
+            contactName: contact?.name || (isOwn ? '我' : from) || '联系人',
             contactAvatar: contact?.avatar ?? null,
             isOwn,
         };

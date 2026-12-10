@@ -170,6 +170,11 @@ const KEYWORDS: Record<string, string> = {
 
 const RECENT_KEY = 'wa-crm-recent-emojis';
 
+/** 完整表情目录（分类 + 列表），供群发表情库等复用。 */
+export function emojiCatalog(): { id: string; name: string; icon: string; emojis: string[] }[] {
+  return CATEGORIES.map((c) => ({ ...c }));
+}
+
 export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: (emoji: string) => void; onClose: () => void }) {
   const [category, setCategory] = useState(CATEGORIES[0].id);
   const [query, setQuery] = useState('');

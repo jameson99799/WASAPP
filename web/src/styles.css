@@ -1766,6 +1766,12 @@ select.input {
   background: var(--wa-panel-alt);
 }
 .emoji-library button:hover { background: var(--wa-hover); }
+.emoji-library button.on { outline: 2px solid var(--wa-green); background: var(--wa-green-soft); }
+.emoji-library.big button { font-size: 21px; }
+.emoji-pick-sheet { display: flex; flex-direction: column; gap: 10px; }
+.emoji-pick-sheet .emoji-tabs { display: flex; gap: 6px; overflow-x: auto; }
+.emoji-pick-sheet .emoji-tabs button { font-size: 20px; border: 0; background: transparent; padding: 4px 8px; border-radius: 8px; }
+.emoji-pick-sheet .emoji-tabs button.on { background: var(--wa-panel-alt); }
 .bulk-active-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 8px; background: var(--wa-green-soft); }
 .bulk-countdown-card { gap: 10px; }
 .bulk-countdown { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 8px; background: var(--wa-panel-alt); }
