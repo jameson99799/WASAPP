@@ -1798,6 +1798,9 @@ select.input {
 .bulk-log-line.err { color: #ff9db0; }
 .bulk-record-row { text-align: left; width: 100%; gap: 8px; border: 0; cursor: pointer; }
 .bulk-record-row:hover { background: var(--wa-hover); }
+.bulk-record-detail { display: flex; flex-direction: column; gap: 8px; }
+.bulk-record-item.failed { border-left: 3px solid #e57373; padding-left: 9px; }
+.badge-soft.danger-soft { background: rgba(229, 115, 115, 0.16); color: #b3404a; }
 .notice {
   padding: 10px 12px;
   border-radius: 8px;

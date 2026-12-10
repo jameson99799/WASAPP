@@ -2193,6 +2193,9 @@ function extractStatusSender(raw: unknown, depth = 0): string {
   return '';
 }
 
+/** 动态发送者的网关解析缓存（name/avatar），避免每次刷新都打 OpenWA。 */
+const statusSenderInfo = new Map<string, { name: string | null; avatar: string | null }>();
+
 export async function getStatuses(accountId: string) {
   const account = accountRow(accountId);
   if (!account) return [];
@@ -2203,8 +2206,7 @@ export async function getStatuses(accountId: string) {
   const db = getDb();
   const lookup = db.prepare(
     'SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id = ? OR wa_id LIKE ? OR lid = ?) LIMIT 1',
-  );
-  const items = raw
+  );  const items = raw
     .map((s: any) => {
       const rawId = String(s?.id ?? s?._id ?? '');
       const type = String(s?.type ?? s?.messageType ?? s?._data?.type ?? '').toLowerCase();
@@ -2229,7 +2231,7 @@ export async function getStatuses(accountId: string) {
       // 再兜底一层：深层对象里找 JID 形式的发送者（不同引擎字段名不一致）。
       const from = fromId || extractStatusSender(s);
       const isOwn = Boolean(s?.fromMe ?? s?.self ?? s?._data?.fromMe ?? /^true_/.test(rawId));
-      const contact = from ? (lookup.get(accountId, `${from}@c.us`, `${from}@%`, `${from}@lid`) as { name?: string; avatar?: string } | undefined) : undefined;
+      const contact = from ? (lookup.get(accountId, `${from}@c.us`, `${from}@%`, from) as { name?: string; avatar?: string } | undefined) : undefined;
       return {
         id: rawId || `${from}-${s?.t ?? ''}`,
         kind,
@@ -2249,9 +2251,54 @@ export async function getStatuses(accountId: string) {
     if (!digits) continue;
     const row = db
       .prepare('SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id LIKE ? OR lid = ?) LIMIT 1')
-      .get(accountId, `${digits}@%`, `${digits}@lid`) as { name?: string; avatar?: string } | undefined;
+      .get(accountId, `${digits}@%`, digits) as { name?: string; avatar?: string } | undefined;
     if (row?.name) item.contactName = row.name;
     if (row?.avatar) item.contactAvatar = row.avatar;
+  }
+  // 通讯录里仍然查不到的发送者：直接问网关要头像/昵称（带进程内缓存，
+  // 每个发送者最多问一次，避免每次刷新都打 OpenWA）。
+  const unresolved = Array.from(
+    new Set(items.filter((s: any) => s.from && (s.contactName === s.from || !s.contactAvatar)).map((s: any) => s.from)),
+  ).slice(0, 30);
+  if (unresolved.length > 0) {
+    const pa = toProviderAccount(account);
+    const sessionId = String(pa.config.sessionId ?? '');
+    if (sessionId) {
+      const { getProfilePictures, getContactById } = await import('./providers/openwa.js');
+      for (const digits of unresolved) {
+        const cacheKey = `${accountId}:${digits}`;
+        let cached = statusSenderInfo.get(cacheKey);
+        if (!cached) {
+          const candidates = [`${digits}@c.us`, `${digits}@s.whatsapp.net`, `${digits}@lid`];
+          let name: string | null = null;
+          let avatar: string | null = null;
+          const pics = await getProfilePictures(pa, sessionId, candidates).catch(
+            () => ({}) as Record<string, string | null>,
+          );
+          for (const candidate of candidates) {
+            if (pics[candidate]) {
+              avatar = pics[candidate] ?? null;
+              break;
+            }
+          }
+          for (const candidate of candidates.slice(0, 2)) {
+            if (name && avatar) break;
+            const contact = await getContactById(pa, sessionId, candidate);
+            const pushName = String(contact?.name || contact?.pushName || contact?.notify || '').trim();
+            const pic = contact?.profilePicUrl ?? contact?.avatar ?? null;
+            if (!name && pushName) name = pushName;
+            if (!avatar && pic) avatar = String(pic);
+          }
+          cached = { name, avatar };
+          statusSenderInfo.set(cacheKey, cached);
+        }
+        for (const item of items) {
+          if (item.from !== digits) continue;
+          if (!item.contactAvatar && cached.avatar) item.contactAvatar = cached.avatar;
+          if ((!item.contactName || item.contactName === item.from) && cached.name) item.contactName = cached.name;
+        }
+      }
+    }
   }
   return items;
 }

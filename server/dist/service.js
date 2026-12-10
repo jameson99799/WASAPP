@@ -2018,6 +2018,8 @@ function extractStatusSender(raw, depth = 0) {
     }
     return '';
 }
+/** 动态发送者的网关解析缓存（name/avatar），避免每次刷新都打 OpenWA。 */
+const statusSenderInfo = new Map();
 export async function getStatuses(accountId) {
     const account = accountRow(accountId);
     if (!account)
@@ -2055,7 +2057,7 @@ export async function getStatuses(accountId) {
         // 再兜底一层：深层对象里找 JID 形式的发送者（不同引擎字段名不一致）。
         const from = fromId || extractStatusSender(s);
         const isOwn = Boolean(s?.fromMe ?? s?.self ?? s?._data?.fromMe ?? /^true_/.test(rawId));
-        const contact = from ? lookup.get(accountId, `${from}@c.us`, `${from}@%`, `${from}@lid`) : undefined;
+        const contact = from ? lookup.get(accountId, `${from}@c.us`, `${from}@%`, from) : undefined;
         return {
             id: rawId || `${from}-${s?.t ?? ''}`,
             kind,
@@ -2077,11 +2079,58 @@ export async function getStatuses(accountId) {
             continue;
         const row = db
             .prepare('SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id LIKE ? OR lid = ?) LIMIT 1')
-            .get(accountId, `${digits}@%`, `${digits}@lid`);
+            .get(accountId, `${digits}@%`, digits);
         if (row?.name)
             item.contactName = row.name;
         if (row?.avatar)
             item.contactAvatar = row.avatar;
+    }
+    // 通讯录里仍然查不到的发送者：直接问网关要头像/昵称（带进程内缓存，
+    // 每个发送者最多问一次，避免每次刷新都打 OpenWA）。
+    const unresolved = Array.from(new Set(items.filter((s) => s.from && (s.contactName === s.from || !s.contactAvatar)).map((s) => s.from))).slice(0, 30);
+    if (unresolved.length > 0) {
+        const pa = toProviderAccount(account);
+        const sessionId = String(pa.config.sessionId ?? '');
+        if (sessionId) {
+            const { getProfilePictures, getContactById } = await import('./providers/openwa.js');
+            for (const digits of unresolved) {
+                const cacheKey = `${accountId}:${digits}`;
+                let cached = statusSenderInfo.get(cacheKey);
+                if (!cached) {
+                    const candidates = [`${digits}@c.us`, `${digits}@s.whatsapp.net`, `${digits}@lid`];
+                    let name = null;
+                    let avatar = null;
+                    const pics = await getProfilePictures(pa, sessionId, candidates).catch(() => ({}));
+                    for (const candidate of candidates) {
+                        if (pics[candidate]) {
+                            avatar = pics[candidate] ?? null;
+                            break;
+                        }
+                    }
+                    for (const candidate of candidates.slice(0, 2)) {
+                        if (name && avatar)
+                            break;
+                        const contact = await getContactById(pa, sessionId, candidate);
+                        const pushName = String(contact?.name || contact?.pushName || contact?.notify || '').trim();
+                        const pic = contact?.profilePicUrl ?? contact?.avatar ?? null;
+                        if (!name && pushName)
+                            name = pushName;
+                        if (!avatar && pic)
+                            avatar = String(pic);
+                    }
+                    cached = { name, avatar };
+                    statusSenderInfo.set(cacheKey, cached);
+                }
+                for (const item of items) {
+                    if (item.from !== digits)
+                        continue;
+                    if (!item.contactAvatar && cached.avatar)
+                        item.contactAvatar = cached.avatar;
+                    if ((!item.contactName || item.contactName === item.from) && cached.name)
+                        item.contactName = cached.name;
+                }
+            }
+        }
     }
     return items;
 }

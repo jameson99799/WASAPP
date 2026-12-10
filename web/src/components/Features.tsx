@@ -1877,6 +1877,62 @@ export function Features({ accounts, conversations, activeAccount, onAccountChan
         </div>
       </Sheet>
 
+      <Sheet
+        open={!!bulkRecordDetail}
+        title={'群发记录详情'}
+        onClose={() => setBulkRecordDetail(null)}
+        tall
+      >
+        {bulkRecordDetail && (
+          <div className="bulk-record-detail">
+            <div className="kv"><span>开始时间</span><span>{new Date(Number(bulkRecordDetail.record.started_at)).toLocaleString('zh-CN', { hour12: false })}</span></div>
+            <div className="kv"><span>结束时间</span><span>{bulkRecordDetail.record.finished_at ? new Date(Number(bulkRecordDetail.record.finished_at)).toLocaleString('zh-CN', { hour12: false }) : '—'}</span></div>
+            <div className="kv"><span>状态</span><span>{bulkRecordDetail.record.status === 'running' ? '进行中' : bulkRecordDetail.record.status === 'done' ? '已完成' : bulkRecordDetail.record.status === 'stopped' ? '已停止' : '异常'}</span></div>
+            <div className="kv"><span>成功 / 失败</span><span>{bulkRecordDetail.record.ok} / {bulkRecordDetail.record.failed}</span></div>
+            <div className="kv"><span>间隔</span><span>{bulkRecordDetail.record.interval_min}-{bulkRecordDetail.record.interval_max} 秒</span></div>
+            {Array.isArray(bulkRecordDetail.record.contents) || typeof bulkRecordDetail.record.contents === 'string'
+              ? (() => {
+                  let contents: any[] = [];
+                  try {
+                    const parsed = typeof bulkRecordDetail.record.contents === 'string'
+                      ? JSON.parse(bulkRecordDetail.record.contents)
+                      : bulkRecordDetail.record.contents;
+                    contents = Array.isArray(parsed) ? parsed : [];
+                  } catch {
+                    contents = [];
+                  }
+                  if (contents.length === 0) return null;
+                  return (
+                    <>
+                      <h4 className="tpl-cat">本次发送的内容</h4>
+                      {contents.map((c: any, index: number) => (
+                        <div key={index} className="tpl-card">
+                          <strong>#{index + 1}{c.mediaName ? `（附媒体：${c.mediaName}）` : ''}</strong>
+                          <p>{c.body}</p>
+                        </div>
+                      ))}
+                    </>
+                  );
+                })()
+              : null}
+            <h4 className="tpl-cat">发送明细（{bulkRecordDetail.items.length}）</h4>
+            {bulkRecordDetail.items.map((item: any) => (
+              <div key={item.id} className={`tpl-card bulk-record-item ${item.status === 'ok' ? '' : 'failed'}`}>
+                <div className="tpl-item-head">
+                  <strong>{item.contact_name || item.wa_chat_id}</strong>
+                  <span className={`badge-soft ${item.status === 'ok' ? 'ok' : 'danger-soft'}`}>
+                    {item.status === 'ok' ? '✓ 成功' : `✗ 失败：${item.error ?? ''}`}
+                  </span>
+                </div>
+                {item.text_sent && <p>{item.text_sent}</p>}
+                {item.has_media ? <p className="muted small">🧷 附带媒体</p> : null}
+                <p className="muted small">{new Date(Number(item.sent_at)).toLocaleString('zh-CN', { hour12: false })}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </Sheet>
+
       <Sheet open={bulkEmojiPickerOpen} title={'选择表情（可多选）'} onClose={() => setBulkEmojiPickerOpen(false)} tall>
         <div className="emoji-pick-sheet">
           <div className="emoji-tabs">
