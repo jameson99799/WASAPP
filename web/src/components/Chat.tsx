@@ -46,6 +46,7 @@ interface Props {
 }
 
 interface SyncJobInfo {
+  id?: string;
   status: string;
   total: number;
   fetched: number;
@@ -147,7 +148,21 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const taRef = useRef<HTMLTextAreaElement>(null);
   const typingSentRef = useRef(false);
   const lastHotkeyAt = useRef(0);
-  const sendingRef = useRef(false);
+  /**
+   * Guards a double Enter in the same frame, NOT the whole gateway round trip.
+   * Every send carries its own Idempotency-Key, so a follow-up message may go
+   * out while the previous one is still being confirmed — blocking that for
+   * 1–3s made Enter feel dead on a slow gateway.
+   */
+  const lastSendRef = useRef({ text: '', at: 0 });
+  /** The sync job the operator already dismissed; its poll must not re-adopt it. */
+  const dismissedSyncRef = useRef('');
+  function sendGuard(key: string): boolean {
+    const now = Date.now();
+    if (lastSendRef.current.text === key && now - lastSendRef.current.at < 700) return false;
+    lastSendRef.current = { text: key, at: now };
+    return true;
+  }
   const lastOwnTypingAt = useRef(0);
 
   function buildOptimistic(id: string, sentText: string, extra?: Partial<Message>): Message {
@@ -244,6 +259,24 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     });
     observer.observe(content);
     return () => observer.disconnect();
+  }, [conversation.id]);
+
+  useEffect(() => {
+    // The Android IME shrinks the visual viewport; the browser keeps the old
+    // scrollTop, so the newest message drops below the fold exactly when the
+    // operator is about to send. Re-pin on every viewport resize while the
+    // operator is still following the bottom.
+    const rePin = () => {
+      const el = scrollRef.current;
+      if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    };
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', rePin);
+    window.addEventListener('resize', rePin);
+    return () => {
+      vv?.removeEventListener('resize', rePin);
+      window.removeEventListener('resize', rePin);
+    };
   }, [conversation.id]);
 
   useEffect(() => {
@@ -918,7 +951,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const tick = async () => {
       try {
         const r = await get<SyncJobInfo>(`/conversations/${conversation.id}/sync-status`);
-        if (!cancelled) setSyncJob(r);
+        if (cancelled) return;
+        // A finished record that was already dismissed must not come back
+        // through the next status poll; a NEW job carries a new id and adopts
+        // normally.
+        if (r?.id && dismissedSyncRef.current === r.id && r.status !== 'running') return;
+        setSyncJob(r);
       } catch {
         /* ignore */
       }
@@ -937,12 +975,27 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const prevSync = useRef<string | null>(null);
   useEffect(() => {
     const status = syncJob?.status ?? null;
+    let dismissTimer = 0;
     if (prevSync.current === 'running' && status && status !== 'running') {
       void onRefreshMessages();
-      if (status === 'done') onToast('ok', `同步完成：${syncJob?.fetched ?? 0} 条`);
-      else onToast('err', `同步失败：${syncJob?.error ?? ''}`);
+      if (status === 'done') {
+        onToast('ok', `同步完成：${syncJob?.fetched ?? 0} 条`);
+        // The finished record must not squat over the chat forever: show it
+        // for five seconds, then take it down and remember the id so the next
+        // status poll cannot re-adopt it.
+        const dismissedId = syncJob?.id ?? '';
+        dismissTimer = window.setTimeout(() => {
+          dismissedSyncRef.current = dismissedId;
+          setSyncJob(null);
+        }, 5000);
+      } else {
+        onToast('err', `同步失败：${syncJob?.error ?? ''}`);
+      }
     }
     prevSync.current = status;
+    return () => {
+      if (dismissTimer) window.clearTimeout(dismissTimer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncJob?.status]);
 
@@ -1063,8 +1116,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   async function doSend() {
     const sentText = text.trim();
-    if (!sentText || sendingRef.current) return;
-    sendingRef.current = true;
+    if (!sentText || !sendGuard(sentText)) return;
     const reply = replyTo;
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     // Optimistic: the bubble appears instantly; the gateway round trip (~1s)
@@ -1090,8 +1142,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       restoreFailedDraft(sentText, reply);
       setError(e.message ?? '发送失败');
       onToast('err', e.message ?? '发送失败');
-    } finally {
-      sendingRef.current = false;
     }
   }
 
@@ -1168,10 +1218,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   async function sendTranslated() {
     const sentText = preview ?? '';
-    if (!sentText || !text.trim() || sendingRef.current) return;
-    sendingRef.current = true;
-    const reply = replyTo;
     const original = text.trim();
+    if (!sentText || !original || !sendGuard(original)) return;
+    const reply = replyTo;
     const target = draftTarget();
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     onSent(buildOptimistic(tempId, sentText, { translation: original, translatedLang: target }));
@@ -1196,8 +1245,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       restoreFailedDraft(original, reply, sentText);
       setError(e.message ?? '发送失败');
       onToast('err', e.message ?? '发送失败');
-    } finally {
-      sendingRef.current = false;
     }
   }
 

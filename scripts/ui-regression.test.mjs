@@ -189,6 +189,19 @@ const server = createServer(async (req, res) => {
       }
     } else if (endpoint.endsWith('/presence')) result = { state: 'unavailable', lastSeen: null, groupOnlineCount: null };
     else if (endpoint.endsWith('/details')) result = state.groupDetails ?? { participants: [], senderPhones: {}, senderAvatars: {} };
+    else if (endpoint.endsWith('/sync-full')) {
+      state.syncJob = { id: 'sync-1', conversationId: endpoint.split('/')[2], status: 'running', fetched: 0, total: 4394 };
+      state.syncTick = 0;
+      result = state.syncJob;
+    }
+    else if (endpoint.endsWith('/sync-status')) {
+      const convId = endpoint.split('/')[2];
+      if (state.syncJob?.conversationId === convId && state.syncJob.status === 'running') {
+        state.syncTick = (state.syncTick ?? 0) + 1;
+        if (state.syncTick >= 2) state.syncJob = { ...state.syncJob, status: 'done', fetched: 4394 };
+      }
+      result = state.syncJob?.conversationId === convId ? state.syncJob : { id: '', status: null, fetched: 0, total: 0 };
+    }
     else if (endpoint.endsWith('/translate')) {
       const id = endpoint.split('/')[2];
       const m = Object.values(state.messages).flat().find((m) => m.id === id);
@@ -447,6 +460,58 @@ test('a failed send restores the original draft without overwriting the new chat
   await page.waitForNetworkIdle();
   assert.equal(await page.$eval('.composer textarea', (el) => el.value), 'Draft B');
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('wa_draft:chat-a')).text), 'Retry A');
+});
+
+test('pressing Enter again while the first send is still confirming is not swallowed', async (t) => {
+  const page = await pageFor(t);
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false };
+  t.after(() => scenario.holdSend?.release.resolve());
+  await openChat(page, 'A');
+  await page.type('.composer textarea', 'First in flight');
+  await page.keyboard.press('Enter');
+  await scenario.holdSend.started.promise;
+  await page.type('.composer textarea', 'Second while pending');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Second while pending'));
+  assert.match(await page.$eval('.messages', (el) => el.textContent), /First in flight/);
+  assert.equal(await page.$eval('.composer textarea', (el) => el.value), '');
+  scenario.holdSend.release.resolve();
+  await page.waitForNetworkIdle();
+});
+
+test('a finished sync record dismisses its banner after five seconds', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.click('.chat-head .sync-btn');
+  await page.waitForFunction(() => document.querySelector('.sync-banner')?.textContent.includes('已同步 4394 条'));
+  await page.waitForFunction(() => !document.querySelector('.sync-banner'), { timeout: 12000 });
+  assert.doesNotMatch(await page.$eval('.messages', (el) => el.textContent), /同步中|已同步/);
+});
+
+test('a viewport resize while following the bottom keeps the newest message visible', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.waitForSelector('.messages .msg-row');
+  // Simulate the Android IME shrinking the viewport: the container box changes
+  // while scrollTop is kept, so the newest message drops below the fold. No
+  // scroll event fires for a pure box resize — which is why the old observer
+  // (content-only) never re-pinned.
+  await page.evaluate(() => { document.querySelector('.messages').style.height = '260px'; });
+  await page.evaluate(() => window.visualViewport?.dispatchEvent(new Event('resize')));
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.messages');
+    return Math.abs(el.scrollHeight - el.scrollTop - el.clientHeight) < 2;
+  });
+  await page.evaluate(() => { document.querySelector('.messages').style.height = ''; });
+  // Reading history must not be yanked back down by the same resize.
+  await page.evaluate(() => {
+    const el = document.querySelector('.messages');
+    el.style.height = '260px';
+    el.scrollTop = 0;
+  });
+  await page.waitForFunction(() => document.querySelector('.messages').scrollTop === 0);
+  await page.evaluate(() => window.visualViewport?.dispatchEvent(new Event('resize')));
+  assert.ok(await page.$eval('.messages', (el) => el.scrollTop) < 40);
 });
 
 test('copy English template works when the Clipboard API is unavailable on HTTP', async (t) => {

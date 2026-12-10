@@ -44,6 +44,11 @@ const gateway = createServer(async (req, res) => {
   const state = sessions.get(parts[3]);
   if (!state) { res.writeHead(404).end('{}'); return; }
   state.requests.push(parts.slice(4).join('/'));
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    try { (state.bodies ??= []).push({ path: url.pathname, body: raw ? JSON.parse(raw) : null }); }
+    catch { (state.bodies ??= []).push({ path: url.pathname, body: null }); }
+  }
   let result = {};
   if (parts[4] === 'messages') result = { messages: url.searchParams.has('after') ? [] : state.messages ?? [], total: state.messages?.length ?? 0 };
   else if (parts[4] === 'chats') result = state.chats ?? [];
@@ -57,6 +62,7 @@ const gateway = createServer(async (req, res) => {
   }
   else if (parts[4] === 'contacts' && parts[6] === 'phone') result = { phone: null };
   else if (parts[4] === 'contacts' && parts[6] === 'lid') result = { lid: null };
+  else if (parts[4] === 'contacts' && parts[5] === 'check') result = { number: parts[6], exists: true, whatsappId: `${parts[6]}@c.us` };
   else if (parts[4] === 'contacts') {
     if (!parts[5] && state.holdDirectory) { state.holdDirectory.started.resolve(); await state.holdDirectory.release.promise; }
     result = parts[5] ? { id: parts[5] } : state.contacts ?? [];
@@ -369,4 +375,29 @@ test('saved participants are available immediately after a fresh cache load', as
   const details = await service.getConversationDetails(f.conv.id);
   assert.equal(details.participants[0].name, 'Saved member');
   assert.equal(details.participants[0].avatar, 'https://fixture.invalid/saved.jpg');
+});
+
+test('the gateway audit fixes send the documented field names', async () => {
+  const { sanitizeName } = await import('../server/dist/providers/openwa.js');
+  const f = fixture();
+  // OpenWA session names are 3–30 chars of [a-zA-Z0-9-]; the suffix must fit.
+  const name = sanitizeName('A very long customer service account name that keeps going');
+  assert.match(name, /^[a-zA-Z0-9-]{3,30}$/);
+  // SendBulkMessageDto items wrap the text in `content`; the flat item is 400.
+  await service.sendBulk(f.account.id, 'batch-spec', [{ chatId: f.jid, text: 'Hello batch' }]);
+  const bulk = f.state.bodies.filter((b) => b.path.includes('/send-bulk')).at(-1);
+  assert.deepEqual(bulk.body.messages[0], { chatId: f.jid, type: 'text', content: { text: 'Hello batch' } });
+  // TransferChannelOwnershipDto names the new owner `newOwnerId`.
+  await service.transferChannelOwner(f.account.id, '123@newsletter', '15550001234@c.us');
+  const transfer = f.state.bodies.filter((b) => b.path.includes('/owner/transfer')).at(-1);
+  assert.deepEqual(transfer.body, { newOwnerId: '15550001234@c.us' });
+  // SendPollDto allows 2–12 options of ≤100 chars; clamp instead of 400.
+  await service.sendPoll(f.conv.id, { name: 'Pick one', options: Array.from({ length: 13 }, (_, i) => `Option ${i}`.padEnd(101, 'x')) });
+  const poll = f.state.bodies.filter((b) => b.path.includes('/send-poll')).at(-1);
+  assert.equal(poll.body.options.length, 12);
+  assert.ok(poll.body.options.every((o) => o.length <= 100));
+  // The check route answers { number, exists, whatsappId }; read whatsappId.
+  const checked = await service.checkNumber(f.account.id, '15550001234');
+  assert.equal(checked.onWhatsApp, true);
+  assert.equal(checked.waId, '15550001234@c.us');
 });

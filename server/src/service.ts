@@ -3007,7 +3007,7 @@ export async function checkNumber(accountId: string, number: string) {
     else throw e;
   }
   const details = raw?.numberDetails ?? raw?.details ?? null;
-  const jid = String(details?.id ?? details?.wid ?? details?.jid ?? raw?.jid ?? '').trim();
+  const jid = String(details?.id ?? details?.wid ?? details?.jid ?? raw?.whatsappId ?? raw?.jid ?? '').trim();
   const exists = raw?.numberExists ?? raw?.exists ?? (jid ? true : raw == null ? true : false);
   // The gateway may resolve the number to a @lid JID; prefer it over @c.us so
   // messages actually reach the contact on multi-device accounts.

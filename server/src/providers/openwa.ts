@@ -21,12 +21,15 @@ function headers(account: ProviderAccount): Record<string, string> {
  * literal name "session" and the second one could never connect. Keep a short
  * random suffix so create always succeeds.
  */
-function sanitizeName(name: string): string {
+/** Exported for the regression suite: OpenWA refuses names outside 3–30 chars. */
+export function sanitizeName(name: string): string {
   const cleaned = name.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-  const base = (cleaned || 'wa').slice(0, 40);
+  // OpenWA accepts 3–30 chars of [a-zA-Z0-9-]; a longer name fails create with
+  // 400, so the suffix (6) and its separator must fit inside the cap.
+  const base = (cleaned || 'wa').slice(0, 23);
   const suffix = randomUUID().replace(/-/g, '').slice(0, 6);
   const padded = base.length >= 3 ? base : `${base}-wa`;
-  return `${padded}-${suffix}`.slice(0, 50);
+  return `${padded}-${suffix}`.slice(0, 30);
 }
 
 async function readJson(res: Response): Promise<any> {
@@ -948,7 +951,13 @@ export const openWaProvider: WhatsAppProvider = {
   async sendPoll(account: ProviderAccount, chatId: string, input: { name: string; options: string[]; allowMultipleAnswers?: boolean }) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-poll`, { chatId, ...input });
+    // OpenWA validates 2–12 options of ≤100 chars each; clamp instead of 400.
+    const options = (input.options ?? []).map((o) => String(o ?? '').slice(0, 100)).filter(Boolean).slice(0, 12);
+    const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-poll`, {
+      chatId,
+      ...input,
+      options,
+    });
     return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
   },
 
@@ -1418,9 +1427,15 @@ export const openWaProvider: WhatsAppProvider = {
   async sendBulk(account: ProviderAccount, batchId: string | undefined, messages: Array<{ chatId: string; text: string }>) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
+    // SendBulkMessageDto items are `{ chatId, type, content: {...} }`; the flat
+    // `{ chatId, text }` item is refused with 400 by the strict DTO whitelist.
+    const items = messages.map((m) => {
+      const legacy = m as any;
+      return legacy.type && legacy.content ? legacy : { chatId: m.chatId, type: 'text', content: { text: m.text } };
+    });
     return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-bulk`, {
       ...(batchId ? { batchId } : {}),
-      messages,
+      messages: items,
       // Pace inside the batch. Cold-blasting a hundred recipients as fast as the
       // socket allows is the most reliable way to get a number restricted; the
       // gateway spaces them out when asked.
@@ -1556,10 +1571,11 @@ export const openWaProvider: WhatsAppProvider = {
   async transferChannelOwner(account: ProviderAccount, channelId: string, userId: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
+    // OpenWA's TransferChannelOwnershipDto names the field `newOwnerId`.
     await postJson(
       account,
       `/sessions/${encodeURIComponent(sessionId)}/channels/${encodeURIComponent(channelId)}/owner/transfer`,
-      { userId },
+      { newOwnerId: userId },
     );
   },
 

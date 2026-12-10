@@ -494,6 +494,27 @@ META-INF 元数据保留与上版相同的告警；根 APK 与构建产物相同
 所有消息测试使用本地 fixture，未向真实客户发送测试消息；`adb devices -l` 无设备，真机覆盖安装、原生通知直达及后台行为未实机验证。
 根 APK SHA-256：`AE2380E52E9704DF8C2D7063C6A516871BF08E29DC1550ACE9F150369ADA0DA6`。
 
+### v0.9.40（API 对照审计）
+
+65. **对照官方 API 规范逐端点审计**：把 provider 调用的约 85 个网关端点与 OpenWA `06-api-specification.md` 的路由、方法、查询参数、请求 DTO 和响应字段逐一对照。
+    发送类 DTO（text/reply/react/媒体/位置/名片/投票/贴纸/相册）、会话操作（read/typing/archive/mute/pin/delete）、群操作、状态、频道、标签、搜索、webhook（含 11 个事件名与 `X-OpenWA-Signature: sha256=` 签名）全部一致。
+    分页键集游标 `after`、`inlineMedia=false`、`contacts/profile-pictures` 每批 50 条、`chats/read` 的 `messageIds` 上限 100 也与规范一致。
+66. **批量发送条目必须用 `content` 包裹**：规范的 `SendBulkMessageDto` 条目是 `{ chatId, type, content: { text } }`，旧的扁平 `{ chatId, text }` 会被严格白名单 400 拒绝。provider 现在自动包装旧格式并透传规范格式。
+67. **频道所有权转让字段是 `newOwnerId`**：规范为 `TransferChannelOwnershipDto.newOwnerId`，旧代码发送 `{ userId }` 会 400，已改名。
+68. **`contacts/check` 的规范字段是 `exists`/`whatsappId`**：号码检查现在读取 `whatsappId` 解析 JID（可包含 @lid 或换号后的号码），不再只依赖旧的 `jid`/`wid` 字段；规范不提供姓名字段，检查结果按空名处理。
+69. **会话名上限 30 字符**：OpenWA 校验 `^[a-zA-Z0-9-]+$` 且长度 3–30，超长建会话会 400；自动命名现在截断到 30 字符以内。
+70. **投票选项钳制**：`SendPollDto` 限制 2–12 项、每项 ≤100 字符，服务端截断而不是把请求打到网关后 400。
+
+以上五处修复由「the gateway audit fixes send the documented field names」一项回归锁定：断言 send-bulk 条目包装、`newOwnerId`、投票钳制、`whatsappId` 读取和会话名长度。
+71. **同步完成的横幅 5 秒后自动收起**：同步完成后横幅一直压在聊天上方；现在完成时提示并刷新消息，横幅显示 5 秒后自动关闭，失败仍保留等待人工处理。
+72. **键盘弹出后仍显示最新消息**：安卓输入法缩小可视视口时浏览器保留旧 scrollTop，最新消息落到屏幕外；现在监听 `visualViewport` 尺寸变化，在仍跟随底部时立即重新锚定，并在 viewport meta 声明 `interactive-widget=resizes-content` 让布局随键盘收缩；上翻阅读历史时不会被拽回底部。
+73. **连续发送不再被上一条阻塞**：旧发送 guard 在整个网关往返（约 1–3 秒）期间静默吞掉下一次 Enter；每条消息有独立 Idempotency-Key，现在只拦截 700ms 内同一文本的重复提交，pending 气泡即时出现，连续消息立即排队发送。
+浏览器回归含三项新增测试（连续发送不吞 Enter、同步横幅 5 秒收起、视口缩放重新锚定）；服务端未改动。
+本版验证：99 项服务端回归、54 项浏览器回归全部通过；独立 HTTP 服务使用隔离 SQLite 和本地网关/模型，以默认 750ms 读取间隔验证鉴权、文字绕过缓存、语音转写/翻译、签名附件补齐、ZIP 下载与查看器、切换会话后的类型与译文隐藏、群资料首帧 4ms 及桌面/390px 手机交互，截图已检查，无页面脚本异常或横向溢出。
+APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 签名有效，证书 SHA-256 仍为 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；META-INF 元数据保留与上版相同的告警，根 APK 与构建产物相同，包内 12 个网页文件与 `web/dist` SHA-256 一致。
+根 APK SHA-256：`1BE42E2E5572723B1DE0954D092463BADFB40F362E5D4576CF4EAFDE6FD5B06D`。
+真机仍未连接，覆盖安装、原生通知直达及后台行为未实机验证。没有向真实客户发送测试消息。
+
 ---
 
 ## 十、测试与验证方法
