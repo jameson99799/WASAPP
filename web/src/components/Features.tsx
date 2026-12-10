@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { del, get, getApiBase, getToken, post, put } from '../api';
 import type { Account, Conversation } from '../types';
 import { formatPhone } from '../contact';
@@ -144,6 +145,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
 
   // status
   const [statuses, setStatuses] = useState<any[]>([]);
+  const [statusError, setStatusError] = useState('');
   const [statusText, setStatusText] = useState('');
   const [statusKind, setStatusKind] = useState<'image' | 'video' | 'voice'>('image');
   const statusFileRef = useRef<HTMLInputElement>(null);
@@ -258,6 +260,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
       }
     }
     if (!background) setLoading(true);
+    if (tab === 'status') setStatusError('');
     try {
       const data: FeatureData = {};
       if (tab === 'status') {
@@ -308,7 +311,10 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
       featureCache.set(key, { at: Date.now(), data });
       applyData(tab, data);
     } catch (e: any) {
-      if (requestId === loadRequestRef.current) onToast('err', e.message);
+      if (requestId === loadRequestRef.current) {
+        if (tab === 'status') setStatusError(e.message || '动态读取失败，请稍后重试');
+        else onToast('err', e.message);
+      }
     } finally {
       if (!background && requestId === loadRequestRef.current) setLoading(false);
     }
@@ -1295,6 +1301,13 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
             </div>
 
             {/* WhatsApp 式动态：我的动态 + 最近更新，点开进入全屏查看器 */}
+            {statusError && (
+              <div className="settings-card status-unavailable" role="alert">
+                <p>{statusError}</p>
+                <button className="btn btn-ghost" disabled={loading} onClick={() => void load({ force: true })}>重新读取</button>
+              </div>
+            )}
+            {loading && <p className="muted" role="status">正在读取动态…</p>}
             {myStatuses.length > 0 && (
               <button className="status-row" onClick={() => setStory({ key: 'me', items: myStatuses, index: 0 })}>
                 <Avatar name="我" size={46} src={myStatuses[myStatuses.length - 1]?.contactAvatar} />
@@ -1328,7 +1341,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 <span className="badge-soft">{typeLabel(group.items[0].kind)}</span>
               </button>
             ))}
-            {!loading && statuses.length === 0 && (
+            {!loading && !statusError && statuses.length === 0 && (
               <div className="feature-empty">
                 <p>还没有可查看的动态</p>
                 <span className="muted">发布后，联系人的动态也会显示在这里。</span>
@@ -2262,7 +2275,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
       </Sheet>
 
       {/* WhatsApp 式动态查看器：顶部进度段 + 头部信息 + 媒体/文字 + 左右点击切换 */}
-      {story && storyItem && (
+      {story && storyItem && createPortal(
         <div className="story-viewer" role="dialog" aria-modal="true">
           <div className="story-progress">
             {story.items.map((item, i) => (
@@ -2312,7 +2325,8 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
           {storyItem.caption && storyItem.kind !== 'text' && (
             <div className="story-caption">{storyItem.caption}</div>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

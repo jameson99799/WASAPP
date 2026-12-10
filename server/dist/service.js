@@ -2098,30 +2098,20 @@ export async function removeConversationLabel(conversationId, labelId) {
     await provider.removeChatLabel(pa, conv.wa_chat_id, labelId);
     return { ok: true };
 }
-/**
- * 读取 WhatsApp 动态，并把 OpenWA 的原始结构归一化成稳定 DTO：
- * kind(text/image/video/voice) + 文本 + 时间 + 联系人姓名/头像（从本地通讯录解析）。
- * OpenWA 各版本字段不一致（type/_data.body/from 等），这里做容错映射。
- */
-/**
- * 读取 WhatsApp 动态，并把 OpenWA 的原始结构归一化成稳定 DTO：
- * kind(text/image/video/voice) + 文本 + 时间 + 联系人姓名/头像（从本地通讯录解析）。
- * OpenWA 各版本字段不一致（type/_data.body/from 等），这里做容错映射。
- */
-/** 在原始对象里深度寻找“发送者”的数字 JID（from/wid/sender/author… 或嵌套 JID 字符串）。 */
-function extractStatusSender(raw, depth = 0) {
-    const pickDigits = (value) => {
+/** Keep the sender's JID type: a privacy id is not the same-digit phone number. */
+function extractStatusSender(raw, depth = 0, senderObject = false) {
+    const pickJid = (value) => {
         const s = String(value ?? '');
-        const jid = /(\d{7,20})@(?:c\.us|s\.whatsapp\.net|lid)/i.exec(s);
+        const jid = /(\d{7,20})(?::\d+)?@(c\.us|s\.whatsapp\.net|lid)/i.exec(s);
         if (jid)
-            return jid[1];
+            return `${jid[1]}@${jid[2].toLowerCase() === 's.whatsapp.net' ? 'c.us' : jid[2].toLowerCase()}`;
         const bare = s.split('@')[0].replace(/:\d+$/, '');
-        return /^\d{7,20}$/.test(bare) ? bare : '';
+        return /^\d{7,20}$/.test(bare) && !s.includes('@') ? `${bare}@c.us` : '';
     };
     if (raw == null || depth > 4)
         return '';
     if (typeof raw === 'string')
-        return pickDigits(raw);
+        return pickJid(raw);
     if (Array.isArray(raw)) {
         for (const item of raw) {
             const found = extractStatusSender(item, depth + 1);
@@ -2133,30 +2123,37 @@ function extractStatusSender(raw, depth = 0) {
     if (typeof raw === 'object') {
         const record = raw;
         for (const [key, value] of Object.entries(record)) {
-            if (/^(from|wid|sender|senderid|author|participant|chat|remotejid|wa_chat_id|id)$/i.test(key)) {
-                // id 只在形如 false_<digits>_… 时才解析出号码，避免把时间戳当号码
-                if (/^id$/i.test(key)) {
-                    const parts = String(value).split('_');
-                    const candidate = parts.length >= 2 ? parts[1] : '';
-                    if (/^\d{7,20}$/.test(candidate))
-                        return candidate;
-                    continue;
-                }
-                const found = pickDigits(value);
+            if (/^(from|wid|sender|senderid|author|participant|chat|remotejid|wa_chat_id)$/i.test(key)) {
+                const found = typeof value === 'object' ? extractStatusSender(value, depth + 1, true) : pickJid(value);
                 if (found)
                     return found;
             }
         }
-        for (const value of Object.values(record)) {
+        for (const [key, value] of Object.entries(record)) {
+            if (typeof value !== 'object' && key !== '_serialized')
+                continue;
             const found = extractStatusSender(value, depth + 1);
             if (found)
                 return found;
         }
+        // Message ids are a fallback only; explicit from/author fields preserve LIDs.
+        for (const key of ['id', '_id']) {
+            const value = record[key];
+            if (value && typeof value === 'object') {
+                const found = extractStatusSender(value, depth + 1);
+                if (found)
+                    return found;
+            }
+            else if (typeof value === 'string') {
+                const found = (senderObject ? pickJid(value) : '') || pickJid(value.includes('@') ? value : value.split('_')[1]);
+                if (found)
+                    return found;
+            }
+        }
     }
     return '';
 }
-/** 动态发送者的网关解析缓存（name/avatar），避免每次刷新都打 OpenWA。 */
-const statusSenderInfo = new Map();
+/** Fetch content once; resolve optional sender metadata locally for this account. */
 export async function getStatuses(accountId) {
     const account = accountRow(accountId);
     if (!account)
@@ -2167,7 +2164,14 @@ export async function getStatuses(accountId) {
     if (!Array.isArray(raw))
         return [];
     const db = getDb();
-    const lookup = db.prepare('SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id = ? OR wa_id LIKE ? OR lid = ?) LIMIT 1');
+    const phoneContact = db.prepare(`SELECT ct.name, ct.avatar FROM contacts ct WHERE ct.account_id = ?
+    AND ct.wa_id IN (?, ?, ?) AND COALESCE(ct.lid, '') != ?
+    AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.account_id = ct.account_id
+      AND c.contact_id = ct.id AND c.wa_chat_id = ?) LIMIT 1`);
+    const privacyContact = db.prepare(`SELECT ct.name, ct.avatar FROM contacts ct WHERE ct.account_id = ?
+    AND (ct.lid IN (?, ?) OR ct.wa_id = ? OR EXISTS (
+      SELECT 1 FROM conversations c WHERE c.account_id = ct.account_id AND c.contact_id = ct.id AND c.wa_chat_id = ?
+    )) LIMIT 1`);
     const items = raw
         .map((s) => {
         const rawId = String(s?.id ?? s?._id ?? '');
@@ -2180,95 +2184,28 @@ export async function getStatuses(accountId) {
         else if (/audio|voice|ptt/.test(type))
             kind = 'voice';
         const text = String(s?.caption ?? s?.body ?? s?.text ?? s?._data?.body ?? s?.content ?? '').trim();
-        const fromRaw = String(s?.from?._id ?? s?.from?.id ?? s?.from ?? s?.wid ?? s?.senderId ?? s?.author ?? '')
-            .split('@')[0]
-            .replace(/:\d+$/, '');
-        // OpenWA 的动态 id 形如 false_<chatId>_<msgId>：from 字段缺失时从 id 解析。
-        const fromId = fromRaw
-            ? fromRaw
-            : (() => {
-                const parts = rawId.split('_');
-                const candidate = parts.length >= 2 ? parts[1] : '';
-                return /^\d{7,20}$/.test(candidate) ? candidate : '';
-            })();
-        // 再兜底一层：深层对象里找 JID 形式的发送者（不同引擎字段名不一致）。
-        const from = fromId || extractStatusSender(s);
+        const senderJid = extractStatusSender(s);
+        const digits = senderJid.split('@')[0];
+        const privacy = /@lid$/i.test(senderJid);
+        const from = privacy ? senderJid : digits;
         const isOwn = Boolean(s?.fromMe ?? s?.self ?? s?._data?.fromMe ?? /^true_/.test(rawId));
-        const contact = from ? lookup.get(accountId, `${from}@c.us`, `${from}@%`, from) : undefined;
+        const contact = senderJid ? (privacy
+            ? privacyContact.get(accountId, digits, senderJid, senderJid, senderJid)
+            : phoneContact.get(accountId, digits, senderJid, `${digits}@s.whatsapp.net`, digits, `${digits}@lid`)) : undefined;
         return {
             id: rawId || `${from}-${s?.t ?? ''}`,
             kind,
             text,
             timestamp: toMillis(s?.t) ?? toMillis(s?.timestamp) ?? toMillis(s?._data?.t) ?? 0,
             from: from || '',
-            contactName: contact?.name || (isOwn ? '我' : from) || '联系人',
+            contactName: contact?.name || (isOwn ? '我' : digits) || '联系人',
             contactAvatar: contact?.avatar ?? null,
             isOwn,
         };
     })
         .filter((s) => s.id);
-    // 未匹配到通讯录的号码再补一次按数字的查询（wa_id 可能带lid）。
-    for (const item of items) {
-        if (item.contactName && item.contactName !== item.from)
-            continue;
-        const digits = item.from.replace(/\D/g, '');
-        if (!digits)
-            continue;
-        const row = db
-            .prepare('SELECT name, avatar FROM contacts WHERE account_id = ? AND (wa_id LIKE ? OR lid = ?) LIMIT 1')
-            .get(accountId, `${digits}@%`, digits);
-        if (row?.name)
-            item.contactName = row.name;
-        if (row?.avatar)
-            item.contactAvatar = row.avatar;
-    }
-    // 通讯录里仍然查不到的发送者：直接问网关要头像/昵称（带进程内缓存，
-    // 每个发送者最多问一次，避免每次刷新都打 OpenWA）。
-    const unresolved = Array.from(new Set(items.filter((s) => s.from && (s.contactName === s.from || !s.contactAvatar)).map((s) => s.from))).slice(0, 30);
-    if (unresolved.length > 0) {
-        const pa = toProviderAccount(account);
-        const sessionId = String(pa.config.sessionId ?? '');
-        if (sessionId) {
-            const { getProfilePictures, getContactById } = await import('./providers/openwa.js');
-            for (const digits of unresolved) {
-                const cacheKey = `${accountId}:${digits}`;
-                let cached = statusSenderInfo.get(cacheKey);
-                if (!cached) {
-                    const candidates = [`${digits}@c.us`, `${digits}@s.whatsapp.net`, `${digits}@lid`];
-                    let name = null;
-                    let avatar = null;
-                    const pics = await getProfilePictures(pa, sessionId, candidates).catch(() => ({}));
-                    for (const candidate of candidates) {
-                        if (pics[candidate]) {
-                            avatar = pics[candidate] ?? null;
-                            break;
-                        }
-                    }
-                    for (const candidate of candidates.slice(0, 2)) {
-                        if (name && avatar)
-                            break;
-                        const contact = await getContactById(pa, sessionId, candidate);
-                        const pushName = String(contact?.name || contact?.pushName || contact?.notify || '').trim();
-                        const pic = contact?.profilePicUrl ?? contact?.avatar ?? null;
-                        if (!name && pushName)
-                            name = pushName;
-                        if (!avatar && pic)
-                            avatar = String(pic);
-                    }
-                    cached = { name, avatar };
-                    statusSenderInfo.set(cacheKey, cached);
-                }
-                for (const item of items) {
-                    if (item.from !== digits)
-                        continue;
-                    if (!item.contactAvatar && cached.avatar)
-                        item.contactAvatar = cached.avatar;
-                    if ((!item.contactName || item.contactName === item.from) && cached.name)
-                        item.contactName = cached.name;
-                }
-            }
-        }
-    }
+    // Content must not wait for dozens of rate-limited sender lookups. Names and
+    // photos come from this account's directory, which sync already refreshes.
     return items;
 }
 export async function sendStatusText(accountId, text) {

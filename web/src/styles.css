@@ -2564,8 +2564,8 @@ select.input-inline { display: block; }
   flex: none;
 }
 .features-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
-.features-title h1 { font-size: 20px; font-weight: 700; color: var(--wa-text); }
-.features-account { width: 160px; flex: none; }
+.features-title h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 20px; font-weight: 700; color: var(--wa-text); }
+.features-account.input { width: 160px; min-width: 0; flex: none; }
 .features-tabs { flex: none; }
 .features-body {
   flex: 1;
@@ -2722,7 +2722,7 @@ select.input-inline { display: block; }
   .feature-grid.two { grid-template-columns: minmax(0, 1fr); }
   .features-head { padding: 6px 8px; }
   .features-body { padding: 12px; }
-  .features-account { width: 120px; }
+  .features-account.input { width: 120px; }
   .features-title h1 { font-size: 18px; }
   .features-tabs button { padding: 0 12px; font-size: 13px; }
 }

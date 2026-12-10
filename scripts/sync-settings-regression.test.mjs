@@ -40,8 +40,12 @@ const gateway = createServer(async (req, res) => {
     if (state.holdMessages) { state.holdMessages.started.resolve(); await state.holdMessages.release.promise; }
     result = { messages: url.searchParams.get('after') ? [] : (state.messages ?? [{ id: 'row-one', waMessageId: `message-${parts[3]}`, body: 'Historical text', timestamp: 1700000000 }]), total: state.messages?.length ?? 1 };
   } else if (endpoint === 'channels') { status = state.channelStatus ?? 501; result = status === 200 ? [{ id: '123@newsletter', name: 'News' }] : { message: 'Not supported by this engine' }; }
+  else if (endpoint === 'status') result = { statuses: state.statuses ?? [] };
   else if (endpoint === 'contacts') result = [];
-  else if (endpoint === 'contacts/profile-pictures') result = { pictures: {} };
+  else if (endpoint === 'contacts/profile-pictures') {
+    if (state.holdStatusPictures) { state.holdStatusPictures.started.resolve(); await state.holdStatusPictures.release.promise; }
+    result = { pictures: {} };
+  }
   else if (endpoint.endsWith('profile-picture')) result = { url: null };
   else if (endpoint.endsWith('/phone')) result = { phone: null };
   else if (endpoint.startsWith('contacts/')) result = { id: parts[5], number: /@lid$/.test(parts[5]) ? '' : parts[5].split('@')[0] };
@@ -259,4 +263,108 @@ test('old webhook deliveries stay deleted and an unresolved LID with the same di
   assert.equal(service.listConversations(account.id).length, 1);
   assert.equal(service.conversationDto(separate.conversationId).contact.waId, privacy.split('@')[0]);
   assert.ok(db.prepare('SELECT 1 FROM deleted_conversations WHERE account_id = ? AND wa_chat_id = ?').get(account.id, jid));
+});
+
+test('status content returns while optional sender picture lookup is unavailable', async () => {
+  const hold = { started: deferred(), release: deferred() };
+  const { account } = fixture({ holdStatusPictures: hold, statuses: [
+    { id: 'false_15550006222_story', from: '15550006222@c.us', type: 'text', body: 'Visible story', timestamp: 1700000000 },
+  ] });
+  let response;
+  const request = app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` }).then((res) => { response = res; return res; });
+  let deadline;
+  try {
+    await Promise.race([request, new Promise((resolve) => { deadline = setTimeout(resolve, 350); })]);
+    assert.ok(response, 'dynamic content must not wait for optional sender photo/name requests');
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.json()[0].text, 'Visible story');
+  } finally {
+    clearTimeout(deadline);
+    hold.release.resolve();
+    await request;
+  }
+});
+
+test('thirty status senders do not turn one list read into dozens of gateway profile reads', async () => {
+  const { account, state } = fixture({ statuses: Array.from({ length: 30 }, (_, i) => ({
+    id: `false_${15550006300 + i}_story`, from: `${15550006300 + i}@c.us`, type: 'text', body: `Story ${i}`, timestamp: 1700000000 + i,
+  })) });
+  const res = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().length, 30);
+  assert.deepEqual(state.calls.map((c) => c.endpoint), ['status'], 'listing stories must not trigger sender-by-sender metadata reads');
+});
+
+test('status sender names and photos still use the directory for the selected account', async () => {
+  const statuses = [{ id: 'false_15550006444_story', from: '15550006444@c.us', type: 'image', caption: 'Photo caption', timestamp: 1700000000 }];
+  const first = fixture({ statuses }).account;
+  const second = fixture({ statuses }).account;
+  for (const [account, name, avatar] of [[first, 'First account contact', 'https://example.com/first.jpg'], [second, 'Second account contact', 'https://example.com/second.jpg']]) {
+    const conv = service.ensureConversation(account.id, '15550006444@c.us', name);
+    db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(avatar, conv.contact_id);
+    const res = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json()[0].contactName, name);
+    assert.equal(res.json()[0].contactAvatar, avatar);
+    assert.equal(res.json()[0].kind, 'image');
+    assert.equal(res.json()[0].text, 'Photo caption');
+  }
+});
+
+test('an unresolved status LID never inherits the same-digit phone contact name or photo', async () => {
+  const { account } = fixture({ statuses: [
+    { id: 'false_15550006777_story', from: '15550006777@lid', type: 'text', body: 'Privacy sender story', timestamp: 1700000000 },
+  ] });
+  const phone = service.ensureConversation(account.id, '15550006777@c.us', 'Different phone identity');
+  db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run('https://example.com/phone.jpg', phone.contact_id);
+  const res = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json()[0].from, '15550006777@lid');
+  assert.notEqual(res.json()[0].contactName, 'Different phone identity');
+  assert.equal(res.json()[0].contactAvatar, null);
+});
+
+test('a status LID resolves local metadata only through its recorded mapping', async () => {
+  const { account } = fixture({ statuses: [
+    { id: 'false_status@broadcast_story', from: '123456789012345@lid', type: 'text', body: 'Mapped story', timestamp: 1700000000 },
+  ] });
+  const mapped = service.ensureConversation(account.id, '15550006888@c.us', 'Mapped sender');
+  db.prepare('UPDATE contacts SET lid = ? WHERE id = ?').run('123456789012345', mapped.contact_id);
+  const res = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json()[0].contactName, 'Mapped sender');
+});
+
+test('a phone status never inherits metadata from a same-digit unresolved privacy conversation', async () => {
+  const { account } = fixture({ statuses: [
+    { id: 'false_15550006999_story', from: '15550006999@c.us', type: 'text', body: 'Phone story', timestamp: 1700000000 },
+  ] });
+  const privacy = service.ensureConversation(account.id, '15550006999@lid', 'Other privacy identity');
+  db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run('https://example.com/privacy.jpg', privacy.contact_id);
+  const res = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` });
+  assert.equal(res.statusCode, 200);
+  assert.notEqual(res.json()[0].contactName, 'Other privacy identity');
+  assert.equal(res.json()[0].contactAvatar, null);
+});
+
+test('status sender payload variants keep their identity without treating body text as a sender', async () => {
+  const { account, state } = fixture();
+  const saved = service.ensureConversation(account.id, '15550007070@c.us', 'Saved sender');
+  db.prepare('UPDATE contacts SET lid = ? WHERE id = ?').run('123456789012346', saved.contact_id);
+  const cases = [
+    { sender: { from: { id: '15550007070' } }, want: '15550007070', name: 'Saved sender' },
+    { sender: { from: { _id: '15550007070' } }, want: '15550007070', name: 'Saved sender' },
+    { sender: { from: { _serialized: '15550007070:2@s.whatsapp.net' } }, want: '15550007070', name: 'Saved sender' },
+    { sender: { from: 'status@broadcast', author: '123456789012346@lid' }, want: '123456789012346@lid', name: 'Saved sender' },
+    { sender: { id: 'false_15550007070_encoded' }, want: '15550007070', name: 'Saved sender' },
+    { sender: { _data: { from: '123456789012346@lid' } }, want: '123456789012346@lid', name: 'Saved sender' },
+    { sender: {}, want: '', name: '联系人' },
+  ];
+  for (const { sender, want, name } of cases) {
+    state.statuses = [{ id: 'fixture-story', type: 'text', body: 'Mention 15550007070@c.us in content', timestamp: 1700000000, ...sender }];
+    const res = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}` });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json()[0].from, want, JSON.stringify(sender));
+    assert.equal(res.json()[0].contactName, name, JSON.stringify(sender));
+  }
 });

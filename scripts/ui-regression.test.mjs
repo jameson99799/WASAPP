@@ -92,11 +92,17 @@ const server = createServer(async (req, res) => {
       translateHotkey: 'F4', hotkeyRepeatSeconds: 5, timeColor: '#667781', chatSyncLimit: 500,
       accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1', ...state.settings };
     }
-    else if (endpoint === '/version') result = { version: '0.9.37', apkUrl: '' };
+    else if (endpoint === '/version') result = { version: '0.9.38', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
     else if (endpoint.endsWith('/connect')) result = { status: 'qr', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
     else if (endpoint.endsWith('/qr')) { state.qrPolls++; result = { status: 'disconnected' }; }
-    else if (endpoint === '/status') result = [];
+    else if (endpoint === '/status') {
+      const accountId = url.searchParams.get('accountId');
+      if (state.statusErrors?.[accountId]) {
+        status = 429;
+        result = { code: 'GATEWAY_RATE_LIMITED', error: state.statusErrors[accountId] };
+      } else result = state.statusLists?.[accountId] ?? [];
+    }
     else if (endpoint === '/channels') {
       const channelList = state.channelLists?.[url.searchParams.get('accountId')];
       if (channelList) result = channelList;
@@ -804,4 +810,61 @@ test('channel capability feedback stays with its account and a manual retry can 
   await page.waitForFunction(() => document.querySelector('.features-body')?.textContent.includes('Account A recovered'));
   assert.equal(await page.$('.channel-unavailable'), null);
   assert.doesNotMatch(await page.$eval('.features-body', (el) => el.textContent), /Account B news/);
+});
+
+test('failed status reads show a persistent retry action instead of claiming there are no stories', async (t) => {
+  const page = await pageFor(t);
+  scenario.statusErrors = { 'account-a': 'WhatsApp 网关限流，请稍后重试' };
+  await rail(page, 4);
+  await page.waitForSelector('.status-unavailable');
+  assert.match(await page.$eval('.status-unavailable', (el) => el.textContent), /网关限流/);
+  assert.doesNotMatch(await page.$eval('.features-body', (el) => el.textContent), /还没有可查看的动态/);
+  scenario.statusErrors = {};
+  scenario.statusLists = { 'account-a': [{ id: 'recovered-story', kind: 'text', text: 'Recovered content', timestamp: Date.now(), from: '15550006555', contactName: 'Recovered sender', contactAvatar: null, isOwn: false }] };
+  await clickText(page, '.status-unavailable button', '重新读取');
+  await page.waitForSelector('.status-row');
+  assert.match(await page.$eval('.status-row', (el) => el.textContent), /Recovered sender/);
+  assert.equal(await page.$('.status-unavailable'), null);
+});
+
+test('mobile status content opens its viewer and stays isolated when switching accounts', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  scenario.statusLists = {
+    'account-a': [{ id: 'story-a', kind: 'text', text: 'Account A story content', timestamp: Date.now(), from: '15550006666', contactName: 'Sender A', contactAvatar: null, isOwn: false }],
+    'account-b': [{ id: 'story-b', kind: 'text', text: 'Account B story content', timestamp: Date.now(), from: '15550006666', contactName: 'Sender B', contactAvatar: null, isOwn: false }],
+  };
+  await clickText(page, '.bottom-nav button', '功能');
+  await page.waitForSelector('.status-row');
+  assert.match(await page.$eval('.status-row', (el) => el.textContent), /Sender A/);
+  await page.click('.status-row');
+  await page.waitForSelector('.story-viewer');
+  assert.match(await page.$eval('.story-viewer', (el) => el.textContent), /Account A story content/);
+  await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('.story-viewer')).opacity) === 1);
+  assert.equal(await page.evaluate(() => !!document.elementFromPoint(innerWidth / 2, innerHeight - 15)?.closest('.story-viewer')), true,
+    'the full-screen viewer must cover the mobile bottom navigation');
+  await page.click('.story-close');
+  await page.select('.features-account', 'account-b');
+  await page.waitForFunction(() => document.querySelector('.status-row')?.textContent.includes('Sender B'));
+  assert.doesNotMatch(await page.$eval('.features-body', (el) => el.textContent), /Sender A/);
+});
+
+test('status account selection and refresh stay visible with long account remarks on mobile', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  await clickText(page, '.bottom-nav button', '功能');
+  await page.waitForSelector('.features-account');
+  for (const width of [390, 320]) {
+    await page.setViewport({ width, height: 780, isMobile: true, hasTouch: true });
+    scenario.accounts[0].name = 'Long account remark '.repeat(5);
+    for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'account.updated', account: scenario.accounts[0] }));
+    await page.waitForFunction(() => document.querySelector('.features-account')?.selectedOptions[0].textContent.includes('Long account'));
+    const controls = await page.evaluate(() => ['.features-account', '.features-head [aria-label="刷新"]'].map((selector) => {
+      const el = document.querySelector(selector);
+      const rect = el.getBoundingClientRect();
+      return { selector, visible: rect.left >= 0 && rect.right <= innerWidth && rect.width > 0 &&
+        el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)) };
+    }));
+    assert.ok(controls.every((control) => control.visible), `account controls must fit ${width}px: ${JSON.stringify(controls)}`);
+  }
 });
