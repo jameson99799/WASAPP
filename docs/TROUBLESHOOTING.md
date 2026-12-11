@@ -539,6 +539,7 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 77. **悬浮横幅渠道硬重置**（0.9.44）：用户反馈 0.9.42/0.9.43 后通知文字正常但悬浮横幅（heads-up）仍不弹。Android 渠道级别一经创建无法程序更改，且部分机型对旧渠道的处理不可预期，因此把消息渠道整体换成全新 ID `wa-messages-v2`（IMPORTANCE_HIGH + 震动），WebView 与原生服务两侧同步；旧 `wa-messages` 渠道在服务启动时删除。
     仍不弹时的排查顺序（手机系统设置）：① 通知 → WA 客服台 → 类别「新消息」→ 确认「悬浮通知/横幅」开关已开（多数国产 ROM 对侧载应用默认关闭，微信靠系统白名单）；② 勿扰模式未开启；③ 锁屏时只显示通知栏卡片属正常。App 内在「设置 → 通知」重新授权后渠道会以新 ID 重建。
     验证：99 项服务端 + 54 项浏览器回归通过；冒烟通过（0.9.44）；APK 0.9.44 / code 93，v1/v2 签名与原证书一致，包内 12 个网页哈希匹配；根 APK SHA-256：`A6D6754B51FBC1A547378EC3F588148371F58A5CD58E756301FE0EF9A338710E`。悬浮横幅最终表现依赖 ROM 的悬浮通知开关，需真机确认。
+    **2026-12-11 真机确认：文字与悬浮横幅均正常弹出。** 完整实现地图、运行时交接规则与「以后不能修改的红线」见本文档第十二章。
 
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
@@ -613,3 +614,55 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 10. **列表的数据来源要写清楚**（会话 ≠ 通讯录），空态提示给出下一步操作。
 11. **移动端弹层（Sheet/面板）的操作条吸底，关面板时自动提交未保存的选择**（手机上按钮容易被挡）。
 12. **不加运行时依赖**：优先 Node 内置/前端 bundle 内实现（zlib、node:sqlite 等），服务器部署保持 `git pull + restart` 即可。
+
+---
+
+## 十二、后台离线通知（划掉后台/重启后收消息弹通知）：实现地图与红线
+
+> 0.9.41–0.9.44 实现，2026-12-11 真机确认生效：划掉后台后收消息弹原生悬浮通知、点击直达会话、手机重启自动恢复。
+> 关联踩坑条目：74（首次实现）、75（悬浮渠道被压 + "null" 正文）、77（渠道硬重置）。
+
+### 12.1 实现地图（这个功能由哪些部分组成）
+
+**服务端**（无改动也可运行，但这两处是通知链路的基础）：
+- `server/src/index.ts` 的 `GET /ws`：WebSocket 实时通道；鉴权优先单次票据，**保留 `?token=` 直连回退**（原生服务靠它）。
+- `server/src/ws.ts`：服务器每 30s 发心跳 ping，客户端必须回 pong，否则约 60s 内被断开（okhttp 自动回 pong）。
+
+**安卓原生**（`web/android/app/src/main/java/com/wacrm/app/`）：
+- `KeepAliveService.java`：前台服务（`foregroundServiceType="dataSync"`）+ PARTIAL_WAKE_LOCK（6h 上限）+ **自有的 okhttp WebSocket**（重连退避 2s→60s，连不上不放弃）+ 原生通知（渠道 `wa-messages-v2`，IMPORTANCE_HIGH）+ 点击 PendingIntent 直达会话。
+- `KeepAlivePlugin.java`：JS↔原生桥。`start({serverUrl, token})` 把凭据写进 SharedPreferences（`wa-keepalive`）并启动服务；`takePendingOpen()` 把通知点击携带的会话 id 交给 WebView。
+- `MainActivity.java`：生命周期交接点——onCreate/onDestroy 维护 `webAlive` 标志，onNewIntent 捕获通知点击。
+- `BootReceiver.java`：开机自启（有登录态才拉起服务）。
+- `AndroidManifest.xml`：`RECEIVE_BOOT_COMPLETED` 权限、receiver 声明、前台服务声明。
+- `app/build.gradle`：`com.squareup.okhttp3:okhttp:4.12.0` 依赖。
+
+**WebView 侧**：
+- `App.tsx`：登录后 `setKeepAlive(true)` 传入 serverUrl/token；页面隐藏时 `notifyNative()` 弹通知（渠道 wa-messages-v2）；冷启动与回前台时 `takePendingOpen()` 直达会话；LocalNotifications 点击监听。
+- `Settings.tsx`：`POST_NOTIFICATIONS` 运行时授权 + 测试通知（同渠道）。
+
+### 12.2 运行时交接规则（绝对不能破坏）
+
+1. **webAlive=true（App 活着）→ 服务断开自己的 WS，通知归 WebView**（页面隐藏时弹）；
+   **webAlive=false（划掉后台/进程被杀重建/开机）→ 服务用自己的 WS 重连，直接发原生通知**。
+   两边必须互斥，否则同一条消息弹两份；交接点只在 MainActivity 的生命周期里。
+2. 服务重连用 `?token=` 直连；令牌过期导致重连失败时打开一次 App 即自动换新凭据。
+3. 防重放：连接时间戳 + 最近 64 条消息 id 去重；只处理 `message.new` 且 direction≠out。
+4. 同一会话的新消息覆盖同一条通知（通知 id 按会话哈希稳定），不同会话各自成条。
+
+### 12.3 红线（以后不能修改的地方）
+
+1. **通知渠道 ID `wa-messages-v2` 与 IMPORTANCE_HIGH 不可改**：Android 渠道级别一经创建程序无法更改——0.9.41 曾用旧 ID 以低优先级建过渠道，导致悬浮横幅全灭（条目 75/77）。将来若必须再换 ID，必须同时保留「删除旧渠道」逻辑，且用户自定义的渠道设置会丢。
+2. **org.json 读取 JSON 字段必须 `instanceof String` 判断**：`optString` 会把 JSON null 读成字面量 "null"（真机教训：通知正文显示 "null"，条目 75②）。translation/text/senderName 等可空字段一律用 `strOrNull`。
+3. **`webAlive` 交接只能在 MainActivity 生命周期翻转**：不要改成「服务常连」（双通知）或「WebView 常连」（划掉后台即失效）。
+4. **服务必须保持前台（dataSync）+ START_STICKY**：去掉任意一个，划掉后台/手机重启后通知链路就断。
+5. **凭据必须存 SharedPreferences，且 JS 每次登录/启动都重新传**：服务被系统重建时靠它重连；不要改成内存传递。
+6. **okhttp 依赖不可移除**（app/build.gradle）；升级版本时保留 `pingInterval(25s)`——服务器 30s 心跳，客户端必须回 pong。
+7. **`POST_NOTIFICATIONS` 运行时授权不可省**（Android 13+ 没有它一条通知都不显示）。
+8. **`/ws` 的 `?token=` 回退路径不可删除**：票据是一次性的，原生服务无法复用 WebView 的票据。
+9. **ROM 侧依赖用户开启**（文档只能提醒）：自启动、电池不受限、通知权限、系统通知类别里的「悬浮通知/横幅」开关——换设备/换手机都要重新检查一遍。
+10. **okhttp 的 WebSocket 在进程被杀后依赖系统重建服务**：个别 ROM 划掉后台后不重建 START_STICKY 服务，此时只能靠「自启动」权限兜底；若某 ROM 仍不弹，那是 ROM 行为，不要再往代码里加补丁。
+
+### 12.4 验证方式（无真机时）
+
+- 编译级：Java 编译 + Gradle 离线构建 + 全套回归（服务端/浏览器/HTTP 冒烟）+ APK 签名与包内网页哈希校验。
+- 真机清单：① App 活着收消息（页面隐藏）弹通知；② 划掉后台收消息 1~3 秒弹通知、点击直达；③ 手机重启后不打开 App 收消息仍弹；④ 通知正文为消息内容（非 "null"、非占位符堆栈）；⑤ 悬浮横幅在亮屏时弹出。
