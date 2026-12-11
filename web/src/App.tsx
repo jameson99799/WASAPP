@@ -88,13 +88,18 @@ export default function App() {
 
   /**
    * Staff self-binding: after the staff member creates their WhatsApp account,
-   * the workspace must follow it immediately (localStorage + state).
+   * the workspace must follow it immediately (localStorage + state). Passing
+   * an empty id unbinds (staff-side "delete"): the workspace empties out.
    */
   const bindStaffAccount = useCallback((accountId: string) => {
     const next = String(accountId ?? '');
-    if (!next) return;
-    localStorage.setItem('wa_staff_account', next);
-    localStorage.setItem('wa_active_account', next);
+    if (next) {
+      localStorage.setItem('wa_staff_account', next);
+      localStorage.setItem('wa_active_account', next);
+    } else {
+      localStorage.removeItem('wa_staff_account');
+      localStorage.removeItem('wa_active_account');
+    }
     accountRef.current = next;
     setActiveAccount(next);
     openRequestRef.current++;
@@ -253,7 +258,8 @@ export default function App() {
    */
   const selectAccount = useCallback((id: string) => {
     // Staff workspaces are pinned to their bound account; there is nothing to
-    // switch (the server also refuses foreign account ids).
+    // switch (the server also refuses foreign account ids). An empty staff
+    // binding (after "解除绑定") lets the admin-style fallback run again.
     if (currentStaffAccountId()) return;
     const next = String(id ?? '');    accountRef.current = next;
     if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);

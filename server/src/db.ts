@@ -242,6 +242,9 @@ function migrate(db: DatabaseSync): void {
   // auth_sessions predates the revoked flag; older installs get the column here.
   add('auth_sessions', 'revoked', 'INTEGER NOT NULL DEFAULT 0');
   add('auth_sessions', 'staff_user_id', 'TEXT');
+  // Archived accounts (admin "backup"): data stays until the backup is purged.
+  add('accounts', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+  add('accounts', 'archived_at', 'INTEGER');
 
   // One-time repair: OpenWA/Baileys mislabels some documents (PDF, zip…) as
   // voice notes. The giveaway is a document placeholder on an audio-typed row.

@@ -538,6 +538,16 @@ export const openWaProvider: WhatsAppProvider = {
 
   async connect(account: ProviderAccount): Promise<ConnectResult> {
     let sessionId = String(account.config.sessionId ?? '');
+    if (sessionId) {
+      // A session that was logged out (unlink device) no longer exists on the
+      // gateway: its DELETE removed the credentials. Recreate it under the
+      // same account name so scanning the QR again merges straight back into
+      // this CRM account (all local chats/messages are untouched).
+      const probe = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'fast');
+      if (probe.res.status === 404) {
+        sessionId = '';
+      }
+    }
     if (!sessionId) {
       // A 409 here means the name is taken (another account, or a leftover
       // session on the gateway). Retry with a fresh suffix instead of failing

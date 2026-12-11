@@ -583,6 +583,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**未绑定员工 ≠ 未认证**——`authOf` 对无 token 的直连调用（生产被全局守卫拦）回落为 admin，是测试直连注册路由的前提；绝不能回落成 staff（会把所有 admin-only 测试变 403，audit-regression 因此全红过一次）。`staff_users.account_id` 用空串表示未绑定（列有 NOT NULL 旧库约束，SQLite 不能改列），所有读取侧 `row.account_id || null` 归一。
     验证：121 项服务端回归（新增：默认配置缺失 400、管理员简化创建自动填充、员工设置脱敏、未绑定员工登录→自绑→同 token 立即生效、二次绑定 403、更换绑定撤销会话）+ 72 项浏览器回归（网关默认配置卡读取密钥、简化表单仅一个输入、未绑定员工自助绑定并写入 localStorage）全部通过；APK 0.9.53 / code 102。
 
+86. **账号备份（归档）与员工归属语义**（0.9.54）：
+    - **删除 = 归档**：`accounts` 加 `archived/archived_at` 列；`DELETE /api/accounts/:id` 改为 `archiveAccount()`——数据一行不删，账号从所有工作区列表消失，自动退出网关设备（`logoutAccount(bestEffort)`），绑定该账号的员工自动变未绑定；`ingest()` 开头丢弃归档账号的 webhook（迟到消息不能复活任何东西）。`POST /api/accounts/:id/restore` 一键恢复（重新扫码即用）。`GET /api/archive`（列表：会话数/消息数）、`GET /api/archive/:id/conversations`、`DELETE /api/archive/:id`（**彻底清除**：连聊天行、该账号的 `media-cache` 文件一起删）。媒体本来就有本地缓存（`data/media-cache/<messageId>.bin/.json`），归档后照常可看——只有"清除备份"才连带清掉。
+    - **员工归属**：员工改备注 `PATCH /api/accounts/:id` 允许 staff 只改 name（只限自己绑定账号）；员工"删除"= `DELETE /api/my-binding` 只清 `staff_users.account_id`（**账号与聊天保留在管理员处**），之后可重新创建绑定。
+    - **重扫自动合并**：`openwa.connect` 先探测会话——网关 404（设备已解绑）时自动重建同名会话再走扫码，CRM 本地全部聊天/消息不动，重新登录就是同一个账号继续用。
+    - 红线：**不要恢复硬删语义**；`message-pipeline` 的"删除账号"竞态测试已改断言归档语义（会话保留、详情可读）。归档账号的 `getConversationDetails` 必须保持可用（备份查看依赖它）。
+    验证：129 项服务端回归（新增 `archive-regression` 8 项：归档/恢复/清除/媒体缓存存活/ingest 丢弃/员工解绑保留账号/员工改名/重扫重建会话）+ 72 项浏览器回归全部通过；APK 0.9.54 / code 103。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

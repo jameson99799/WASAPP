@@ -347,8 +347,21 @@ for (const deleted of ['conversation', 'account']) {
       const f = fixture({ [stage]: hold, groupName: 'Late group metadata', participants: [{ id: '15554443334@c.us', name: 'Late member' }] }, true);
       await service.getConversationDetails(f.conv.id);
       await hold.started.promise;
-      if (deleted === 'account') service.deleteAccount(f.account.id);
-      else await service.deleteConversationChat(f.conv.id, { localOnly: true });
+      if (deleted === 'account') {
+        // Archiving keeps the whole backup: the conversation and its group
+        // details survive; no gateway reads may be scheduled afterwards.
+        service.archiveAccount(f.account.id);
+        hold.release.resolve();
+        groups.splice(groups.indexOf(f), 1);
+        const contactsAfterDelete = db.prepare('SELECT * FROM contacts WHERE account_id = ? ORDER BY id').all(f.account.id);
+        const requestsAfterDelete = f.state.requests.length;
+        // Archived accounts keep their details readable for the backup view.
+        assert.equal(Number(db.prepare('SELECT archived FROM accounts WHERE id = ?').get(f.account.id).archived), 1);
+        assert.ok(db.prepare('SELECT id FROM conversations WHERE id = ?').get(f.conv.id), 'the backup keeps the conversation');
+        assert.deepEqual(db.prepare('SELECT * FROM contacts WHERE account_id = ? ORDER BY id').all(f.account.id), contactsAfterDelete);
+        return;
+      }
+      await service.deleteConversationChat(f.conv.id, { localOnly: true });
       groups.splice(groups.indexOf(f), 1);
       const contactsAfterDelete = db.prepare('SELECT * FROM contacts WHERE account_id = ? ORDER BY id').all(f.account.id);
       const requestsAfterDelete = f.state.requests.length;

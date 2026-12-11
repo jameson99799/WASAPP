@@ -54,7 +54,7 @@ export function maskConfig(provider, config) {
     };
 }
 export function listAccounts() {
-    const rows = getDb().prepare('SELECT * FROM accounts ORDER BY created_at ASC').all();
+    const rows = getDb().prepare('SELECT * FROM accounts WHERE COALESCE(archived, 0) = 0 ORDER BY created_at ASC').all();
     return rows.map((row) => {
         const pa = toProviderAccount(row);
         return {
@@ -85,11 +85,56 @@ export function updateAccountConfig(id, config, status) {
         .run(JSON.stringify(merged), status ?? null, id);
     return accountRow(id);
 }
-export function deleteAccount(id) {
+/**
+ * Archiving replaces deletion: the admin keeps the whole chat history
+ * (messages, conversations, contacts, media cache) and can re-read it from
+ * Settings → 备份, restore the account, or purge the backup explicitly.
+ * The gateway session is logged out so an archived account stops receiving.
+ */
+export function archiveAccount(id) {
     const db = getDb();
+    const row = accountRow(id);
+    if (!row)
+        throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
+    if (Number(row.archived) === 1)
+        return;
+    db.prepare('UPDATE accounts SET archived = 1, archived_at = ?, status = ? WHERE id = ?').run(Date.now(), 'archived', id);
+    // An archived account must not keep a live WhatsApp device or receive
+    // webhooks; ingest() also guards on the archived flag.
+    void logoutAccount(id, true);
+    // The account leaves the workspace: any staff bound to it becomes unbound
+    // (their data view empties) instead of keeping a dead scope.
+    getDb().prepare("UPDATE staff_users SET account_id = '' WHERE account_id = ?").run(id);
+}
+/** Brings an archived account back (reconnect by scanning the QR again). */
+export function restoreAccount(id) {
+    const row = getDb().prepare('SELECT * FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id);
+    if (!row)
+        throw Object.assign(new Error('归档账号不存在'), { code: 'NOT_FOUND' });
+    getDb().prepare("UPDATE accounts SET archived = 0, archived_at = NULL, status = 'disconnected' WHERE id = ?").run(id);
+}
+export function listArchivedAccounts() {
+    const db = getDb();
+    const rows = db.prepare('SELECT id, name, provider, status, archived_at FROM accounts WHERE COALESCE(archived, 0) = 1 ORDER BY archived_at DESC').all();
+    return rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        provider: row.provider,
+        archivedAt: row.archived_at,
+        conversations: Number(db.prepare('SELECT COUNT(*) AS n FROM conversations WHERE account_id = ?').get(row.id).n),
+        messages: Number(db.prepare('SELECT COUNT(*) AS n FROM messages WHERE account_id = ?').get(row.id).n),
+    }));
+}
+/** Hard-purge of one archived account: chat rows go away for good. */
+export function purgeArchivedAccount(id) {
+    const db = getDb();
+    const row = db.prepare('SELECT * FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id);
+    if (!row)
+        throw Object.assign(new Error('归档账号不存在'), { code: 'NOT_FOUND' });
+    // Media cache files are keyed by message id: drop this account's files too,
+    // so a purged backup really frees everything.
+    const messageIds = db.prepare('SELECT id FROM messages WHERE account_id = ?').all(id).map((m) => m.id.replace(/[^A-Za-z0-9_-]/g, '_'));
     const conversations = db.prepare('SELECT id FROM conversations WHERE account_id = ?').all(id);
-    // messages carries account_id directly — one DELETE, and the whole teardown
-    // must be atomic so a mid-way failure can't leave half-deleted data.
     db.exec('BEGIN');
     try {
         db.prepare('DELETE FROM messages WHERE account_id = ?').run(id);
@@ -100,6 +145,7 @@ export function deleteAccount(id) {
         db.prepare('DELETE FROM conversations WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM contacts WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+        db.prepare("UPDATE staff_users SET account_id = '' WHERE account_id = ?").run(id);
         db.exec('COMMIT');
     }
     catch (e) {
@@ -115,6 +161,18 @@ export function deleteAccount(id) {
         cancelDeletedSync(conv.id);
         forgetGroupDetails(id, conv.id);
     }
+    const cacheDir = path.join(config.dataDir, 'media-cache');
+    for (const key of messageIds) {
+        for (const ext of ['bin', 'json']) {
+            try {
+                unlinkSync(path.join(cacheDir, `${key}.${ext}`));
+            }
+            catch {
+                /* file may not exist */
+            }
+        }
+    }
+    return { conversations: conversations.length, messages: messageIds.length };
 }
 /**
  * OpenWA 网关的管理密钥（data/.api-key）。网关首次启动时生成一次并长期有效，
@@ -630,6 +688,11 @@ function normalizedEventType(event) {
 }
 export function ingest(accountId, event, opts = {}) {
     const db = getDb();
+    // An archived (backed-up) account has no live device: webhooks that still
+    // arrive for its gateway session must not resurrect it into any list.
+    const archived = db.prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(accountId);
+    if (archived?.a === 1)
+        return null;
     const chatId = event.isGroup ? event.waChatId : canonicalChatId(accountId, event.waChatId);
     const rawAt = event.timestamp && event.timestamp > 0 ? event.timestamp : Date.now();
     // WhatsApp/OpenWA timestamps can be seconds; normalize to milliseconds.

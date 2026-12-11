@@ -2726,3 +2726,10 @@ select.input-inline { display: block; }
   .features-title h1 { font-size: 18px; }
   .features-tabs button { padding: 0 12px; font-size: 13px; }
 }
+
+/* Settings → 备份：归档账号的会话与消息查看 */
+.backup-conv-list { display: grid; gap: 8px; margin-top: 10px; }
+.backup-conv { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; border: 1px solid var(--wa-border, #d9e0e5); border-radius: 10px; }
+.backup-conv-name { font-weight: 600; }
+.backup-msgs { width: 100%; display: grid; gap: 6px; padding: 8px; background: rgba(0, 0, 0, 0.03); border-radius: 8px; }
+.backup-msg { display: flex; gap: 8px; align-items: baseline; word-break: break-word; }

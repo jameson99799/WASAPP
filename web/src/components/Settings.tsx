@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { del, get, getApiBase, patch, post, put } from '../api';
-import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
+import { del, get, getApiBase, patch, post, put } from '../api';import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
 import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
 import {
-  Avatar, Field, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
+  Avatar, Field, IconBook, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
 } from './ui';
 
@@ -47,7 +46,133 @@ function statusLabel(status: string): string {
   return status || '未知';
 }
 
-type StaffRow = { id: string; label: string; loginKey: string; accountId: string; accountName: string; createdAt: number };
+type StaffRow = { id: string; label: string; loginKey: string; accountId: string | null; accountName: string; createdAt: number };
+
+
+interface ArchiveRow { id: string; name: string; provider: string; archivedAt: number | null; conversations: number; messages: number }
+interface ArchivedConversation { id: string; contact: { name?: string; waId?: string; avatar?: string | null }; isGroup?: boolean; lastMessage?: { text?: string; translation?: string | null } | null }
+
+function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', text: string) => void; onRefresh: () => Promise<void> }) {
+  const [rows, setRows] = useState<ArchiveRow[]>([]);
+  const [openId, setOpenId] = useState('');
+  const [convs, setConvs] = useState<ArchivedConversation[]>([]);
+  const [openConv, setOpenConv] = useState('');
+  const [msgs, setMsgs] = useState<{ id: string; direction: string; text: string; translation: string | null; type: string }[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    try {
+      setRows(await get<ArchiveRow[]>('/archive'));
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取备份失败');
+    }
+  };
+  useEffect(() => { void load(); }, []);
+
+  async function toggleConvs(id: string) {
+    if (openId === id) { setOpenId(''); setConvs([]); return; }
+    try {
+      setConvs(await get<ArchivedConversation[]>(`/archive/${id}/conversations`));
+      setOpenId(id);
+      setOpenConv('');
+      setMsgs([]);
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取归档会话失败');
+    }
+  }
+
+  async function toggleMsgs(convId: string) {
+    if (openConv === convId) { setOpenConv(''); setMsgs([]); return; }
+    try {
+      setMsgs(await get(`/conversations/${convId}/messages?limit=100`));
+      setOpenConv(convId);
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取聊天记录失败');
+    }
+  }
+
+  async function restore(row: ArchiveRow) {
+    setBusy(true);
+    try {
+      await post(`/accounts/${row.id}/restore`);
+      onToast('ok', '已恢复账号，去「连接」重新扫码登录即可继续使用');
+      await load();
+      await onRefresh();
+    } catch (e: any) {
+      onToast('err', e.message ?? '恢复失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function purge(row: ArchiveRow) {
+    if (!window.confirm(`彻底清除「${row.name}」的备份？将永久删除 ${row.conversations} 个会话、${row.messages} 条消息和已缓存的文件，无法恢复。`)) return;
+    setBusy(true);
+    try {
+      await del(`/archive/${row.id}`);
+      onToast('ok', '备份已彻底清除');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message ?? '清除失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="section-head">
+        <h4>已归档账号备份</h4>
+      </div>
+      <p className="field-hint">
+        删除账号只是归档：全部聊天记录和已缓存文件都保留在这里，随时查看；员工删除的只是自己的访问入口，不影响这里的备份。
+        点「恢复」可以让账号回到工作区（重新扫码登录）。「清除备份」才是彻底删除。
+      </p>
+      {rows.length === 0 && <p className="muted">暂无归档备份</p>}
+      {rows.map((row) => (
+        <div key={row.id} className="settings-card">
+          <div className="card-head">
+            <div className="card-title">
+              <strong>{row.name}</strong>
+              <span className="badge-soft">{row.conversations} 会话 · {row.messages} 条消息</span>
+            </div>
+            <div className="card-actions">
+              <button className="btn-mini" onClick={() => void toggleConvs(row.id)}>{openId === row.id ? '收起记录' : '查看记录'}</button>
+              <button className="btn-mini" disabled={busy} onClick={() => void restore(row)}>恢复账号</button>
+              <button className="btn-mini danger" disabled={busy} onClick={() => void purge(row)}>清除备份</button>
+            </div>
+          </div>
+          {openId === row.id && (
+            <div className="backup-conv-list">
+              {convs.length === 0 && <p className="muted">没有会话</p>}
+              {convs.map((c) => (
+                <div key={c.id} className="backup-conv">
+                  <button className="btn-mini" onClick={() => void toggleMsgs(c.id)}>{openConv === c.id ? '收起' : '聊天记录'}</button>
+                  <span className="backup-conv-name">{c.contact?.name || c.contact?.waId || c.id}{c.isGroup ? '（群）' : ''}</span>
+                  <span className="muted small">{(c.lastMessage?.translation || c.lastMessage?.text || '').slice(0, 40)}</span>
+                  {openConv === c.id && (
+                    <div className="backup-msgs">
+                      {msgs.map((m) => (
+                        <div key={m.id} className="backup-msg">
+                          <span className="badge-soft">{m.direction === 'out' ? '我' : '客户'}</span>
+                          <span>{m.type === 'revoked' ? '[已撤回]' : (m.translation || m.text || `[${m.type}]`)}</span>
+                          {m.type !== 'text' && m.type !== 'revoked' && (
+                            <a href={`${getApiBase()}/api/messages/${m.id}/media?token=${encodeURIComponent(localStorage.getItem('wa_token') ?? '')}`} target="_blank" rel="noreferrer" className="muted small">查看文件</a>
+                          )}
+                        </div>
+                      ))}
+                      {msgs.length === 0 && <p className="muted">没有消息</p>}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
 
 interface StaffForm { id: string; label: string; loginKey: string; accountId: string }
 
@@ -72,7 +197,7 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   }
   function openEdit(row: StaffRow) {
     setError('');
-    setForm({ id: row.id, label: row.label, loginKey: row.loginKey, accountId: row.accountId });
+    setForm({ id: row.id, label: row.label, loginKey: row.loginKey, accountId: row.accountId ?? '' });
   }
 
   async function save() {
@@ -163,7 +288,7 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
 
 export function Settings({ accounts, aiConfigs, settings, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
-  const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs' | 'staff'>(isStaff ? 'accounts' : 'ai');
+  const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
 
   // AI configs
   const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
@@ -891,6 +1016,11 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
             <IconContact size={16} /> 员工
           </button>
         )}
+        {!isStaff && (
+          <button className={tab === 'backup' ? 'on' : ''} onClick={() => setTab('backup')}>
+            <IconBook size={16} /> 备份
+          </button>
+        )}
       </nav>
 
       <div className="settings-body">
@@ -1041,9 +1171,7 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
                     <span className="badge-soft">{providerLabel[acc.provider] ?? acc.provider}</span>
                   </div>
                   <div className="card-actions">
-                    {!isStaff && (
-                      <button className="icon-btn" title="编辑账号备注" aria-label={`编辑账号备注 ${acc.id}`} onClick={() => { setRemarkEditing(acc); setRemark(acc.name); setRemarkError(''); }}><IconEdit size={16} /></button>
-                    )}
+                    <button className="icon-btn" title="修改备注名称" aria-label={`编辑账号备注 ${acc.id}`} onClick={() => { setRemarkEditing(acc); setRemark(acc.name); setRemarkError(''); }}><IconEdit size={16} /></button>
                     {acc.provider === 'openwa' && (
                       <button className="btn-mini" onClick={() => syncHistory(acc)}>
                         同步历史
@@ -1059,6 +1187,25 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
                         onClick={() => void unlinkAccount(acc)}
                       >
                         <IconLogout size={14} /> 退出登录
+                      </button>
+                    )}
+                    {isStaff && (
+                      <button
+                        className="btn-mini danger"
+                        title="解除绑定：账号与聊天记录保留在管理员处，之后可以重新创建绑定"
+                        onClick={async () => {
+                          if (!window.confirm('解除绑定？账号与全部聊天记录会保留在管理员的工作区，你可以随时重新创建绑定。')) return;
+                          try {
+                            await del('/my-binding');
+                            onStaffBound?.('');
+                            await onRefresh();
+                            onToast('ok', '已解除绑定；账号与聊天记录仍保留在管理员处');
+                          } catch (e: any) {
+                            onToast('err', e.message ?? '操作失败');
+                          }
+                        }}
+                      >
+                        解除绑定
                       </button>
                     )}
                     <button className="icon-btn" title="刷新状态" onClick={() => refreshStatus(acc)}>
@@ -1474,6 +1621,8 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
         )}
 
         {tab === 'staff' && <StaffManager accounts={accounts} onToast={onToast} />}
+
+        {tab === 'backup' && <BackupManager onToast={onToast} onRefresh={onRefresh} />}
       </div>
 
       {/* AI 配置表单 */}

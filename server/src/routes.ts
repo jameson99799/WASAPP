@@ -54,7 +54,10 @@ import {
   updateProfilePicture,
   upsertLabel,
   votePoll,
-  deleteAccount,
+  archiveAccount,
+  restoreAccount,
+  listArchivedAccounts,
+  purgeArchivedAccount,
   deleteConversationChat,
   deleteMessageById,
   deleteStatus,
@@ -412,6 +415,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true };
   });
 
+  /**
+   * Staff "delete" only removes the staff-side binding: the WhatsApp account
+   * and all of its chats stay in the admin's workspace, exactly like removing
+   * a member from a shared inbox.
+   */
+  app.delete('/api/my-binding', async (req, reply) => {
+    const auth = authOf(req);
+    if (auth.role !== 'staff') return reply.code(404).send({ error: '仅员工账号使用此操作' });
+    getDb().prepare('UPDATE staff_users SET account_id = ? WHERE id = ?').run('', auth.staffUserId);
+    return { ok: true, unbound: true };
+  });
+
   app.get('/api/public-config', async () => {
     const stored = getSetting('server_address', config.publicBaseUrl);
     // A loopback address saved in settings is only valid on the server itself;
@@ -554,12 +569,43 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/accounts/:id', async (req, reply) => {
     if (isStaff(req)) return denyStaff(reply);
     try {
-      const id = String((req.params as any).id);
-      // Unlink the device on the gateway first, otherwise the WhatsApp session
-      // keeps running (and shows up on the phone's linked devices) forever.
-      await logoutAccount(id, true);
-      deleteAccount(id);
+      // Admin "delete" archives the account: the whole chat backup stays
+      // readable from 设置 → 备份 until the backup is purged explicitly.
+      archiveAccount(String((req.params as any).id));
+      return { ok: true, archived: true };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/restore', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      restoreAccount(String((req.params as any).id));
       return { ok: true };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // ---------- chat backup (archived accounts, admin only) ----------
+  app.get('/api/archive', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    return listArchivedAccounts();
+  });
+
+  app.get('/api/archive/:id/conversations', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    const id = String((req.params as any).id);
+    const row = getDb().prepare('SELECT id FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id);
+    if (!row) return reply.code(404).send({ error: '归档账号不存在' });
+    return listConversations(id);
+  });
+
+  app.delete('/api/archive/:id', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      return purgeArchivedAccount(String((req.params as any).id));
     } catch (e) {
       return fail(reply, e);
     }
@@ -579,23 +625,33 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.patch('/api/accounts/:id', async (req, reply) => {
-    if (isStaff(req)) return denyStaff(reply);
-    try {
-      const { id } = req.params as any;
-      const body = (req.body ?? {}) as any;
-      if (!accountRow(id)) throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
-      if (Object.prototype.hasOwnProperty.call(body, 'name')) {
-        const name = typeof body.name === 'string' ? body.name.trim() : '';
-        if (!name || name.length > 100) throw new Error('账号备注须为 1–100 个字符');
-        getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id);
+    const auth = authOf(req);
+    const { id } = req.params as any;
+    const conv = getDb().prepare('SELECT * FROM accounts WHERE id = ?').get(id) as any;
+    if (!conv) return reply.code(404).send({ error: '账号不存在' });
+    const body = (req.body ?? {}) as any;
+    // Staff may rename their own bound account only; every other change is admin-only.
+    if (auth.role === 'staff') {
+      if (staffAccountId(req) !== id) return reply.code(404).send({ error: '账号不存在' });
+      if (typeof body.name !== 'string' || Object.keys(body).some((k) => k !== 'name')) {
+        return reply.code(403).send({ error: '员工只能修改账号备注名称' });
       }
-      if (body.config) updateAccountConfig(id, body.config);
-      const account = aiSafeAccount(accountRow(id));
-      broadcast({ type: 'account.updated', account });
-      return account;
-    } catch (e) {
-      return fail(reply, e);
+      const name = body.name.trim();
+      if (!name || name.length > 100) return reply.code(400).send({ error: '账号备注须为 1–100 个字符' });
+      getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id);
+      const updated = aiSafeAccount(accountRow(id));
+      broadcast({ type: 'account.updated', account: updated });
+      return updated;
     }
+    if (typeof body.name === 'string' || Object.prototype.hasOwnProperty.call(body, 'name')) {
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name || name.length > 100) return reply.code(400).send({ error: '账号备注须为 1–100 个字符' });
+      getDb().prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id);
+    }
+    if (body.config) updateAccountConfig(id, body.config);
+    const account = aiSafeAccount(accountRow(id));
+    broadcast({ type: 'account.updated', account });
+    return account;
   });
 
   // ---------- conversations ----------
@@ -2968,7 +3024,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.53',
+    version: '0.9.54',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
