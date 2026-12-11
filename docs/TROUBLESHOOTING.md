@@ -567,6 +567,11 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**前端 fetch 必须带超时**；新加请求时不要绕过 `request()` 裸写 `fetch`。服务器返回慢于 90 秒属于故障，应当报错而不是让用户干等。
     验证：68 项浏览器回归通过；APK 0.9.49 / code 98。部署诊断：手机端一直转圈时先 `curl -s https://<域名>/api/version` 确认服务端已升到当前版本，再 `sudo journalctl -u wasapp-api -n 200 --no-pager | grep -i status` 看 `/api/status` 请求是否"incoming request 后没有 completed"。
 
+83. **员工子账号（多级权限）与一个差点发布的挂死回归**（0.9.50）：管理员账号 + 员工账号两级权限。管理员（访问密钥）在 设置 → 员工 创建员工（名称、登录密钥、绑定 WhatsApp 账号）；员工用登录密钥在同一个 `/api/auth/login` 进入，token 记录在 `auth_sessions`（role/account_id），删除员工时把该绑定账号的会话行标记 revoked，员工设备立即 401；旧版无行 token 保持 admin 兼容。服务端隔离是强制的：员工请求里 query/body 的 `accountId` 缺省视为绑定账号、传别人的返回 403，会话/消息/媒体/翻译/群发等按 conversation/message 归属校验（别人的返回 404 防探测），AI 接口、账号管理、网关密钥、导出、webhook URL 全部 403，`/api/ai-configs` 对员工返回空数组（App 启动拉取不报错），`/api/settings` 对员工脱敏（去 accessKey/serverAddress/asr）且 PUT 只允许偏好字段白名单；员工仍能连接/扫码/解绑/同步自己的账号、发消息、用群发、检查号码、邀请码加群。WS 广播按客户端 staffAccountId 过滤，事件带 accountId / conversation.accountId / job.accountId，只带 conversationId 的事件用 `setConversationAccountResolver` 查表兜底——**员工收不到其他账号的任何实时事件，包括原生离线通知**。
+    ⚠️ 踩坑：第一版 `scopedAccountId()` 用 `null` 同时表示「员工被拒绝（已回复 403）」和「管理员且未传 accountId」，管理员的空值让 handler 直接 `return reply`——**reply 永不结束，请求挂死**，把 `/api/sync-all` 的整条链路都挂住了（此前绕过 HTTP 的服务级测试全绿，因此没被当场抓住）。教训：**「已回复请终止」必须用独立哨兵**（现 `STAFF_DENIED`），绝不能和业务空值共用；带 HTTP 层的回归（staff-access-regression + sync-settings 的 inject 测试）是发现这类问题的唯一途径。
+    红线：新增端点必须走 `scopedAccountId`/`scopedConversation`/`messageAccountId` 三件套；staff 语义改动后必须重跑 `scripts/staff-access-regression.test.mjs` + 全量回归。
+    验证：118 项服务端回归（新增员工 6 项：登录角色、员工 CRUD 与密钥唯一性、数据隔离、管理员面 403、WS 过滤、删除员工即时失效）+ 70 项浏览器回归（员工登录只见绑定账号、无 AI/员工入口；管理员可创建员工）全部通过；APK 0.9.50 / code 99。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

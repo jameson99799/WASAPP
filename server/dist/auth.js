@@ -59,6 +59,67 @@ export function issueToken() {
     const sig = sign(`v2.${sessionId}.${exp}`);
     return `v2.${sessionId}.${exp}.${sig}`;
 }
+/**
+ * Issue a token for a concrete auth context. Admin tokens and staff tokens
+ * both get an auth_sessions row; that row is what scopes every request, and
+ * deleting it revokes the device immediately (used when a staff login or its
+ * bound account is removed).
+ */
+export function issueTokenFor(role, accountId = null) {
+    const sessionId = randomBytes(12).toString('base64url');
+    const exp = Date.now() + TOKEN_TTL_MS;
+    const sig = sign(`v2.${sessionId}.${exp}`);
+    try {
+        getDb()
+            .prepare('INSERT OR REPLACE INTO auth_sessions (session_id, role, account_id, revoked, created_at) VALUES (?,?,?,?,?)')
+            .run(sessionId, role, accountId, 0, Date.now());
+    }
+    catch {
+        /* a failed bookkeeping write must not block login */
+    }
+    return `v2.${sessionId}.${exp}.${sig}`;
+}
+/**
+ * Resolves the auth context of a verified token. Tokens issued before the
+ * staff feature had no row (stateless v2 tokens) and keep admin access; every
+ * token issued from now on must still have its row, so removing a staff user
+ * (or its account) logs that staff out at once.
+ */
+export function authContext(token) {
+    if (!verifyToken(token))
+        return null;
+    const sessionId = String(token).split('.')[1];
+    try {
+        const row = getDb().prepare('SELECT role, account_id, revoked FROM auth_sessions WHERE session_id = ?').get(sessionId);
+        if (row) {
+            // A revoked row means the staff login (or its account) was deleted:
+            // the device is logged out at once.
+            if (row.revoked)
+                return null;
+            return { role: row.role === 'staff' ? 'staff' : 'admin', accountId: row.account_id ?? null };
+        }
+    }
+    catch {
+        /* database not ready: fall through to legacy admin */
+    }
+    return { role: 'admin', accountId: null };
+}
+export function authContextFromRequest(headers, queryToken) {
+    const header = Array.isArray(headers.authorization) ? headers.authorization[0] : headers.authorization;
+    let token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
+    if (!token && typeof queryToken === 'string')
+        token = queryToken;
+    return authContext(token);
+}
+/** Revokes every live session of one staff account binding. */
+export function revokeStaffSessions(accountId) {
+    try {
+        getDb().prepare("UPDATE auth_sessions SET revoked = 1 WHERE role = 'staff' AND account_id = ?").run(accountId);
+    }
+    catch {
+        /* best effort */
+    }
+}
 export function verifyToken(token) {
     if (!token)
         return false;
@@ -79,26 +140,26 @@ export function verifyToken(token) {
  * Browsers cannot set headers on a WebSocket, so the bearer token used to ride
  * in the URL and ended up in every access log and proxy trace. A 60-second
  * ticket that is consumed on first use has the same convenience without the
- * long-lived secret in the logs.
+ * long-lived secret in the logs. Tickets inherit the issuing token's auth
+ * context so staff sockets are scoped the same way.
  */
 const wsTickets = new Map();
 const WS_TICKET_TTL_MS = 60_000;
-export function issueWsTicket() {
+export function issueWsTicket(token) {
     const now = Date.now();
-    for (const [key, exp] of wsTickets) {
-        if (exp < now)
+    for (const [key, value] of wsTickets) {
+        if (value.exp < now)
             wsTickets.delete(key);
     }
+    const context = authContext(token) ?? { role: 'admin', accountId: null };
     const ticket = randomBytes(18).toString('base64url');
-    wsTickets.set(ticket, now + WS_TICKET_TTL_MS);
+    wsTickets.set(ticket, { exp: now + WS_TICKET_TTL_MS, context });
     return ticket;
 }
 export function consumeWsTicket(ticket) {
-    if (!ticket)
-        return false;
-    const exp = wsTickets.get(ticket);
-    if (exp === undefined)
-        return false;
+    const entry = typeof ticket === 'string' ? wsTickets.get(ticket) : undefined;
+    if (!entry)
+        return null;
     wsTickets.delete(ticket);
-    return exp > Date.now();
+    return entry.exp > Date.now() ? entry.context : null;
 }

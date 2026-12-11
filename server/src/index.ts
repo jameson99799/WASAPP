@@ -6,7 +6,7 @@ import multipart from '@fastify/multipart';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { config } from './config.js';
-import { consumeWsTicket, verifyToken } from './auth.js';
+import { consumeWsTicket, verifyToken, authContext } from './auth.js';
 import { registerRoutes } from './routes.js';
 import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
@@ -114,13 +114,16 @@ app.get(
       const query = (req.query as any) ?? {};
       const ticket = typeof query.ticket === 'string' ? query.ticket : undefined;
       const bearer = typeof query.token === 'string' ? query.token : undefined;
-      if (!consumeWsTicket(ticket) && !verifyToken(bearer)) {
+      const context = consumeWsTicket(ticket) ?? (verifyToken(bearer) ? authContext(bearer) : null);
+      if (!context) {
         return reply.code(401).send({ error: 'unauthorized' });
       }
+      (req as any).waAuthContext = context;
     },
   },
   (socket, req) => {
-  addClient(socket);
+  const context = (req as any).waAuthContext as { role: string; accountId: string | null } | undefined;
+  addClient(socket, { staffAccountId: context?.role === 'staff' ? context.accountId ?? undefined : undefined });
   try {
     socket.send(JSON.stringify({ type: 'hello', ts: Date.now() }));
   } catch {

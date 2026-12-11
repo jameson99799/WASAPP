@@ -159,6 +159,20 @@ CREATE TABLE IF NOT EXISTS bulk_record_items (
   sent_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bulk_record_items_record ON bulk_record_items(record_id, sent_at);
+CREATE TABLE IF NOT EXISTS staff_users (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  login_key TEXT NOT NULL UNIQUE,
+  account_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  session_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL DEFAULT 'admin',
+  account_id TEXT,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
 `;
 /**
  * Full-text index over message bodies and translations.
@@ -216,6 +230,8 @@ function migrate(db) {
     add('messages', 'wa_chat_id', 'TEXT');
     add('messages', 'filename', 'TEXT');
     add('messages', 'mimetype', 'TEXT');
+    // auth_sessions predates the revoked flag; older installs get the column here.
+    add('auth_sessions', 'revoked', 'INTEGER NOT NULL DEFAULT 0');
     // One-time repair: OpenWA/Baileys mislabels some documents (PDF, zip…) as
     // voice notes. The giveaway is a document placeholder on an audio-typed row.
     // Real voice notes carry '[语音]' or a transcript instead.

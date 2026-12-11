@@ -1,7 +1,7 @@
 import { getDb, hasFts, uid } from './db.js';
 import { providerFor } from './providers/index.js';
 import { transcribeAudio, translateText } from './translation.js';
-import { broadcast } from './ws.js';
+import { broadcast, setConversationAccountResolver } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
 import { parseMessageContent } from './message-content.js';
@@ -341,6 +341,17 @@ export function conversationDto(id) {
         .get(id);
     return dtoFrom(conv, contact, last);
 }
+// Realtime staff scoping: events that only carry a conversationId are resolved
+// against this table so a staff socket never receives another account's chat.
+setConversationAccountResolver((conversationId) => {
+    try {
+        const row = getDb().prepare('SELECT account_id FROM conversations WHERE id = ?').get(conversationId);
+        return row?.account_id ?? null;
+    }
+    catch {
+        return null;
+    }
+});
 export function listConversations(accountId) {
     const db = getDb();
     // One JOIN query instead of 1 + 3N point lookups: contacts ride along and the

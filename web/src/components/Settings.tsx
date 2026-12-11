@@ -5,7 +5,7 @@ import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
 import {
-  Avatar, Field, IconBot, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
+  Avatar, Field, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
 } from './ui';
 
@@ -13,6 +13,7 @@ interface Props {
   accounts: Account[];
   aiConfigs: AiConfig[];
   settings: SettingsInfo;
+  role: 'admin' | 'staff';
   activeAccount: string;
   onAccountChange: (id: string) => void;
   onClose: () => void;
@@ -44,8 +45,122 @@ function statusLabel(status: string): string {
   return status || '未知';
 }
 
-export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccountChange, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
-  const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs'>('ai');
+type StaffRow = { id: string; label: string; loginKey: string; accountId: string; accountName: string; createdAt: number };
+
+interface StaffForm { id: string; label: string; loginKey: string; accountId: string }
+
+function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (kind: 'ok' | 'err', text: string) => void }) {
+  const [rows, setRows] = useState<StaffRow[]>([]);
+  const [form, setForm] = useState<StaffForm | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const load = async () => {
+    try {
+      setRows(await get<StaffRow[]>('/staff'));
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取员工列表失败');
+    }
+  };
+  useEffect(() => { void load(); }, []);
+
+  function openNew() {
+    setError('');
+    setForm({ id: '', label: '', loginKey: '', accountId: accounts[0]?.id ?? '' });
+  }
+  function openEdit(row: StaffRow) {
+    setError('');
+    setForm({ id: row.id, label: row.label, loginKey: row.loginKey, accountId: row.accountId });
+  }
+
+  async function save() {
+    if (!form) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (form.id) {
+        await patch(`/staff/${form.id}`, { label: form.label, loginKey: form.loginKey, accountId: form.accountId });
+        onToast('ok', '员工已更新；改动后请把新密钥告知员工');
+      } else {
+        await post('/staff', { label: form.label, loginKey: form.loginKey, accountId: form.accountId });
+        onToast('ok', `员工已创建，把登录密钥「${form.loginKey}」发给员工即可`);
+      }
+      setForm(null);
+      await load();
+    } catch (e: any) {
+      setError(e.message ?? '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(row: StaffRow) {
+    if (!window.confirm(`删除员工「${row.label}」？其登录密钥会立即失效，绑定的 WhatsApp 账号与会话保留。`)) return;
+    try {
+      await del(`/staff/${row.id}`);
+      onToast('ok', '员工已删除');
+      await load();
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    }
+  }
+
+  return (
+    <>
+      <div className="section-head">
+        <h4>员工账号</h4>
+        <button className="icon-btn" onClick={openNew} title="新增员工"><IconPlus /></button>
+      </div>
+      <p className="field-hint">
+        员工用登录密钥在同一个登录页进入，只能看到自己绑定的 WhatsApp 账号的会话、联系人、动态和群发；
+        AI 翻译/语音接口、账号管理、服务器与访问密钥设置只对管理员可见。员工可以在自己的账号上扫码绑定 WhatsApp。
+      </p>
+      {rows.length === 0 && <p className="muted">还没有员工账号</p>}
+      {rows.map((row) => (
+        <div key={row.id} className="settings-card">
+          <div className="card-head">
+            <div className="card-title">
+              <strong>{row.label}</strong>
+              <span className="badge-soft">密钥 {row.loginKey}</span>
+            </div>
+            <div className="card-actions">
+              <button className="icon-btn" title="编辑" onClick={() => openEdit(row)}><IconEdit size={16} /></button>
+              <button className="icon-btn" title="删除员工" onClick={() => void remove(row)}><IconTrash size={16} /></button>
+            </div>
+          </div>
+          <div className="kv"><span>绑定账号</span><code>{row.accountName}</code></div>
+          <div className="kv"><span>登录密钥</span><code>{row.loginKey}</code></div>
+        </div>
+      ))}
+      {form && (
+        <Sheet open title={form.id ? '编辑员工' : '新增员工'} onClose={() => { if (!busy) setForm(null); }}>
+          <div className="form">
+            <Field label="员工名称（显示用）">
+              <input className="input" value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} placeholder="例如：小王" />
+            </Field>
+            <Field label="登录密钥" hint="4–64 位字母、数字、下划线或短横线，例如 A789456；不区分大小写。">
+              <input className="input" value={form.loginKey} onChange={(e) => setForm({ ...form, loginKey: e.target.value })} placeholder="A789456" />
+            </Field>
+            <Field label="绑定的 WhatsApp 账号">
+              <select className="input" value={form.accountId} onChange={(e) => setForm({ ...form, accountId: e.target.value })}>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}（{a.provider}）</option>
+                ))}
+              </select>
+            </Field>
+            {error && <p className="form-error">{error}</p>}
+            <button className="btn btn-primary btn-block" disabled={busy} onClick={() => void save()}>{busy ? '保存中…' : '保存'}</button>
+            <button className="btn btn-ghost btn-block" disabled={busy} onClick={() => setForm(null)}>取消</button>
+          </div>
+        </Sheet>
+      )}
+    </>
+  );
+}
+
+export function Settings({ accounts, aiConfigs, settings, role, activeAccount, onAccountChange, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
+  const isStaff = role === 'staff';
+  const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs' | 'staff'>(isStaff ? 'accounts' : 'ai');
 
   // AI configs
   const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
@@ -709,11 +824,13 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
       </header>
 
       <nav className="settings-tabs">
-        <button className={tab === 'ai' ? 'on' : ''} onClick={() => setTab('ai')}>
-          <IconBot size={16} /> AI 翻译
-        </button>
+        {!isStaff && (
+          <button className={tab === 'ai' ? 'on' : ''} onClick={() => setTab('ai')}>
+            <IconBot size={16} /> AI 翻译
+          </button>
+        )}
         <button className={tab === 'accounts' ? 'on' : ''} onClick={() => setTab('accounts')}>
-          <IconGlobe size={16} /> 账号
+          <IconGlobe size={16} /> {isStaff ? '我的账号' : '账号'}
         </button>
         <button className={tab === 'sync' ? 'on' : ''} onClick={() => setTab('sync')}>
           <IconRefresh size={16} /> 同步
@@ -721,6 +838,11 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
         <button className={tab === 'prefs' ? 'on' : ''} onClick={() => setTab('prefs')}>
           <IconRefresh size={16} /> 偏好
         </button>
+        {!isStaff && (
+          <button className={tab === 'staff' ? 'on' : ''} onClick={() => setTab('staff')}>
+            <IconContact size={16} /> 员工
+          </button>
+        )}
       </nav>
 
       <div className="settings-body">
@@ -793,12 +915,21 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
         {tab === 'accounts' && (
           <>
             <div className="section-head">
-              <h4>WhatsApp 账号</h4>
-              <button className="icon-btn" onClick={() => setAccEditing(true)} title="新增账号"><IconPlus /></button>
+              <h4>{isStaff ? '我的 WhatsApp 账号' : 'WhatsApp 账号'}</h4>
+              {!isStaff && (
+                <button className="icon-btn" onClick={() => setAccEditing(true)} title="新增账号"><IconPlus /></button>
+              )}
             </div>
-            <div className="notice">
-              OpenWA 基于非官方协议，违反 WhatsApp 服务条款，存在封号风险；建议先用小号测试。正式商用请切换官方 Cloud API。
-            </div>
+            {isStaff && (
+              <div className="notice">
+                这是管理员分配给你的 WhatsApp 账号。可以在这里扫码绑定你自己的 WhatsApp；会话、联系人、动态与群发都只属于这个账号。
+              </div>
+            )}
+            {!isStaff && (
+              <div className="notice">
+                OpenWA 基于非官方协议，违反 WhatsApp 服务条款，存在封号风险；建议先用小号测试。正式商用请切换官方 Cloud API。
+              </div>
+            )}
             {accounts.map((acc) => (
               <div key={acc.id} className="settings-card">
                 <div className="card-head">
@@ -808,7 +939,9 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
                     <span className="badge-soft">{providerLabel[acc.provider] ?? acc.provider}</span>
                   </div>
                   <div className="card-actions">
-                    <button className="icon-btn" title="编辑账号备注" aria-label={`编辑账号备注 ${acc.id}`} onClick={() => { setRemarkEditing(acc); setRemark(acc.name); setRemarkError(''); }}><IconEdit size={16} /></button>
+                    {!isStaff && (
+                      <button className="icon-btn" title="编辑账号备注" aria-label={`编辑账号备注 ${acc.id}`} onClick={() => { setRemarkEditing(acc); setRemark(acc.name); setRemarkError(''); }}><IconEdit size={16} /></button>
+                    )}
                     {acc.provider === 'openwa' && (
                       <button className="btn-mini" onClick={() => syncHistory(acc)}>
                         同步历史
@@ -829,10 +962,10 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
                     <button className="icon-btn" title="刷新状态" onClick={() => refreshStatus(acc)}>
                       <IconRefresh size={16} />
                     </button>
-                    <button className="icon-btn" onClick={() => removeAccount(acc)}><IconTrash size={16} /></button>
+                    {!isStaff && <button className="icon-btn" onClick={() => removeAccount(acc)}><IconTrash size={16} /></button>}
                   </div>
                 </div>
-                {acc.provider === 'openwa' && (
+                {!isStaff && acc.provider === 'openwa' && (
                   <>
                     <div className="kv"><span>Base URL</span><code>{acc.config.baseUrl || '未填写'}</code></div>
                     <div className="kv"><span>会话</span><code>{acc.config.sessionId || '未创建'}</code></div>
@@ -852,7 +985,7 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
                     </div>
                   </>
                 )}
-                {acc.provider === 'cloud' && (
+                {!isStaff && acc.provider === 'cloud' && (
                   <div className="kv"><span>Phone Number ID</span><code>{acc.config.phoneNumberId || '未填写'}</code></div>
                 )}
                 <div className="kv"><span>状态</span><code>{statusLabel(acc.status)}</code></div>
@@ -1058,59 +1191,61 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
               </p>
             </div>
 
-            <div className="settings-card">
-              <div className="card-head">
-                <div className="card-title"><strong>手机端连接</strong></div>
-                <span className="badge-soft">APK / 远程</span>
-              </div>
-              <div className="kv">
-                <span>服务器地址</span>
-                <input
-                  className="input input-inline"
-                  value={serverAddressForm}
-                  onChange={(e) => setServerAddressForm(e.target.value)}
-                  placeholder="http://192.168.1.10:8787"
-                />
-                <button className="btn-mini" onClick={saveServerAddress}>保存</button>
+            {!isStaff && (
+              <div className="settings-card">
+                <div className="card-head">
+                  <div className="card-title"><strong>手机端连接</strong></div>
+                  <span className="badge-soft">APK / 远程</span>
+                </div>
+                <div className="kv">
+                  <span>服务器地址</span>
+                  <input
+                    className="input input-inline"
+                    value={serverAddressForm}
+                    onChange={(e) => setServerAddressForm(e.target.value)}
+                    placeholder="http://192.168.1.10:8787"
+                  />
+                  <button className="btn-mini" onClick={saveServerAddress}>保存</button>
+                  <button
+                    className="icon-btn"
+                    title="复制服务器地址"
+                    onClick={() => copyText(serverAddressForm || serverAddress)}
+                  >
+                    <IconCopy size={15} />
+                  </button>
+                </div>
+                <div className="kv">
+                  <span>当前访问密钥</span>
+                  <code className="wrap-code">{settings.accessKey || '未设置'}</code>
+                  <button className="icon-btn" title="复制访问密钥" onClick={() => copyText(settings.accessKey)}>
+                    <IconCopy size={15} />
+                  </button>
+                </div>
+                <div className="kv">
+                  <span>修改访问密钥</span>
+                  <input
+                    className="input input-inline"
+                    value={accessKeyForm}
+                    onChange={(e) => setAccessKeyForm(e.target.value)}
+                    placeholder="至少 6 位"
+                  />
+                  <button className="btn-mini" onClick={saveAccessKey}>保存</button>
+                </div>
                 <button
-                  className="icon-btn"
-                  title="复制服务器地址"
-                  onClick={() => copyText(serverAddressForm || serverAddress)}
+                  className="btn btn-ghost btn-block"
+                  onClick={() =>
+                    copyText(
+                      `服务器地址：${serverAddress}\n访问密钥：${settings.accessKey}`,
+                    )
+                  }
                 >
-                  <IconCopy size={15} />
+                  复制手机登录信息
                 </button>
+                <p className="field-hint">
+                  手机 APK 首次打开时填这两个值。保存新密钥后，下一次登录立即使用新密钥；当前已登录的页面不会被强制退出。
+                </p>
               </div>
-              <div className="kv">
-                <span>当前访问密钥</span>
-                <code className="wrap-code">{settings.accessKey || '未设置'}</code>
-                <button className="icon-btn" title="复制访问密钥" onClick={() => copyText(settings.accessKey)}>
-                  <IconCopy size={15} />
-                </button>
-              </div>
-              <div className="kv">
-                <span>修改访问密钥</span>
-                <input
-                  className="input input-inline"
-                  value={accessKeyForm}
-                  onChange={(e) => setAccessKeyForm(e.target.value)}
-                  placeholder="至少 6 位"
-                />
-                <button className="btn-mini" onClick={saveAccessKey}>保存</button>
-              </div>
-              <button
-                className="btn btn-ghost btn-block"
-                onClick={() =>
-                  copyText(
-                    `服务器地址：${serverAddress}\n访问密钥：${settings.accessKey}`,
-                  )
-                }
-              >
-                复制手机登录信息
-              </button>
-              <p className="field-hint">
-                手机 APK 首次打开时填这两个值。保存新密钥后，下一次登录立即使用新密钥；当前已登录的页面不会被强制退出。
-              </p>
-            </div>
+            )}
 
             <div className="settings-card">
               <div className="card-head">
@@ -1191,10 +1326,12 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
               </div>
             </div>
 
-            <div className="settings-card">
-              <div className="kv"><span>服务端地址</span><code>{settings.publicBaseUrl || '未设置 PUBLIC_BASE_URL'}</code></div>
-              <div className="kv"><span>数据位置</span><code>server/data/wa-crm.db</code></div>
-            </div>
+            {!isStaff && (
+              <div className="settings-card">
+                <div className="kv"><span>服务端地址</span><code>{settings.publicBaseUrl || '未设置 PUBLIC_BASE_URL'}</code></div>
+                <div className="kv"><span>数据位置</span><code>server/data/wa-crm.db</code></div>
+              </div>
+            )}
 
             <div className="settings-card">
               <div className="card-head">
@@ -1233,6 +1370,8 @@ export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccou
             <p className="muted center">WA 客服台 v{APP_VERSION} · 自建部署</p>
           </>
         )}
+
+        {tab === 'staff' && <StaffManager accounts={accounts} onToast={onToast} />}
       </div>
 
       {/* AI 配置表单 */}

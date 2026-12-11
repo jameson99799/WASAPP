@@ -60,7 +60,7 @@ const server = createServer(async (req, res) => {
     const input = body && req.headers['content-type']?.includes('application/json') ? JSON.parse(body) : {};
     let result = {};
     let status = 200;
-    if (endpoint === '/accounts') result = state.accounts;
+    if (endpoint === '/accounts') result = state.staff ? state.accounts.filter((a) => a.id === 'account-a') : state.accounts;
     else if (/^\/accounts\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
       state.accountPatch = { id: endpoint.split('/')[2], input };
       result = state.accounts.find((a) => a.id === state.accountPatch.id);
@@ -145,6 +145,21 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/dedupe') {
       (state.dedupeRequests ??= []).push(input);
       result = { ok: true, merged: 0 };
+    }
+    else if (endpoint === '/staff' && req.method === 'GET') result = state.staffRows ?? [];
+    else if (endpoint === '/staff' && req.method === 'POST') {
+      state.staffCreated = input;
+      const row = { id: 'staff-1', label: input.label, loginKey: input.loginKey, accountId: input.accountId, accountName: `account ${input.accountId}`, createdAt: 0 };
+      (state.staffRows ??= []).push(row);
+      result = row;
+    }
+    else if (/^\/staff\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
+      state.staffPatched = input;
+      result = { id: endpoint.split('/')[2], label: input.label, loginKey: input.loginKey, accountId: input.accountId, accountName: `account ${input.accountId}`, createdAt: 0 };
+    }
+    else if (/^\/staff\/[^/]+$/.test(endpoint) && req.method === 'DELETE') {
+      state.staffDeleted = endpoint.split('/')[2];
+      result = { ok: true };
     }
     else if (endpoint === '/search') {
       const accountId = url.searchParams.get('accountId');
@@ -300,10 +315,10 @@ after(async () => {
 
 async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
-  includeAccountB = false, waitForConv = true, pendingOpen = '', native = false,
+  includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
-    'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB,
+    'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
     accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {},
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
@@ -320,6 +335,11 @@ async function pageFor(t, {
       localStorage.setItem('wa_bulk_custom:account-a', JSON.stringify({ enabled: true, text: '15553333333' }));
       localStorage.setItem('wa_bulk_custom:account-b', JSON.stringify({ enabled: true, text: '15554444444' }));
       if (opts.activeAccount) localStorage.setItem('wa_active_account', opts.activeAccount);
+      if (opts.staff) {
+        localStorage.setItem('wa_role', 'staff');
+        localStorage.setItem('wa_staff_account', 'account-a');
+        localStorage.setItem('wa_active_account', 'account-a');
+      }
       sessionStorage.setItem('wa_fixture_ready', '1');
     }
     if (opts.disableClipboard) Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
@@ -346,7 +366,7 @@ async function pageFor(t, {
       };
       if (opts.pendingOpen) localStorage.setItem('wa_fixture_pending_open', opts.pendingOpen);
     }
-  }, { disableClipboard: noClipboard, activeAccount, native, pendingOpen });
+  }, { disableClipboard: noClipboard, activeAccount, native, pendingOpen, staff });
   await page.goto(base, { waitUntil: 'networkidle0' });
   if (waitForConv) await page.waitForSelector('.conv');
   return page;
@@ -1335,8 +1355,7 @@ test('contact avatars are cached per account, not per phone number', async (t) =
   assert.equal(scenario.contactAvatarRequests.length, 2);
 });
 
-test('the bulk confirmation names the sending account', async (t) => {
-  const page = await pageFor(t);
+test('the bulk confirmation names the sending account', async (t) => {  const page = await pageFor(t);
   await openBulk(page);
   await clickText(page, '.bulk-tabs button', '发送');
   await page.waitForNetworkIdle();
@@ -1370,4 +1389,33 @@ test('the bulk confirmation names the sending account', async (t) => {
   await seen2.promise;
   assert.match(secondText, /发送账号：account-b/);
   assert.equal((scenario.bulkRunRequests ?? []).length, 0);
+});
+
+test('a staff login sees only its bound account and no admin surfaces', async (t) => {
+  const page = await pageFor(t, { staff: true });
+  // One pinned workspace: no account chips, only the bound account's chats.
+  assert.equal(await page.$('.list-wrap .chips'), null);
+  assert.match(await page.$eval('.list-wrap .brand-sub', (el) => el.textContent), /account-a/);
+  await rail(page, 0);
+  const tabs = await page.$eval('.settings-tabs', (el) => el.textContent);
+  assert.match(tabs, /我的账号/);
+  assert.equal(tabs.includes('AI 翻译'), false, 'staff must not see the AI config tab');
+  assert.equal(tabs.includes('员工'), false, 'staff must not see the staff manager');
+  assert.match(await page.$eval('.settings-page', (el) => el.textContent), /管理员分配给你的 WhatsApp 账号/);
+});
+
+test('the admin can create a staff login bound to one account', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '员工');
+  await page.click('[title="新增员工"]');
+  await page.$eval('.sheet input', (el) => { el.focus(); });
+  await page.keyboard.type('小王');
+  const inputs = await page.$$('.sheet input');
+  await inputs[1].click();
+  await page.keyboard.type('A789456');
+  await page.select('.sheet select', 'account-b');
+  await clickText(page, '.sheet button', '保存');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('密钥 A789456'));
+  assert.deepEqual(scenario.staffCreated, { label: '小王', loginKey: 'A789456', accountId: 'account-b' });
 });

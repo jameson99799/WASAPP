@@ -3,7 +3,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueToken, issueWsTicket, verifyToken, webhookSecret } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, revokeStaffSessions } from './auth.js';
 import {
   accountPairingCode,
   accountQr,
@@ -253,7 +253,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(429).send({ error: `失败次数过多，请 ${wait} 秒后再试` });
     }
     const body = (req.body ?? {}) as any;
-    if (!checkAccessKey(String(body.key ?? ''))) {
+    const key = String(body.key ?? '');
+    // Staff logins share the same entry point: their key resolves to exactly
+    // one bound WhatsApp account, while the admin access key unlocks everything.
+    // Keys match case-insensitively so a copy-pasted key cannot lock a worker out.
+    const staff = getDb().prepare('SELECT * FROM staff_users WHERE lower(login_key) = lower(?)').get(key) as
+      | { id: string; label: string; account_id: string }
+      | undefined;
+    const isAdmin = !staff && checkAccessKey(key);
+    if (!staff && !isAdmin) {
       const fails = (entry?.fails ?? 0) + 1;
       if (!entry && loginFails.size >= 10000) {
         return reply.code(429).send({ error: '登录请求过多，请稍后再试' });
@@ -262,8 +270,125 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       loginFails.set(ip, { fails, until, expiresAt: until || entry?.expiresAt || now + 15 * 60 * 1000 });
       return reply.code(401).send({ error: '访问密钥不正确' });
     }
+    if (staff) {
+      const bound = accountRow(staff.account_id);
+      if (!bound) return reply.code(401).send({ error: '该员工绑定的 WhatsApp 账号已被删除，请联系管理员' });
+    }
     if (entry) loginFails.delete(ip);
-    return { token: issueToken() };
+    const role = staff ? 'staff' : 'admin';
+    const accountId = staff ? staff.account_id : null;
+    return { token: issueTokenFor(role, accountId), role, accountId, label: staff?.label ?? '管理员' };
+  });
+
+  /**
+   * Auth context of the current request. Everything below is either admin-only
+   * (`staffAccountId` null) or hard-scoped to the staff member's bound account.
+   */
+  function authOf(req: any): { role: 'admin' | 'staff'; accountId: string | null } {
+    return authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token) ?? { role: 'staff', accountId: null };
+  }
+  function staffAccountId(req: any): string | null {
+    return authOf(req).role === 'staff' ? authOf(req).accountId : null;
+  }
+  const ADMIN_ONLY = '仅管理员账号可以执行此操作';
+  function denyStaff(reply: FastifyReply) {
+    return reply.code(403).send({ error: ADMIN_ONLY });
+  }
+  /** Sentinel: scopedAccountId refused a staff request and already replied. */
+  const STAFF_DENIED = '\u0000staff-denied';
+  /**
+   * Resolves the requested account id for staff clients: empty means "my own
+   * bound account", anything else must match it or the request is refused.
+   * Admin requests pass the value through unchanged (possibly empty).
+   */
+  function scopedAccountId(req: any, reply: FastifyReply, requested: unknown): string {
+    const own = staffAccountId(req);
+    if (!own) return String(requested ?? '').trim();
+    const value = String(requested ?? '').trim();
+    if (!value || value === own) return own;
+    reply.code(403).send({ error: '员工账号只能操作自己绑定的 WhatsApp 账号' });
+    return STAFF_DENIED;
+  }
+  /** 404 (not 403) so foreign ids cannot be probed through the error. */
+  function scopedConversation(reply: FastifyReply, conv: { account_id: string } | undefined | null, own: string | null): boolean {
+    if (own && (!conv || conv.account_id !== own)) {
+      reply.code(404).send({ error: '会话不存在' });
+      return false;
+    }
+    return true;
+  }
+  /** Account of one message row, for scoping per-message routes. */
+  function messageAccountId(messageId: string): string | null {
+    try {
+      const row = getDb().prepare('SELECT account_id FROM messages WHERE id = ?').get(messageId) as
+        | { account_id?: string }
+        | undefined;
+      return row?.account_id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---------- staff management (admin only) ----------
+  const staffDto = (row: any) => ({
+    id: row.id,
+    label: row.label,
+    loginKey: row.login_key,
+    accountId: row.account_id,
+    accountName: accountRow(row.account_id)?.name ?? '(已删除)',
+    createdAt: row.created_at,
+  });
+  app.get('/api/staff', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
+    const rows = getDb().prepare('SELECT * FROM staff_users ORDER BY created_at ASC').all() as any[];
+    return rows.map(staffDto);
+  });
+  app.post('/api/staff', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
+    const body = (req.body ?? {}) as any;
+    const label = String(body.label ?? '').trim();
+    const loginKey = String(body.loginKey ?? '').trim();
+    const accountId = String(body.accountId ?? '').trim();
+    if (!label || label.length > 50) return reply.code(400).send({ error: '员工名称须为 1–50 个字符' });
+    if (!/^[A-Za-z0-9_-]{4,64}$/.test(loginKey)) return reply.code(400).send({ error: '登录密钥须为 4–64 位字母、数字、下划线或短横线' });
+    if (!accountId || !accountRow(accountId)) return reply.code(400).send({ error: '请选择要绑定的 WhatsApp 账号' });
+    const dupe = getDb().prepare('SELECT id FROM staff_users WHERE lower(login_key) = lower(?)').get(loginKey);
+    if (dupe) return reply.code(400).send({ error: '该登录密钥已被使用' });
+    const row = { id: uid('staff'), label, login_key: loginKey, account_id: accountId, created_at: Date.now() };
+    getDb().prepare('INSERT INTO staff_users (id, label, login_key, account_id, created_at) VALUES (?,?,?,?,?)')
+      .run(row.id, row.label, row.login_key, row.account_id, row.created_at);
+    return staffDto(row);
+  });
+  app.patch('/api/staff/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
+    const row = getDb().prepare('SELECT * FROM staff_users WHERE id = ?').get(String((req.params as any).id)) as any;
+    if (!row) return reply.code(404).send({ error: '员工不存在' });
+    const body = (req.body ?? {}) as any;
+    let { label, login_key, account_id } = row;
+    if (body.label !== undefined) {
+      label = String(body.label ?? '').trim();
+      if (!label || label.length > 50) return reply.code(400).send({ error: '员工名称须为 1–50 个字符' });
+    }
+    if (body.loginKey !== undefined) {
+      login_key = String(body.loginKey ?? '').trim();
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(login_key)) return reply.code(400).send({ error: '登录密钥须为 4–64 位字母、数字、下划线或短横线' });
+      const dupe = getDb().prepare('SELECT id FROM staff_users WHERE lower(login_key) = lower(?) AND id != ?').get(login_key, row.id);
+      if (dupe) return reply.code(400).send({ error: '该登录密钥已被使用' });
+    }
+    if (body.accountId !== undefined) {
+      account_id = String(body.accountId ?? '').trim();
+      if (!accountRow(account_id)) return reply.code(400).send({ error: '请选择要绑定的 WhatsApp 账号' });
+    }
+    getDb().prepare('UPDATE staff_users SET label = ?, login_key = ?, account_id = ? WHERE id = ?').run(label, login_key, account_id, row.id);
+    return staffDto({ ...row, label, login_key, account_id });
+  });
+  app.delete('/api/staff/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
+    const row = getDb().prepare('SELECT * FROM staff_users WHERE id = ?').get(String((req.params as any).id)) as any;
+    if (!row) return reply.code(404).send({ error: '员工不存在' });
+    getDb().prepare('DELETE FROM staff_users WHERE id = ?').run(row.id);
+    revokeStaffSessions(row.account_id);
+    return { ok: true };
   });
 
   app.get('/api/public-config', async () => {
@@ -280,18 +405,26 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/me', async () => ({ ok: true }));
 
-  app.get('/api/overview', async () => {
+  app.get('/api/overview', async (req) => {
     const db = getDb();
-    const accounts = (db.prepare('SELECT COUNT(*) AS n FROM accounts').get() as any).n;
-    const conversations = (db.prepare('SELECT COUNT(*) AS n FROM conversations').get() as any).n;
-    const unread = (db.prepare('SELECT COALESCE(SUM(unread),0) AS n FROM conversations').get() as any).n;
+    const own = staffAccountId(req);
+    const scope = own ? 'WHERE account_id = ?' : '';
+    const params = own ? [own] : [];
+    const accounts = (db.prepare(`SELECT COUNT(*) AS n FROM accounts ${scope}`).get(...params) as any).n;
+    const conversations = (db.prepare(`SELECT COUNT(*) AS n FROM conversations ${scope}`).get(...params) as any).n;
+    const unread = (db.prepare(`SELECT COALESCE(SUM(unread),0) AS n FROM conversations ${scope}`).get(...params) as any).n;
     return { accounts, conversations, unread };
   });
 
   // ---------- accounts ----------
-  app.get('/api/accounts', async () => listAccounts());
+  app.get('/api/accounts', async (req) => {
+    const own = staffAccountId(req);
+    if (own) return listAccounts().filter((a) => a.id === own);
+    return listAccounts();
+  });
 
   app.post('/api/accounts', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     try {
       const body = (req.body ?? {}) as any;
       if (!body.name) return reply.code(400).send({ error: '缺少账号名称' });
@@ -304,6 +437,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/accounts/:id/connect', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       return await connectAccount((req.params as any).id);
     } catch (e) {
@@ -312,6 +447,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/accounts/:id/qr', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       return await accountQr((req.params as any).id);
     } catch (e) {
@@ -320,6 +457,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/accounts/:id/pairing-code', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       const body = (req.body ?? {}) as any;
       if (!body.phoneNumber) return reply.code(400).send({ error: '缺少 phoneNumber' });
@@ -330,6 +469,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/accounts/:id/status', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       return await refreshAccountStatus((req.params as any).id);
     } catch (e) {
@@ -338,6 +479,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/accounts/:id/sync-history', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       const body = (req.body ?? {}) as any;
       return await syncAccountHistory((req.params as any).id, {
@@ -350,6 +493,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/accounts/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     try {
       const id = String((req.params as any).id);
       // Unlink the device on the gateway first, otherwise the WhatsApp session
@@ -363,6 +507,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/accounts/:id/logout', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       const id = String((req.params as any).id);
       await logoutAccount(id);
@@ -374,6 +520,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.patch('/api/accounts/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     try {
       const { id } = req.params as any;
       const body = (req.body ?? {}) as any;
@@ -393,17 +540,26 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- conversations ----------
-  app.get('/api/conversations', async (req) => {
-    const { accountId } = req.query as any;
-    return listConversations(accountId || undefined);
+  app.get('/api/conversations', async (req, reply) => {
+    const own = staffAccountId(req);
+    const requested = String((req.query as any).accountId ?? '').trim();
+    if (own) {
+      // Staff lists are pinned to their bound account; a foreign filter is a
+      // probing attempt and gets refused instead of returning another view.
+      if (requested && requested !== own) return reply.code(403).send({ error: '员工账号只能查看自己绑定的 WhatsApp 账号' });
+      return listConversations(own);
+    }
+    return listConversations(requested || undefined);
   });
 
   app.post('/api/conversations', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      if (!body.accountId || !body.waId) return reply.code(400).send({ error: '缺少 accountId / waId' });
+      const accountId = scopedAccountId(req, reply, body.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      if (!accountId || !body.waId) return reply.code(400).send({ error: '缺少 accountId / waId' });
       return createConversationForContact(
-        String(body.accountId),
+        accountId,
         String(body.waId),
         String(body.name ?? ''),
         Boolean(body.isGroup),
@@ -413,14 +569,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  app.get('/api/contacts', async (req) => {
-    const { accountId } = req.query as any;
+  app.get('/api/contacts', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
     return listContacts(accountId || undefined);
   });
 
   app.post('/api/contacts/sync', async (req, reply) => {
     try {
-      const requested = String((req.body as any)?.accountId ?? '').trim();
+      const requested = scopedAccountId(req, reply, (req.body as any)?.accountId);
+      if (requested === STAFF_DENIED) return reply;
       if (!requested) return reply.code(400).send({ error: '请指定账号' });
       const accounts = listAccounts().filter((a) => a.provider === 'openwa' && a.id === requested);
       for (const account of accounts) {
@@ -434,22 +592,32 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/search', async (req, reply) => {
     const { q, accountId } = req.query as any;
+    const scoped = scopedAccountId(req, reply, accountId);
+    if (scoped === STAFF_DENIED) return reply;
     if (!q || !String(q).trim()) return [];
-    return searchMessages(String(q), accountId || undefined);
+    return searchMessages(String(q), scoped || undefined);
   });
 
   app.get('/api/conversations/:id', async (req, reply) => {
+    const own = staffAccountId(req);
     const dto = conversationDto((req.params as any).id);
     if (!dto) return reply.code(404).send({ error: '会话不存在' });
+    if (!scopedConversation(reply, { account_id: dto.accountId }, own)) return reply;
     return dto;
   });
 
-  app.get('/api/conversations/:id/messages', async (req) => {
+  app.get('/api/conversations/:id/messages', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     const { limit } = req.query as any;
     return listMessages((req.params as any).id, Math.min(Number(limit) || 2000, 5000));
   });
 
   app.get('/api/conversations/:id/details', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await getConversationDetails((req.params as any).id, (req.query as any)?.refresh === '1');
     } catch (e) {
@@ -458,8 +626,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/refresh', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
-      if (!conversationDto((req.params as any).id)?.isGroup) await refreshConversationContact((req.params as any).id);
+      if (!dto?.isGroup) await refreshConversationContact((req.params as any).id);
       return await getConversationDetails((req.params as any).id, true);
     } catch (e) {
       return fail(reply, e);
@@ -467,6 +638,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/sync-history', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const body = (req.body ?? {}) as any;
       return await syncConversationHistory((req.params as any).id, Number(body.limit) || 100);
@@ -476,6 +650,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/sync-full', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await startFullConversationSync((req.params as any).id);
     } catch (e) {
@@ -484,16 +661,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id/sync-status', async (req, reply) => {
+    const own = staffAccountId(req);
     const { id } = req.params as any;
+    const dto = conversationDto(id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     const job = getSyncJob(id);
     if (job) return job;
-    const conv = conversationDto(id);
-    if (!conv) return reply.code(404).send({ error: '会话不存在' });
+    if (!dto) return reply.code(404).send({ error: '会话不存在' });
     return {
       conversationId: id,
-      status: conv.syncStatus ?? 'idle',
-      total: conv.syncTotal,
-      fetched: conv.syncFetched,
+      status: dto.syncStatus ?? 'idle',
+      total: dto.syncTotal,
+      fetched: dto.syncFetched,
       inserted: 0,
     };
   });
@@ -502,7 +681,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/sync-all', async (req, reply) => {
     try {
-      const accountId = String((req.body as any)?.accountId ?? '').trim();
+      const accountId = scopedAccountId(req, reply, (req.body as any)?.accountId);
+      if (accountId === STAFF_DENIED) return reply;
       if (!accountId) return reply.code(400).send({ error: '请指定账号' });
       return startGlobalSync(accountId);
     } catch (e) {
@@ -514,7 +694,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/sync-all/reset', async (req, reply) => {
     try {
-      const accountId = String((req.body as any)?.accountId ?? '').trim();
+      const accountId = scopedAccountId(req, reply, (req.body as any)?.accountId);
+      if (accountId === STAFF_DENIED) return reply;
       if (!accountId) return reply.code(400).send({ error: '请指定账号' });
       const reset = resetAllSyncStatuses(accountId);
       const job = startGlobalSync(accountId);
@@ -526,7 +707,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/dedupe', async (req, reply) => {
     try {
-      const accountId = String((req.body as any)?.accountId ?? '').trim();
+      const accountId = scopedAccountId(req, reply, (req.body as any)?.accountId);
+      if (accountId === STAFF_DENIED) return reply;
       if (!accountId) return reply.code(400).send({ error: '请指定账号' });
       const accounts = listAccounts().filter((a) => a.provider === 'openwa' && a.id === accountId);
       let merged = 0;
@@ -541,6 +723,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/typing', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const body = (req.body ?? {}) as any;
       const state = ['typing', 'recording', 'paused'].includes(body.state) ? body.state : 'typing';
@@ -551,6 +736,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/presence/subscribe', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await subscribeConversationPresence((req.params as any).id);
     } catch (e) {
@@ -559,6 +747,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id/presence', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return (await getConversationPresence((req.params as any).id)) ?? null;
     } catch (e) {
@@ -567,6 +758,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/messages/:id/receipts', async (req, reply) => {
+    const own = staffAccountId(req);
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, own)) return reply;
     try {
       return await getMessageReceipts((req.params as any).id);
     } catch (e) {
@@ -575,6 +769,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/read', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await markConversationRead((req.params as any).id);
     } catch (e) {
@@ -583,6 +780,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/translate-messages', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const body = (req.body ?? {}) as any;
       return await translateConversationMessages((req.params as any).id, Number(body.limit) || 200);
@@ -596,6 +796,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const { id } = req.params as any;
       const dto = conversationDto(id);
       if (!dto) return reply.code(404).send({ error: '会话不存在' });
+      if (!scopedConversation(reply, { account_id: dto.accountId }, staffAccountId(req))) return reply;
       const body = (req.body ?? {}) as any;
       if (!body.text?.trim()) return reply.code(400).send({ error: '消息不能为空' });
       return await sendMessage(dto.accountId, id, String(body.text), {
@@ -618,6 +819,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const { id } = req.params as any;
       const dto = conversationDto(id);
       if (!dto) return reply.code(404).send({ error: '会话不存在' });
+      if (!scopedConversation(reply, { account_id: dto.accountId }, staffAccountId(req))) return reply;
       let buffer: Buffer | null = null;
       let mimetype = '';
       let filename: string | undefined;
@@ -665,6 +867,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as any;
     const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any;
     if (!conv) return reply.code(404).send({ error: '会话不存在' });
+    if (!scopedConversation(reply, { account_id: conv.account_id }, staffAccountId(req))) return reply;
     const body = (req.body ?? {}) as any;
     if (typeof body.muted === 'boolean' || typeof body.archived === 'boolean' || body.unread === true) {
       try {
@@ -704,15 +907,25 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   /** Single-use ticket so the WebSocket URL does not carry the bearer token. */
-  app.post('/api/ws-ticket', async () => ({ ticket: issueWsTicket() }));
+  app.post('/api/ws-ticket', async (req) => {
+    const header = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
+    const bearer = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
+    return { ticket: issueWsTicket(bearer) };
+  });
 
-  app.get('/api/conversations/:id/search', async (req) => {
+  app.get('/api/conversations/:id/search', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     const { q, limit } = req.query as any;
     return searchInConversation(String((req.params as any).id), String(q ?? ''), Number(limit) || 50);
   });
 
   /** One page of older messages, for infinite scroll-up. */
-  app.get('/api/conversations/:id/messages/page', async (req) => {
+  app.get('/api/conversations/:id/messages/page', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     const { before, beforeId, limit } = req.query as any;
     return listMessagesBefore(
       String((req.params as any).id),
@@ -722,12 +935,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     );
   });
 
-  app.get('/api/conversations/:id/pinned', async (req) =>
-    listPinnedMessages(String((req.params as any).id), Number((req.query as any).limit) || 5),
-  );
+  app.get('/api/conversations/:id/pinned', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
+    return listPinnedMessages(String((req.params as any).id), Number((req.query as any).limit) || 5);
+  });
 
   // ---------- messages ----------
   app.get('/api/messages/:id/media-debug', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     try {
       const id = String((req.params as any).id);
       const m = getDb().prepare('SELECT * FROM messages WHERE id = ?').get(id) as any;
@@ -748,6 +965,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/messages/:id/media', async (req, reply) => {
+    const own = staffAccountId(req);
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, own)) return reply;
     try {
       const result = await getMessageMedia((req.params as any).id);
       if (result.status !== 200) {
@@ -769,6 +989,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/messages/:id/react', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       const body = (req.body ?? {}) as any;
       return await reactToMessage((req.params as any).id, String(body.emoji ?? ''));
@@ -778,6 +1000,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/messages/:id/translate', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       return await translateMessage((req.params as any).id, { noCache: Boolean((req.body as any)?.noCache) });
     } catch (e) {
@@ -786,6 +1010,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/messages/:id/transcribe', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       return await transcribeMessage((req.params as any).id);
     } catch (e) {
@@ -794,6 +1020,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/messages/:id', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       const forEveryone = String((req.query as any).forEveryone ?? 'true') !== 'false';
       return await deleteMessageById((req.params as any).id, forEveryone);
@@ -803,6 +1031,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.patch('/api/messages/:id', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       const body = (req.body ?? {}) as any;
       if (typeof body.text === 'string') return await editMessageById((req.params as any).id, body.text);
@@ -814,6 +1044,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/messages/:id/forward', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       const body = (req.body ?? {}) as any;
       if (!body.conversationId) return reply.code(400).send({ error: '缺少目标会话' });
@@ -883,9 +1115,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- AI configs ----------
-  app.get('/api/ai-configs', async () => listConfigs().map(aiDto));
+  app.get('/api/ai-configs', async (req, reply) => {
+    // Staff devices never see the admin's AI configuration; the UI hides the
+    // panel, and the app's startup fetch receives an empty list.
+    if (staffAccountId(req)) return [];
+    return listConfigs().map(aiDto);
+  });
 
   app.post('/api/ai-configs', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const body = (req.body ?? {}) as any;
     if (!body.name) return reply.code(400).send({ error: '缺少配置名称' });
     const id = uid('ai');
@@ -908,6 +1146,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.patch('/api/ai-configs/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const { id } = req.params as any;
     const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow | undefined;
     if (!row) return reply.code(404).send({ error: '配置不存在' });
@@ -934,12 +1173,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id) as unknown as AiConfigRow);
   });
 
-  app.delete('/api/ai-configs/:id', async (req) => {
+  app.delete('/api/ai-configs/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     getDb().prepare('DELETE FROM ai_configs WHERE id = ?').run((req.params as any).id);
     return { ok: true };
   });
 
   app.post('/api/ai-configs/:id/test', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const row = getDb()
       .prepare('SELECT * FROM ai_configs WHERE id = ?')
       .get((req.params as any).id) as unknown as AiConfigRow | undefined;
@@ -948,6 +1189,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/ai-configs/:id/models', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const row = getDb()
       .prepare('SELECT * FROM ai_configs WHERE id = ?')
       .get((req.params as any).id) as unknown as AiConfigRow | undefined;
@@ -961,6 +1203,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // 未保存的配置也能先拉模型
   app.post('/api/ai/models', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const body = (req.body ?? {}) as any;
     let url = String(body.url ?? '');
     let apiKey = String(body.apiKey ?? '');
@@ -989,6 +1232,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/templates', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const body = (req.body ?? {}) as any;
     if (!body.title || !body.body) return reply.code(400).send({ error: '标题和内容不能为空' });
     const id = uid('tpl');
@@ -999,6 +1243,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.patch('/api/templates/:id', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const { id } = req.params as any;
     const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id) as any;
     if (!row) return reply.code(404).send({ error: '话术不存在' });
@@ -1023,7 +1268,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   /** 清空全部话术（“全部清除重新导入”）：只动 templates 表。 */
-  app.delete('/api/templates', async () => {
+  app.delete('/api/templates', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const info = getDb().prepare('DELETE FROM templates').run() as { changes?: number };
     return { cleared: Number(info?.changes ?? 0) };
   });
@@ -1034,6 +1280,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
    * 去重：分类+内容 相同的跳过（库内已有或本批重复）。
    */
   app.post('/api/templates/import', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const payload = (req.body ?? {}) as any;
     const items: { title: string; category: string; body: string; bodyZh: string; lang: string; sort: number }[] = [];
     const push = (title: string, category: string, body: string, bodyZh: string, lang: string, sort: number) => {
@@ -1196,7 +1443,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- settings ----------
   const defaultDraftLangs = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];
 
-  function settingsPayload() {
+  function settingsPayload(staffScope: string | null = null) {
     let draftLangs: string[] = defaultDraftLangs;
     try {
       const raw = getSetting('draft_langs', '');
@@ -1207,7 +1454,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       /* keep defaults */
     }
-    return {
+    const payload = {
       defaultLang: getSetting('default_lang', 'zh'),
       autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
       asrConfigId: getSetting('asr_config_id', ''),
@@ -1224,11 +1471,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       serverAddress: getSetting('server_address', config.publicBaseUrl || ''),
       publicBaseUrl: config.publicBaseUrl,
     };
+    if (staffScope) {
+      // Staff clients never see the admin's access key or server wiring.
+      const { accessKey: _a, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, ...rest } = payload;
+      return rest;
+    }
+    return payload;
   }
 
-  app.get('/api/settings', async () => settingsPayload());
+  app.get('/api/settings', async (req) => settingsPayload(staffAccountId(req)));
+
+  const STAFF_SETTING_FIELDS = new Set([
+    'autoTranslateInbound', 'autoLoadImages', 'autoLoadVideos', 'autoLoadAudio',
+    'draftLangs', 'timeColor', 'chatSyncLimit', 'translateHotkey', 'hotkeyRepeatSeconds',
+  ]);
 
   app.put('/api/settings', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own) {
+      const body = (req.body ?? {}) as any;
+      // Staff may tune their own reading preferences only; admin fields
+      // (accessKey, serverAddress, ASR wiring, default language) are refused.
+      const forbidden = Object.keys(body).filter((k) => !STAFF_SETTING_FIELDS.has(k));
+      if (forbidden.length > 0) return denyStaff(reply);
+    }
     const body = (req.body ?? {}) as any;
     const db = getDb();
     if (typeof body.defaultLang === 'string' && body.defaultLang) {
@@ -1298,7 +1564,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return settingsPayload();
   });
 
-  app.get('/api/accounts/:id/webhook-url', async (req) => {
+  app.get('/api/accounts/:id/webhook-url', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const { id } = req.params as any;
     const base = publicWebhookBase() || 'https://<你的域名>';
     const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
@@ -1308,6 +1575,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // OpenWA 网关管理密钥（登录用户可见）：同机部署时直接读取网关的 data/.api-key，
   // 新增账号免 SSH。密钥长期不变；网关在别的机器上时返回带 SSH 命令的中文报错。
   app.get('/api/openwa-api-key', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     try {
       return { key: getOpenwaApiKey() };
     } catch (e) {
@@ -1572,6 +1840,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/group/participants', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const b = (req.body ?? {}) as any;
       const action = ['add', 'remove', 'promote', 'demote'].includes(b.action) ? b.action : 'add';
@@ -1582,6 +1853,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.put('/api/conversations/:id/group', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const b = (req.body ?? {}) as any;
       return await updateGroupInfo((req.params as any).id, { subject: b.subject, description: b.description });
@@ -1591,6 +1865,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id/group/invite', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await getGroupInvite((req.params as any).id);
     } catch (e) {
@@ -1599,6 +1876,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/group/leave', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await leaveGroup((req.params as any).id);
     } catch (e) {
@@ -1607,6 +1887,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id/group/settings', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await getGroupSettings((req.params as any).id);
     } catch (e) {
@@ -1615,6 +1898,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.put('/api/conversations/:id/group/settings', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await updateGroupSettings((req.params as any).id, req.body ?? {});
     } catch (e) {
@@ -1623,6 +1909,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/messages/:id/pin', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       const pinned = (req.body as any)?.pinned !== false;
       return await pinMessageById((req.params as any).id, pinned);
@@ -1632,6 +1920,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/messages/:id/reactions', async (req, reply) => {
+    const accountId = messageAccountId(String((req.params as any).id));
+    if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
     try {
       return await getMessageReactions((req.params as any).id);
     } catch (e) {
@@ -1640,6 +1930,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/conversations/:id/messages', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await clearConversationMessages((req.params as any).id);
     } catch (e) {
@@ -1648,6 +1941,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/conversations/:id', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await deleteConversationChat((req.params as any).id, { localOnly: String((req.query as any).localOnly) === 'true' });
     } catch (e) {
@@ -1657,7 +1953,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/labels', async (req, reply) => {
     try {
-      const accountId = String((req.query as any).accountId ?? '');
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return accountId ? await listLabels(accountId) : [];
     } catch (e) {
       return fail(reply, e);
@@ -1665,6 +1962,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id/labels', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await getConversationLabels((req.params as any).id);
     } catch (e) {
@@ -1673,6 +1973,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/labels', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await addConversationLabel((req.params as any).id, String((req.body as any)?.labelId ?? ''));
     } catch (e) {
@@ -1681,6 +1984,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/conversations/:id/labels/:labelId', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await removeConversationLabel((req.params as any).id, (req.params as any).labelId);
     } catch (e) {
@@ -1691,14 +1997,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- status / channels / catalog / profile / calls ----------
   app.get('/api/status', async (req, reply) => {
     try {
-      return await getStatuses(String((req.query as any).accountId ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getStatuses(accountId ?? '');
     } catch (e) {
       return fail(reply, e);
     }
   });
   app.post('/api/status/text', async (req, reply) => {
     try {
-      return await sendStatusText(String((req.body as any)?.accountId ?? ''), String((req.body as any)?.text ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.body as any)?.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await sendStatusText(accountId ?? '', String((req.body as any)?.text ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -1707,7 +2017,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/status/media', { bodyLimit: 40 * 1024 * 1024 }, async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await sendStatusMedia(String(b.accountId ?? ''), b.kind === 'video' ? 'video' : b.kind === 'voice' ? 'voice' : 'image', {
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await sendStatusMedia(accountId ?? '', b.kind === 'video' ? 'video' : b.kind === 'voice' ? 'voice' : 'image', {
         base64: String(b.base64 ?? ''),
         mimetype: String(b.mimetype ?? 'image/jpeg'),
         caption: b.caption,
@@ -1719,7 +2031,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/status/:id/media', async (req, reply) => {
     try {
-      const result = await getStatusMedia(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      const result = await getStatusMedia(accountId ?? '', String((req.params as any).id));
       if (result.status !== 200) return reply.code(result.status === 404 ? 404 : 502).send({ error: '动态媒体不可用' });
       return reply.type(result.contentType).header('Cache-Control', 'private, max-age=3600').send(Buffer.from(result.bytes));
     } catch (e) {
@@ -1729,13 +2043,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/status/:id', async (req, reply) => {
     try {
-      return await deleteStatus(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await deleteStatus(accountId ?? '', String((req.params as any).id));
     } catch (e) {
       return fail(reply, e);
     }
   });
 
   app.post('/api/conversations/:id/block', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await blockContact((req.params as any).id, Boolean((req.body as any)?.blocked));
     } catch (e) {
@@ -1745,7 +2064,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/contacts/check', async (req, reply) => {
     try {
-      return await checkNumber(String((req.query as any).accountId ?? ''), String((req.query as any).number ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await checkNumber(accountId ?? '', String((req.query as any).number ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -1753,8 +2074,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/contacts/avatar', async (req, reply) => {
     try {
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       const url = await getContactAvatar(
-        String((req.query as any).accountId ?? ''),
+        accountId ?? '',
         String((req.query as any).jid ?? ''),
       );
       return { url: url ?? null };
@@ -1765,7 +2088,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/channels', async (req, reply) => {
     try {
-      return await getChannels(String((req.query as any).accountId ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getChannels(accountId ?? '');
     } catch (e) {
       return fail(reply, e);
     }
@@ -1773,24 +2098,31 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/channels', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await createChannel(String(b.accountId ?? ''), String(b.name ?? ''), String(b.description ?? ''));
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await createChannel(accountId ?? '', String(b.name ?? ''), String(b.description ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
   });
   app.delete('/api/channels/:channelId', async (req, reply) => {
     try {
-      return await deleteChannel(String((req.query as any).accountId ?? ''), String((req.params as any).channelId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await deleteChannel(accountId ?? '', String((req.params as any).channelId));
     } catch (e) {
       return fail(reply, e);
     }
   });
   app.post('/api/channels/:channelId/mute', async (req, reply) => {
     try {
+      const b = (req.body ?? {}) as any;
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return await muteChannel(
-        String((req.body as any)?.accountId ?? ''),
+        accountId ?? '',
         String((req.params as any).channelId),
-        Boolean((req.body as any)?.mute),
+        Boolean(b.mute),
       );
     } catch (e) {
       return fail(reply, e);
@@ -1798,14 +2130,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
   app.get('/api/channels/:channelId/messages', async (req, reply) => {
     try {
-      return await getChannelMessages(String((req.query as any).accountId ?? ''), (req.params as any).channelId);
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getChannelMessages(accountId ?? '', (req.params as any).channelId);
     } catch (e) {
       return fail(reply, e);
     }
   });
   app.post('/api/channels/subscribe', async (req, reply) => {
     try {
-      return await subscribeChannel(String((req.body as any)?.accountId ?? ''), String((req.body as any)?.inviteCode ?? ''));
+      const b = (req.body ?? {}) as any;
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await subscribeChannel(accountId ?? '', String(b.inviteCode ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -1813,8 +2150,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/catalog', async (req, reply) => {
     try {
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return await getCatalog(
-        String((req.query as any).accountId ?? ''),
+        accountId ?? '',
         String((req.query as any).chatId ?? '') || undefined,
       );
     } catch (e) {
@@ -1823,8 +2162,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
   app.get('/api/catalog/products', async (req, reply) => {
     try {
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return await getCatalogProducts(
-        String((req.query as any).accountId ?? ''),
+        accountId ?? '',
         String((req.query as any).chatId ?? '') || undefined,
       );
     } catch (e) {
@@ -1833,12 +2174,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- bulk（群发） ----------
-  app.get('/api/bulk/config', async (req) => getBulkConfig(String((req.query as any).accountId ?? '')));
+  app.get('/api/bulk/config', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
+    return getBulkConfig(accountId ?? '');
+  });
 
   app.put('/api/bulk/contents', { bodyLimit: 30 * 1024 * 1024 }, async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      return await saveBulkContent(String(body.accountId ?? ''), {
+      const accountId = scopedAccountId(req, reply, body.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await saveBulkContent(accountId ?? '', {
         id: body.id ? String(body.id) : undefined,
         body: body.body === undefined ? undefined : String(body.body),
         enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
@@ -1854,7 +2201,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/bulk/contents/:id', async (req, reply) => {
     try {
-      return deleteBulkContent(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return deleteBulkContent(accountId ?? '', String((req.params as any).id));
     } catch (e) {
       return fail(reply, e);
     }
@@ -1863,7 +2212,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/bulk/variables', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      return saveBulkVariables(String(body.accountId ?? ''), {
+      const accountId = scopedAccountId(req, reply, body.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return saveBulkVariables(accountId ?? '', {
         lettersLen: body.lettersLen,
         digitsLen: body.digitsLen,
         alnumLen: body.alnumLen,
@@ -1878,7 +2229,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/bulk/run', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      return await startBulkRun(String(body.accountId ?? ''), {
+      const accountId = scopedAccountId(req, reply, body.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await startBulkRun(accountId ?? '', {
         conversationIds: Array.isArray(body.conversationIds) ? body.conversationIds.map(String) : [],
         contentIds: Array.isArray(body.contentIds) ? body.contentIds.map(String) : [],
         customNumbers: Array.isArray(body.customNumbers) ? body.customNumbers.map(String) : [],
@@ -1894,21 +2247,31 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/bulk/stop', async (req, reply) => {
     try {
       const body = (req.body ?? {}) as any;
-      return stopBulkRun(String(body.accountId ?? ''), String(body.recordId ?? ''));
+      const accountId = scopedAccountId(req, reply, body.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return stopBulkRun(accountId ?? '', String(body.recordId ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
   });
 
-  app.get('/api/bulk/active', async (req) => getBulkActive(String((req.query as any).accountId ?? '')));
+  app.get('/api/bulk/active', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
+    return getBulkActive(accountId ?? '');
+  });
 
-  app.get('/api/bulk/records', async (req) =>
-    listBulkRecords(String((req.query as any).accountId ?? ''), Number((req.query as any).limit ?? 50)),
-  );
+  app.get('/api/bulk/records', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
+    return listBulkRecords(accountId ?? '', Number((req.query as any).limit ?? 50));
+  });
 
   app.get('/api/bulk/records/:id', async (req, reply) => {
     try {
-      const result = getBulkRecord(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      const result = getBulkRecord(accountId ?? '', String((req.params as any).id));
       if (!result) return reply.code(404).send({ error: '记录不存在' });
       return result;
     } catch (e) {
@@ -1919,15 +2282,24 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/profile', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await updateProfile(String(b.accountId ?? ''), { name: b.name, status: b.status });
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await updateProfile(accountId ?? '', { name: b.name, status: b.status });
     } catch (e) {
       return fail(reply, e);
     }
   });
 
-  app.get('/api/profile', async (req) => getStoredProfile(String((req.query as any).accountId ?? '')));
+  app.get('/api/profile', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
+    return getStoredProfile(accountId ?? '');
+  });
 
   app.post('/api/conversations/:id/product', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await sendProduct((req.params as any).id, String((req.body as any)?.productId ?? ''));
     } catch (e) {
@@ -1936,6 +2308,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/conversations/:id/group/requests', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await getGroupRequests((req.params as any).id);
     } catch (e) {
@@ -1944,6 +2319,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/group/requests/:requestId', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const participant = String((req.body as any)?.participant ?? (req.params as any).requestId ?? '');
       return await groupRequestAction(
@@ -1959,7 +2337,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/calls/link', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await createCallLink(String(b.accountId ?? ''), b.type === 'audio' ? 'audio' : 'video', Number(b.startTime) || Date.now());
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await createCallLink(accountId ?? '', b.type === 'audio' ? 'audio' : 'video', Number(b.startTime) || Date.now());
     } catch (e) {
       return fail(reply, e);
     }
@@ -1967,7 +2347,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/calls/:callId/reject', async (req, reply) => {
     try {
-      return await rejectCall(String((req.body as any)?.accountId ?? ''), String((req.params as any).callId));
+      const b = (req.body ?? {}) as any;
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await rejectCall(accountId ?? '', String((req.params as any).callId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -1975,6 +2358,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- poll / buttons / bulk ----------
   app.post('/api/conversations/:id/poll/vote', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const b = (req.body ?? {}) as any;
       return await votePoll((req.params as any).id, String(b.pollMessageId ?? ''), Array.isArray(b.options) ? b.options.map(String) : []);
@@ -1984,6 +2370,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/button', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const b = (req.body ?? {}) as any;
       return await clickButton((req.params as any).id, String(b.messageId ?? ''), String(b.buttonId ?? ''), b.text);
@@ -1995,6 +2384,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/messages/bulk', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
       const raw = Array.isArray(b.messages) ? b.messages : [];
       if (raw.length === 0) return reply.code(400).send({ error: '没有要发送的消息' });
       if (raw.length > 100) return reply.code(400).send({ error: '单次群发最多 100 个接收人' });
@@ -2004,7 +2395,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         .filter((m: any) => m.chatId && m.text)
         .map((m: any) => ({ chatId: m.chatId, type: 'text', content: { text: m.text } }));
       if (messages.length === 0) return reply.code(400).send({ error: '消息内容为空' });
-      return await sendBulk(String(b.accountId ?? ''), b.batchId ? String(b.batchId) : undefined, messages);
+      return await sendBulk(accountId ?? '', b.batchId ? String(b.batchId) : undefined, messages);
     } catch (e) {
       return fail(reply, e);
     }
@@ -2012,7 +2403,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/messages/bulk/:batchId', async (req, reply) => {
     try {
-      return await getBulkStatus(String((req.query as any).accountId ?? ''), String((req.params as any).batchId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getBulkStatus(accountId ?? '', String((req.params as any).batchId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2020,7 +2413,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/messages/bulk/:batchId/cancel', async (req, reply) => {
     try {
-      return await cancelBulk(String((req.body as any)?.accountId ?? ''), String((req.params as any).batchId));
+      const b = (req.body ?? {}) as any;
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await cancelBulk(accountId ?? '', String((req.params as any).batchId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2029,7 +2425,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- contacts: blocked / save / delete / search ----------
   app.get('/api/contacts/blocked', async (req, reply) => {
     try {
-      return await getBlockedContacts(String((req.query as any).accountId ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getBlockedContacts(accountId ?? '');
     } catch (e) {
       return fail(reply, e);
     }
@@ -2038,8 +2436,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/contacts/:contactId', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return await updateContact(
-        String(b.accountId ?? ''),
+        accountId ?? '',
         String((req.params as any).contactId),
         String(b.firstName ?? ''),
         b.lastName ? String(b.lastName) : undefined,
@@ -2051,7 +2451,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/contacts/:contactId', async (req, reply) => {
     try {
-      return await deleteContact(String((req.query as any).accountId ?? ''), String((req.params as any).contactId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await deleteContact(accountId ?? '', String((req.params as any).contactId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2059,9 +2461,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/search/remote', async (req, reply) => {
     try {
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       const q = String((req.query as any).q ?? '').trim();
       if (!q) return [];
-      return await searchGlobal(String((req.query as any).accountId ?? ''), q, Number((req.query as any).limit) || 50);
+      return await searchGlobal(accountId ?? '', q, Number((req.query as any).limit) || 50);
     } catch (e) {
       return fail(reply, e);
     }
@@ -2069,6 +2473,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- group extras ----------
   app.put('/api/conversations/:id/group/picture', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const b = (req.body ?? {}) as any;
       return await setGroupPicture((req.params as any).id, {
@@ -2081,6 +2488,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/conversations/:id/group/picture', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await deleteGroupPicture((req.params as any).id);
     } catch (e) {
@@ -2089,6 +2499,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.put('/api/conversations/:id/group/member-label', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await setMemberLabel((req.params as any).id, String((req.body as any)?.label ?? ''));
     } catch (e) {
@@ -2097,6 +2510,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/conversations/:id/group/invite/revoke', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await revokeGroupInvite((req.params as any).id);
     } catch (e) {
@@ -2106,7 +2522,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/groups/join-info', async (req, reply) => {
     try {
-      return await getGroupJoinInfo(String((req.query as any).accountId ?? ''), String((req.query as any).code ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getGroupJoinInfo(accountId ?? '', String((req.query as any).code ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2115,7 +2533,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/groups/join', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await joinGroup(String(b.accountId ?? ''), String(b.inviteCode ?? ''));
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await joinGroup(accountId ?? '', String(b.inviteCode ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2124,8 +2544,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- channel extras ----------
   app.get('/api/channels/:channelId', async (req, reply) => {
     try {
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return await getChannel(
-        String((req.query as any).accountId ?? ''),
+        accountId ?? '',
         String((req.params as any).channelId),
       );
     } catch (e) {
@@ -2136,7 +2558,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/channels/:channelId/admins/demote', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await demoteChannelAdmin(String(b.accountId ?? ''), String((req.params as any).channelId), String(b.userId ?? ''));
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await demoteChannelAdmin(accountId ?? '', String((req.params as any).channelId), String(b.userId ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2145,7 +2569,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/channels/:channelId/owner/transfer', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await transferChannelOwner(String(b.accountId ?? ''), String((req.params as any).channelId), String(b.userId ?? ''));
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await transferChannelOwner(accountId ?? '', String((req.params as any).channelId), String(b.userId ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2153,7 +2579,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/channels/:channelId/hard', async (req, reply) => {
     try {
-      return await deleteChannelById(String((req.query as any).accountId ?? ''), String((req.params as any).channelId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await deleteChannelById(accountId ?? '', String((req.params as any).channelId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2171,7 +2599,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- labels CRUD ----------
   app.get('/api/labels/:labelId', async (req, reply) => {
     try {
-      return await getLabel(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getLabel(accountId ?? '', String((req.params as any).labelId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2179,7 +2609,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/labels/:labelId/chats', async (req, reply) => {
     try {
-      return await getLabelChats(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await getLabelChats(accountId ?? '', String((req.params as any).labelId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2188,7 +2620,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/labels/:labelId', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await upsertLabel(String(b.accountId ?? ''), String((req.params as any).labelId), {
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await upsertLabel(accountId ?? '', String((req.params as any).labelId), {
         ...(typeof b.name === 'string' ? { name: b.name } : {}),
         ...(b.color !== undefined ? { color: Number(b.color) } : {}),
       });
@@ -2199,19 +2633,27 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/labels/:labelId', async (req, reply) => {
     try {
-      return await deleteLabel(String((req.query as any).accountId ?? ''), String((req.params as any).labelId));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await deleteLabel(accountId ?? '', String((req.params as any).labelId));
     } catch (e) {
       return fail(reply, e);
     }
   });
 
   // ---------- CRM-side labels (work on every engine) ----------
-  app.get('/api/local-labels', async (req) => listLocalLabels(String((req.query as any).accountId ?? '')));
+  app.get('/api/local-labels', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
+    return listLocalLabels(accountId ?? '');
+  });
 
   app.post('/api/local-labels', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return createLocalLabel(String(b.accountId ?? ''), String(b.name ?? ''), Number(b.color) || 0);
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return createLocalLabel(accountId ?? '', String(b.name ?? ''), Number(b.color) || 0);
     } catch (e) {
       return fail(reply, e);
     }
@@ -2220,7 +2662,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/local-labels/:id', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return updateLocalLabel(String(b.accountId ?? ''), String((req.params as any).id), {
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return updateLocalLabel(accountId ?? '', String((req.params as any).id), {
         ...(typeof b.name === 'string' ? { name: b.name } : {}),
         ...(b.color !== undefined ? { color: Number(b.color) } : {}),
       });
@@ -2231,21 +2675,31 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/local-labels/:id', async (req, reply) => {
     try {
-      return deleteLocalLabel(String((req.query as any).accountId ?? ''), String((req.params as any).id));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return deleteLocalLabel(accountId ?? '', String((req.params as any).id));
     } catch (e) {
       return fail(reply, e);
     }
   });
 
-  app.get('/api/local-labels/:id/conversations', async (req) =>
-    listLocalLabelConversations(String((req.query as any).accountId ?? ''), String((req.params as any).id)),
-  );
+  app.get('/api/local-labels/:id/conversations', async (req, reply) => {
+    const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+    if (accountId === STAFF_DENIED) return reply;
+    return listLocalLabelConversations(accountId ?? '', String((req.params as any).id));
+  });
 
-  app.get('/api/conversations/:id/local-labels', async (req) =>
-    getConversationLocalLabels(String((req.params as any).id)),
-  );
+  app.get('/api/conversations/:id/local-labels', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
+    return getConversationLocalLabels(String((req.params as any).id));
+  });
 
   app.post('/api/conversations/:id/local-labels', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return addConversationLocalLabel(
         String((req.params as any).id),
@@ -2257,6 +2711,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.delete('/api/conversations/:id/local-labels/:labelId', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return removeConversationLocalLabel(
         String((req.params as any).id),
@@ -2270,13 +2727,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- provider templates ----------
   app.get('/api/provider-templates', async (req, reply) => {
     try {
-      return await listProviderTemplates(String((req.query as any).accountId ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await listProviderTemplates(accountId ?? '');
     } catch (e) {
       return fail(reply, e);
     }
   });
 
   app.post('/api/conversations/:id/template', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       const b = (req.body ?? {}) as any;
       return await sendProviderTemplate((req.params as any).id, {
@@ -2292,8 +2754,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- catalog product ----------
   app.get('/api/catalog/products/:productId', async (req, reply) => {
     try {
-      const accountId = String((req.query as any).accountId ?? '');
-      const list = await getCatalogProducts(accountId, String((req.query as any).chatId ?? '') || undefined);
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      const list = await getCatalogProducts(accountId ?? '', String((req.query as any).chatId ?? '') || undefined);
       return list.find((p: any) => String(p.id) === String((req.params as any).productId)) ?? null;
     } catch (e) {
       return fail(reply, e);
@@ -2303,8 +2766,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // ---------- status detail ----------
   app.get('/api/status/:id', async (req, reply) => {
     try {
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
       return await getStatusDetail(
-        String((req.query as any).accountId ?? ''),
+        accountId ?? '',
         String((req.params as any).id),
       );
     } catch (e) {
@@ -2316,7 +2781,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/presence', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await setPresence(String(b.accountId ?? ''), b.available !== false);
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await setPresence(accountId ?? '', b.available !== false);
     } catch (e) {
       return fail(reply, e);
     }
@@ -2325,7 +2792,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/profile/picture', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await updateProfilePicture(String(b.accountId ?? ''), {
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await updateProfilePicture(accountId ?? '', {
         base64: String(b.base64 ?? ''),
         mimetype: String(b.mimetype ?? 'image/jpeg'),
       });
@@ -2336,13 +2805,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/profile/picture', async (req, reply) => {
     try {
-      return await deleteProfilePicture(String((req.query as any).accountId ?? ''));
+      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await deleteProfilePicture(accountId ?? '');
     } catch (e) {
       return fail(reply, e);
     }
   });
 
   app.post('/api/conversations/:id/pin', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
     try {
       return await pinChat((req.params as any).id, (req.body as any)?.pinned !== false);
     } catch (e) {
@@ -2353,7 +2827,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/media/convert/voice', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await convertVoice(String(b.accountId ?? ''), String(b.base64 ?? ''));
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await convertVoice(accountId ?? '', String(b.base64 ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2362,7 +2838,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/media/convert/video', async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
-      return await convertVideo(String(b.accountId ?? ''), String(b.base64 ?? ''));
+      const accountId = scopedAccountId(req, reply, b.accountId);
+      if (accountId === STAFF_DENIED) return reply;
+      return await convertVideo(accountId ?? '', String(b.base64 ?? ''));
     } catch (e) {
       return fail(reply, e);
     }
@@ -2370,6 +2848,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- dev / demo ----------
   app.post('/api/dev/simulate', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const body = (req.body ?? {}) as any;
     const accounts = listAccounts();
     // Only available while the demo (mock) account exists. It writes a fake
@@ -2393,6 +2872,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   /** Full data export (backup). Secrets are included — treat the file as a credential. */
   app.get('/api/export', async (req, reply) => {
+    if (staffAccountId(req)) return denyStaff(reply);
     const db = getDb();
     const tables = ['accounts', 'contacts', 'conversations', 'messages', 'templates', 'ai_configs', 'settings'];
     const dump: Record<string, unknown[]> = {};
@@ -2413,7 +2893,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.49',
+    version: '0.9.50',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

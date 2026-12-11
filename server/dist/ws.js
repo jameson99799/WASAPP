@@ -13,7 +13,33 @@
 const clients = new Set();
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 const HEARTBEAT_MS = 30_000;
-export function addClient(socket) {
+/** Maps a conversationId to its accountId for events that only carry the chat. */
+let accountResolver = null;
+export function setConversationAccountResolver(fn) {
+    accountResolver = fn;
+}
+/** Best-effort account ownership of a realtime event, for staff scoping. */
+function eventAccountId(event) {
+    if (typeof event?.accountId === 'string' && event.accountId)
+        return event.accountId;
+    if (typeof event?.conversation?.accountId === 'string' && event.conversation.accountId)
+        return event.conversation.accountId;
+    if (typeof event?.job?.accountId === 'string' && event.job.accountId)
+        return event.job.accountId;
+    const conversationId = event?.conversationId ?? event?.job?.conversationId ?? event?.conversation?.id;
+    if (typeof conversationId === 'string' && conversationId && accountResolver) {
+        try {
+            return accountResolver(conversationId);
+        }
+        catch {
+            return null;
+        }
+    }
+    return null;
+}
+export function addClient(socket, meta = {}) {
+    if (meta?.staffAccountId)
+        socket.staffAccountId = meta.staffAccountId;
     clients.add(socket);
     socket.isAlive = true;
     socket.on?.('pong', () => {
@@ -28,6 +54,13 @@ export function broadcast(event) {
         if (client.readyState !== 1) {
             clients.delete(client);
             continue;
+        }
+        if (client.staffAccountId) {
+            // Staff devices never learn about other accounts, not even that an
+            // event happened. Unresolvable events are withheld rather than leaked.
+            const accountId = eventAccountId(event);
+            if (!accountId || accountId !== client.staffAccountId)
+                continue;
         }
         // A client that stopped reading must not grow the process heap. 4 MB of
         // pending frames is far past anything the UI needs; reconnects re-sync.

@@ -32,7 +32,22 @@ function sameConversation(a: Conversation, b: Conversation): boolean {
 /** Persisted workspace account: every list and write action is scoped to it. */
 const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
 
+/** Role of the current login: 'admin' sees everything, 'staff' is bound to one
+ * WhatsApp account the admin assigned (server enforces; UI follows). */
+export type LoginRole = 'admin' | 'staff';
+
+export function currentLoginRole(): LoginRole {
+  return localStorage.getItem('wa_role') === 'staff' ? 'staff' : 'admin';
+}
+
+export function currentStaffAccountId(): string {
+  return currentLoginRole() === 'staff' ? localStorage.getItem('wa_staff_account') ?? '' : '';
+}
+
 function resolveActiveAccount(list: Account[], current: string): string {
+  const staffAccount = currentStaffAccountId();
+  // A staff workspace is pinned to its bound account, always.
+  if (staffAccount) return list.some((a) => a.id === staffAccount) ? staffAccount : '';
   const ids = new Set(list.map((a) => a.id));
   if (current && ids.has(current)) return current;
   const saved = localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '';
@@ -69,6 +84,7 @@ export default function App() {
   });
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [role] = useState<LoginRole>(() => currentLoginRole());
   const settingsOpenRef = useRef(false);
   settingsOpenRef.current = settingsOpen;
 
@@ -216,6 +232,9 @@ export default function App() {
    * pane must never keep showing another account's conversation.
    */
   const selectAccount = useCallback((id: string) => {
+    // Staff workspaces are pinned to their bound account; there is nothing to
+    // switch (the server also refuses foreign account ids).
+    if (currentStaffAccountId()) return;
     const next = String(id ?? '');
     accountRef.current = next;
     if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
@@ -1201,6 +1220,7 @@ export default function App() {
           accounts={accounts}
           aiConfigs={aiConfigs}
           settings={settings}
+          role={role}
           activeAccount={activeAccount}
           onAccountChange={selectAccount}
           onClose={() => setSettingsOpen(false)}

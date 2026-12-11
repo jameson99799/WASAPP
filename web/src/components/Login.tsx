@@ -57,8 +57,17 @@ export function Login({ onLogin }: { onLogin: () => void }) {
     setError('');
     try {
       setApiBase(server.trim());
-      const res = await post<{ token: string }>('/auth/login', { key: key.trim() });
+      const res = await post<{ token: string; role?: string; accountId?: string; label?: string }>('/auth/login', { key: key.trim() });
       setToken(res.token);
+      // The server tells us whether this key was an admin access key or a
+      // staff login bound to one WhatsApp account; the UI follows it.
+      localStorage.setItem('wa_role', res.role === 'staff' ? 'staff' : 'admin');
+      if (res.role === 'staff' && res.accountId) {
+        localStorage.setItem('wa_staff_account', res.accountId);
+        localStorage.setItem('wa_active_account', res.accountId);
+      } else {
+        localStorage.removeItem('wa_staff_account');
+      }
       onLogin();
     } catch (e: any) {
       setError(e.message ?? '登录失败');
