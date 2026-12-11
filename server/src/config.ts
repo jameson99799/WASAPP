@@ -31,6 +31,8 @@ export const config = {
   tokenSecret: process.env.TOKEN_SECRET ?? 'wa-crm-local-secret-change-me',
   dataDir,
   openwaDbPath: process.env.OPENWA_DB_PATH ?? '',
+  // 网关管理密钥文件（data/.api-key）；同机部署时 CRM 可直接读取并展示。
+  openwaApiKeyPath: process.env.OPENWA_API_KEY_PATH ?? '',
   publicBaseUrl: (process.env.PUBLIC_BASE_URL ?? '').replace(/\/+$/, ''),
   webhookSecret: process.env.WEBHOOK_SECRET ?? '',
   webDist: path.resolve(process.cwd(), '..', 'web', 'dist'),

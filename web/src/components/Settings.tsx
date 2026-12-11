@@ -175,6 +175,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   useEffect(() => {
     if (!qr) return;
     let stopped = false;
+    let timer: number | undefined;
     const tick = async () => {
       try {
         const r = await get<{ status: string; qrCode?: string }>(`/accounts/${qr.account.id}/qr`);
@@ -185,13 +186,20 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
           onToast('ok', '账号已连接');
           await onRefresh();
           setQr(null);
+          return;
         }
       } catch {
         /* QR not ready yet */
       }
+      // Chain the next poll only after this one settles: a slow gateway
+      // (fresh session still starting) must not stack overlapping requests.
+      if (!stopped) timer = window.setTimeout(tick, 2500);
     };
-    const timer = setInterval(tick, 2500);
-    return () => { stopped = true; clearInterval(timer); };
+    timer = window.setTimeout(tick, 2500);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, [qr?.account.id]);
 
   function openNewAi() {
@@ -302,6 +310,17 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     }
   }
 
+  /** 从同机的 OpenWA 网关读取管理密钥（data/.api-key），自动填入表单。 */
+  async function readGatewayKey() {
+    try {
+      const r = await get<{ key: string }>('/openwa-api-key');
+      setAccForm((f) => ({ ...f, apiKey: r.key }));
+      onToast('ok', '已读取网关密钥（该密钥由网关首次启动生成，长期有效）');
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取失败');
+    }
+  }
+
   async function saveAccount() {
     if (!accForm.name.trim()) return onToast('err', '请填写账号名称');
     const config: Record<string, any> =
@@ -327,7 +346,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   async function connect(acc: Account) {
     try {
       const r = await post<{ status: string; qrCode?: string }>(`/accounts/${acc.id}/connect`);
-      if (r.qrCode) {
+      // A just-started gateway can report qr_ready before the image exists.
+      // Keep the scan sheet open and let the 2.5s poll fill in the code; only
+      // skip the sheet when the session is genuinely online.
+      if (r.qrCode || (acc.provider === 'openwa' && !isOnlineStatus(r.status))) {
         setPairCode(null);
         setQr({ account: acc, qrCode: r.qrCode, status: r.status });
       } else {
@@ -1289,6 +1311,10 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               </Field>
               <Field label="OpenWA API Key">
                 <input className="input" type="password" value={accForm.apiKey} onChange={(e) => setAccForm({ ...accForm, apiKey: e.target.value })} />
+                <button className="btn" onClick={() => void readGatewayKey()} title="读取网关密钥">
+                  读取网关密钥
+                </button>
+                <p className="muted">密钥由网关首次启动生成、长期不变；CRM 与网关同机时点一下即可自动填入。</p>
               </Field>
             </>
           )}

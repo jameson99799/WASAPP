@@ -117,6 +117,33 @@ export function deleteAccount(id) {
     }
 }
 /**
+ * OpenWA 网关的管理密钥（data/.api-key）。网关首次启动时生成一次并长期有效，
+ * CRM 与网关同机部署时可直接读取，免去 SSH 查看文件的步骤。
+ * 查找顺序：OPENWA_API_KEY_PATH 环境变量 → OPENWA_DB_PATH 同目录 → 仓库相邻的 OpenWA 目录。
+ */
+export function getOpenwaApiKey() {
+    const candidates = [];
+    if (config.openwaApiKeyPath)
+        candidates.push(path.resolve(config.openwaApiKeyPath));
+    if (config.openwaDbPath)
+        candidates.push(path.join(path.dirname(path.resolve(config.openwaDbPath)), '.api-key'));
+    candidates.push(path.resolve(process.cwd(), '..', 'OpenWA', 'data', '.api-key'));
+    candidates.push(path.resolve(process.cwd(), 'OpenWA', 'data', '.api-key'));
+    for (const candidate of candidates) {
+        try {
+            if (!existsSync(candidate))
+                continue;
+            const key = readFileSync(candidate, 'utf8').trim();
+            if (key)
+                return key;
+        }
+        catch {
+            /* try the next candidate */
+        }
+    }
+    throw new Error('未找到 OpenWA 网关密钥文件（data/.api-key）。若网关在另一台服务器，请在网关机上执行 sudo cat <网关目录>/data/.api-key；或在网关 .env 设置 API_MASTER_KEY。');
+}
+/**
  * Unlinks the WhatsApp device before the local rows go away. Deleting an
  * account used to leave the session running inside OpenWA: the phone kept
  * showing a linked device, and the gateway kept a Baileys/Chromium engine alive

@@ -279,7 +279,12 @@ function mediaPlaceholder(type: string): string {
 }
 
 function isOnline(status: string): boolean {
-  return /connected|ready|authenticated|online|open/i.test(status || '');
+  // Exact match only: `qr_ready` contains "ready" but means the opposite (the
+  // session is waiting for a scan). A substring test here made connect()
+  // return early and the UI only showed "状态：qr_ready" with no QR sheet.
+  return ['connected', 'ready', 'authenticated', 'online', 'open'].includes(
+    (status || '').trim().toLowerCase(),
+  );
 }
 
 /** Normalizes WhatsApp timestamps (seconds or milliseconds) to milliseconds. */
@@ -545,22 +550,27 @@ export const openWaProvider: WhatsAppProvider = {
 
     await startSession(account, sessionId);
 
-    const current = await readSessionStatus(account, sessionId);
-    if (isOnline(current)) {
-      return { status: current, sessionId };
-    }
-
-    const { res: qrRes, data: qr } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/qr`, 20_000, 0);
-    if (qrRes.ok) {
-      return { status: String(qr.status ?? 'qr_ready'), qrCode: qr.qrCode, sessionId };
-    }
-
-    // No QR means either "not ready yet" or "already authenticated" (HTTP 400).
-    // Poll briefly so a transient "starting" settles into the real state.
     let status = await readSessionStatus(account, sessionId);
-    for (let i = 0; i < 4 && !isOnline(status) && /start|connect|init|pending|qr/i.test(status); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+    if (isOnline(status)) {
+      return { status, sessionId };
+    }
+
+    // `qr_ready` can be reported a moment before the engine actually has a code
+    // (GET /qr answers 400 until then). Retry both calls for a few seconds:
+    // returning qr_ready without a code used to leave the UI with just a toast
+    // and no scan sheet.
+    const qrPath = `/sessions/${encodeURIComponent(sessionId)}/qr`;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const { res, data } = await scheduledRead(account, qrPath, 20_000, 0);
+      const qrCode = typeof data?.qrCode === 'string' ? data.qrCode : '';
+      if (res.ok && qrCode) {
+        return { status: String(data.status ?? status ?? 'qr_ready'), qrCode, sessionId };
+      }
+      if (isOnline(status)) return { status, sessionId };
+      if (!/start|connect|init|pending|qr/i.test(status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 1500));
       status = await readSessionStatus(account, sessionId);
+      if (isOnline(status)) return { status, sessionId };
     }
     return { status, sessionId };
   },

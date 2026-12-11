@@ -14,7 +14,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(tempRoot, 'wa-sync-settings-'));
 process.env.SEED_DEMO = '0';
 process.env.OPENWA_READ_INTERVAL_MS = '0';
 const service = await import('../server/dist/service.js');
-const { listChats, readSessionStatus } = await import('../server/dist/providers/openwa.js');
+const { listChats, openWaProvider, readSessionStatus } = await import('../server/dist/providers/openwa.js');
 const { getDb } = await import('../server/dist/db.js');
 const db = getDb();
 const require = createRequire(new URL('../server/package.json', import.meta.url));
@@ -116,6 +116,38 @@ test('session status polling shares the history request allowance', async (t) =>
   const pa = { id: 'status', config: { baseUrl: 'http://status-pacing.invalid/api' } };
   await Promise.all([listChats(pa, 'one'), readSessionStatus(pa, 'two')]);
   assert.ok(Math.abs(starts[1] - starts[0]) >= 35);
+});
+
+test('connect fetches the QR when the gateway reports qr_ready', async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path === '/api/sessions') return Response.json({ id: 'qr-session' });
+    if (path.endsWith('/start')) return Response.json({ status: 'starting' });
+    if (path.endsWith('/qr')) return Response.json({ status: 'qr_ready', qrCode: 'data:image/png;base64,qr' });
+    return Response.json({ id: 'qr-session', status: 'qr_ready' });
+  });
+  const pa = { id: 'qr', name: 'QR Test', provider: 'openwa', config: { baseUrl: 'http://qr.invalid/api' } };
+  const result = await openWaProvider.connect(pa);
+  assert.equal(result.status, 'qr_ready');
+  assert.equal(result.qrCode, 'data:image/png;base64,qr');
+  assert.ok(calls.includes('/api/sessions/qr-session/qr'), 'qr_ready must not be treated as online');
+});
+
+test('connect skips the QR request for an already connected session', async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path === '/api/sessions') return Response.json({ id: 'ready-session' });
+    if (path.endsWith('/start')) return Response.json({ status: 'connected' });
+    return Response.json({ id: 'ready-session', status: 'connected' });
+  });
+  const pa = { id: 'ready', name: 'Ready Test', provider: 'openwa', config: { baseUrl: 'http://ready.invalid/api' } };
+  const result = await openWaProvider.connect(pa);
+  assert.deepEqual(result, { status: 'connected', sessionId: 'ready-session' });
+  assert.equal(calls.some((path) => path.endsWith('/qr')), false);
 });
 
 test('exhausted gateway throttling is a structured rate-limit error', async (t) => {

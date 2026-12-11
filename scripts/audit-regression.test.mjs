@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const tempRoot = path.join(process.env.LOCALAPPDATA || process.cwd(), 'Temp', 'opencode');
@@ -12,6 +12,10 @@ process.env.SEED_DEMO = '0';
 process.env.ACCESS_KEY = 'audit-local-key';
 process.env.TOKEN_SECRET = 'audit-local-secret';
 process.env.WEBHOOK_SECRET = 'audit-local-webhook-secret';
+// 网关密钥文件：与生产同构（同机部署时 CRM 直接读取 data/.api-key）。
+mkdirSync(path.join(process.env.DATA_DIR, 'gateway'), { recursive: true });
+writeFileSync(path.join(process.env.DATA_DIR, 'gateway', '.api-key'), 'owa_k1_audit-gateway-key\n');
+process.env.OPENWA_API_KEY_PATH = path.join(process.env.DATA_DIR, 'gateway', '.api-key');
 
 const require = createRequire(new URL('../server/package.json', import.meta.url));
 const app = require('fastify')();
@@ -43,6 +47,12 @@ test('login cleanup preserves recent failed attempts under many client IPs', asy
   for (let i = 0; i < 1001; i++) await login(`198.51.${Math.floor(i / 250)}.${i % 250 + 1}`);
   for (let i = 0; i < 4; i++) await login('198.51.0.1');
   assert.equal((await login('198.51.0.1', 'audit-local-key')).statusCode, 429);
+});
+
+test('openwa api key endpoint returns the gateway key file contents', async () => {
+  const res = await inject('GET', '/api/openwa-api-key');
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().key, 'owa_k1_audit-gateway-key');
 });
 
 test('catalog network errors are structured Chinese 502 responses', async () => {

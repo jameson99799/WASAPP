@@ -33,6 +33,7 @@ import {
   getBlockedContacts,
   getBulkStatus,
   getChannel,
+  getOpenwaApiKey,
   getGroupJoinInfo,
   getLabel,
   getLabelChats,
@@ -1288,6 +1289,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
   });
 
+  // OpenWA 网关管理密钥（登录用户可见）：同机部署时直接读取网关的 data/.api-key，
+  // 新增账号免 SSH。密钥长期不变；网关在别的机器上时返回带 SSH 命令的中文报错。
+  app.get('/api/openwa-api-key', async (req, reply) => {
+    try {
+      return { key: getOpenwaApiKey() };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   // ---------- webhooks (public) ----------
   const WEBHOOK_STATUS_ORDER = ['pending', 'sent', 'delivered', 'read', 'failed', 'deleted'];
   function likeEscape(value: string): string {
@@ -2386,7 +2397,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.44',
+    version: '0.9.46',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

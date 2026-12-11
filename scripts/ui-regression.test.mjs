@@ -94,8 +94,15 @@ const server = createServer(async (req, res) => {
     }
     else if (endpoint === '/version') result = { version: '0.9.38', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
-    else if (endpoint.endsWith('/connect')) result = { status: 'qr', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
-    else if (endpoint.endsWith('/qr')) { state.qrPolls++; result = { status: 'disconnected' }; }
+    else if (endpoint.endsWith('/connect')) result = state.qrDelayed
+      ? { status: 'qr_ready' }
+      : { status: 'qr', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
+    else if (endpoint.endsWith('/qr')) {
+      state.qrPolls++;
+      result = state.qrDelayed
+        ? { status: 'qr_ready', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' }
+        : { status: 'disconnected' };
+    }
     else if (endpoint === '/status') {
       const accountId = url.searchParams.get('accountId');
       if (state.statusErrors?.[accountId]) {
@@ -213,6 +220,7 @@ const server = createServer(async (req, res) => {
       m[key] = `New translation ${state.translateRequests.length}`;
       result = m;
     }
+    else if (endpoint === '/openwa-api-key') result = { key: 'owa_k1_fixture-gateway-key' };
     else if (endpoint === '/labels' || endpoint.endsWith('/labels') || endpoint.endsWith('/pinned')) result = [];
     else if (endpoint.endsWith('/read') || endpoint.endsWith('/typing')) result = { ok: true };
     else { status = 404; result = { error: `Fixture route missing: ${endpoint}` }; }
@@ -281,6 +289,21 @@ test('disconnected account does not offer device logout', async (t) => {
   await rail(page, 0);
   await clickText(page, '.settings-tabs button', '账号');
   assert.equal(await page.$$eval('[title="解绑设备，保留本机聊天记录"]', (els) => els.length), 1);
+});
+
+test('the add-account form can pull the gateway API key with one click', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '账号');
+  await page.click('[title="新增账号"]');
+  await page.waitForSelector('[title="读取网关密钥"]');
+  assert.equal(await page.$eval('[title="新增账号"] ~ * [type="password"], .sheet [type="password"]', (el) => el.value), '');
+  await page.click('[title="读取网关密钥"]');
+  await page.waitForFunction(() => {
+    const input = document.querySelector('.sheet [type="password"]');
+    return input && input.value === 'owa_k1_fixture-gateway-key';
+  });
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /已读取网关密钥/);
 });
 
 test('a newer failed refresh does not discard the successful opening message response', async (t) => {
@@ -381,6 +404,22 @@ test('disconnected QR polls keep the scan dialog open', async (t) => {
   await page.waitForResponse((res) => res.url().endsWith('/account-a/qr'));
   await page.waitForNetworkIdle();
   assert.ok(await page.$('.sheet'), 'offline QR polling must not announce a connection');
+});
+
+test('qr_ready without an immediate code still opens the scan sheet', async (t) => {
+  const page = await pageFor(t);
+  scenario.qrDelayed = true;
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '账号');
+  await clickText(page, '.card-actions button', '连接');
+  // The connect response has no image yet: the sheet must still open with the
+  // placeholder, and the poll must fill the QR in without a manual refresh.
+  await page.waitForSelector('.sheet .qr-placeholder');
+  await page.waitForFunction(() => {
+    const img = document.querySelector('.sheet .qr-box img');
+    return Boolean(img && (img.getAttribute('src') ?? '').startsWith('data:image/png'));
+  });
+  assert.match(await page.$eval('.sheet .qr-box .kv code', (el) => el.textContent), /qr_ready/);
 });
 
 test('bulk custom numbers load before automatic persistence and stay isolated by account', async (t) => {
