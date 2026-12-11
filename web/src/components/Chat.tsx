@@ -52,37 +52,7 @@ interface SyncJobInfo {
   fetched: number;
   inserted?: number;
   error?: string;
-  finishedAt?: number;
 }
-
-/**
- * A finished sync banner shows ONCE per run: five seconds after the run
- * completes, then never again — not when the operator switches chats and back,
- * not after a page reload. The gateway job row carries no id, so a record is
- * keyed by status + finishedAt and remembered per conversation in
- * localStorage (in-memory fallback for restricted storage).
- */
-const dismissedSyncRecords = new Set<string>();
-const syncRecordKey = (job: SyncJobInfo | null | undefined): string =>
-  `job:${job?.status ?? ''}:${job?.finishedAt ?? job?.fetched ?? 0}`;
-const syncDismissed = (conversationId: string, job: SyncJobInfo): boolean => {
-  const key = `${conversationId}|${syncRecordKey(job)}`;
-  if (dismissedSyncRecords.has(key)) return true;
-  try {
-    return localStorage.getItem(`wa_sync_seen:${conversationId}`) === syncRecordKey(job);
-  } catch {
-    return false;
-  }
-};
-const markSyncDismissed = (conversationId: string, job: SyncJobInfo): void => {
-  const key = `${conversationId}|${syncRecordKey(job)}`;
-  dismissedSyncRecords.add(key);
-  try {
-    localStorage.setItem(`wa_sync_seen:${conversationId}`, syncRecordKey(job));
-  } catch {
-    /* memory only */
-  }
-};
 
 export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
   const [text, setText] = useState('');
@@ -980,9 +950,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       try {
         const r = await get<SyncJobInfo>(`/conversations/${conversation.id}/sync-status`);
         if (cancelled) return;
-        // A record the operator has already seen must never come back through
-        // the status poll; a NEW sync has a new finishedAt and adopts normally.
-        if (r && r.status !== 'running' && syncDismissed(conversation.id, r)) return;
+        // 已完成的记录只在「本页面正在跟进这次同步」时采纳（用于收尾 + toast）；
+        // 打开会话时从持久化记录里读到的旧完成记录一律忽略——
+        // 用户要求彻底去掉「已同步 N 条」横幅。
+        if (r && r.status !== 'running' && r.status !== 'error') {
+          if (syncJob?.status === 'running') setSyncJob(r);
+          return;
+        }
         setSyncJob(r);
       } catch {
         /* ignore */
@@ -1006,27 +980,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       void onRefreshMessages();
       if (status === 'done') onToast('ok', `同步完成：${syncJob?.fetched ?? 0} 条`);
       else onToast('err', `同步失败：${syncJob?.error ?? ''}`);
+      // 完成即收起：进度横幅在同步结束时消失，只用 toast 确认。
+      setSyncJob(null);
     }
     prevSync.current = status;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncJob?.status]);
-
-  /**
-   * A finished sync banner shows once per run: five seconds after it appears
-   * (fresh completion or a first-ever adoption from the persisted record), it
-   * is taken down and remembered — the status poll keeps returning the record,
-   * but chat switches and page reloads must not show it again. Failed records
-   * stay until handled.
-   */
-  useEffect(() => {
-    if (!syncJob || syncJob.status !== 'done') return;
-    const seen = syncJob;
-    const timer = window.setTimeout(() => {
-      markSyncDismissed(conversation.id, seen);
-      setSyncJob(null);
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [syncJob]);
 
   function grow() {
     const ta = taRef.current;
@@ -1886,14 +1845,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         </div>
       )}
 
-      {syncJob && (syncJob.status === 'running' || syncJob.status === 'done' || syncJob.status === 'error') && (
+      {syncJob && (syncJob.status === 'running' || syncJob.status === 'error') && (
         <div className="sync-banner">
           <span>
             {syncJob.status === 'running'
               ? `同步中 ${syncJob.fetched}/${syncJob.total || '…'}`
-              : syncJob.status === 'done'
-                ? `已同步 ${syncJob.fetched} 条`
-                : `同步失败：${syncJob.error ?? ''}`}
+              : `同步失败：${syncJob.error ?? ''}`}
           </span>
           {syncJob.status === 'running' && (
             <span className="sync-bar">
