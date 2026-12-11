@@ -168,6 +168,10 @@ CREATE TABLE IF NOT EXISTS staff_users (
   account_id TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS template_groups (
+  name TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auth_sessions (
   session_id TEXT PRIMARY KEY,
   role TEXT NOT NULL DEFAULT 'admin',

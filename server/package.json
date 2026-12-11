@@ -1,6 +1,6 @@
 {
   "name": "wa-crm-server",
-  "version": "0.9.57",
+  "version": "0.9.58",
   "private": true,
   "type": "module",
   "scripts": {

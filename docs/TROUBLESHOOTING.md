@@ -603,6 +603,10 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**状态探测每登录只跑一轮**（`statusProbeDone`），不要做成轮询；探测只对 `provider==='openwa'` 且状态非在线的账号发。QR 轮询 tick 里服务端已在写库（accountQr → updateAccountConfig），不要在前端重复写。
     验证：134 项服务端 + 76 项浏览器回归（新增：登录自动探测两个非在线账号、设置话术管理标签管理员/员工可见）全部通过；APK 0.9.57 / code 106。
 
+90. **话术分组管理**（0.9.58）：① 同步开关的可见性语义改为"共享开关"——关闭后员工 `GET /api/templates` 只返回自己的（不再包含 admin 的话术），打开即恢复共享；② `template_groups` 表保存"空分组"（分组可以没有话术而存在）；`GET /api/templates/groups` 返回 `[{name,count}]`（表内空分组 + 模板 distinct category 汇总，员工视角按其可见范围计数）；`POST /api/templates/groups`（重名/与现有 category 冲突 400）、`DELETE /api/templates/groups/:name`（非空 400 带 remaining）、`POST /api/templates/groups/purge`（删除分组及全部话术）、`POST /api/templates/groups/move`（{from,to,ids?} 移动话术，ids 为空则全移）。前端：添加/编辑话术的分类改为下拉（现有分组+新建分组 prompt）；设置 → 话术管理新增「标签分组管理」卡：新增、删除（非空时弹出移动 sheet——多选/全选/取消全选 + 目标分组 + 移动后自动删空分组，或连同话术删除）；全部适配手机端（列表与按钮堆叠布局）。删除/移动仅管理员。
+    红线：`GET /api/templates/groups/:name`（分组详情含话术清单）必须注册在 `DELETE /:name` 之后也可用——新增路由后**必须重新 `npm run build --prefix server`**，否则 dist 缺路由返回 404（本次测过一次）。分组的"计数"按员工可见范围计算，同步关闭时员工看到的分组计数只含自己的话术。
+    验证：136 项服务端回归（templates-regression 新增 2 项：分组建/删/移动/清除全流程、同步关闭时员工只见自己）+ 76 项浏览器回归全部通过；APK 0.9.58 / code 107。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

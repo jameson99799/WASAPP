@@ -42,8 +42,7 @@ const wangId = wang.staffUserId ?? null;
 assert.ok(wangId, 'staff login must carry its user id for grouping');
 
 test('staff-added templates sync into the admin view grouped by employee', async () => {
-  const made = await app.inject({ method: 'POST', url: '/api/templates', payload: { title: 'Wang greeting', body: 'Hello!', category: '问候' }, headers: wangHeaders });
-  assert.equal(made.statusCode, 200, made.body);
+  const made = await app.inject({ method: 'POST', url: '/api/templates', payload: { title: 'Wang greeting', body: 'Hello!', category: '问候' }, headers: wangHeaders });  assert.equal(made.statusCode, 200, made.body);
   assert.equal(made.json().owner, wangId);
   assert.match(made.json().ownerName, /小王/);
   // Admin sees it grouped; staff sees admin templates too (read-only shared).
@@ -113,6 +112,46 @@ test('staff export contains only its own group and imports land there', async ()
   assert.equal(reimport.statusCode, 200, reimport.body);
   const list = (await app.inject({ method: 'GET', url: '/api/templates', headers: adminHeaders })).json();
   assert.ok(list.some((t) => t.title === 'Wang own import' && t.owner === wangId), 'staff import lands in the staff group automatically');
+});
+
+test('template groups can be created, emptied, moved and purged', async () => {
+  // Admin creates an empty group.
+  const made = await app.inject({ method: 'POST', url: '/api/templates/groups', payload: { name: '新分组' }, headers: adminHeaders });
+  assert.equal(made.statusCode, 200, made.body);
+  const dupe = await app.inject({ method: 'POST', url: '/api/templates/groups', payload: { name: '通用' }, headers: adminHeaders });
+  assert.equal(dupe.statusCode, 400, 'a group with scripts already exists');
+  const list = (await app.inject({ method: 'GET', url: '/api/templates/groups', headers: adminHeaders })).json();
+  assert.ok(list.some((g) => g.name === '新分组' && g.count === 0));
+  // Deleting a non-empty group is refused with the script count.
+  const refused = await app.inject({ method: 'DELETE', url: `/api/templates/groups/${encodeURIComponent('通用')}`, headers: adminHeaders });
+  assert.equal(refused.statusCode, 400, refused.body);
+  // Move the scripts away, then the group deletes cleanly.
+  const moved = await app.inject({ method: 'POST', url: '/api/templates/groups/move', payload: { from: '通用', to: '新分组' }, headers: adminHeaders });
+  assert.equal(moved.statusCode, 200, moved.body);
+  assert.ok(moved.json().moved >= 1);
+  const detail = (await app.inject({ method: 'GET', url: `/api/templates/groups/${encodeURIComponent('新分组')}`, headers: adminHeaders })).json();
+  assert.equal(detail.count, moved.json().moved);
+  const del = await app.inject({ method: 'DELETE', url: `/api/templates/groups/${encodeURIComponent('通用')}`, headers: adminHeaders });
+  assert.equal(del.statusCode, 200);
+  // Purge removes the group and everything in it.
+  await app.inject({ method: 'POST', url: '/api/templates/groups/purge', payload: { name: '新分组' }, headers: adminHeaders });
+  assert.equal((await app.inject({ method: 'GET', url: '/api/templates/groups', headers: adminHeaders })).json().some((g) => g.name === '新分组'), false);
+  const staffList = (await app.inject({ method: 'GET', url: '/api/templates', headers: wangHeaders })).json();
+  assert.ok(staffList.every((t) => t.category !== '新分组'), 'purged scripts are gone');
+  assert.equal((await app.inject({ method: 'POST', url: '/api/templates/groups/move', payload: { from: 'a', to: 'b' }, headers: wangHeaders })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'DELETE', url: `/api/templates/groups/${encodeURIComponent('导入')}`, headers: wangHeaders })).statusCode, 403);
+});
+
+test('sync off hides admin scripts from staff', async () => {
+  const off = await app.inject({ method: 'PUT', url: '/api/settings', payload: { staffTemplatesSync: false }, headers: adminHeaders });
+  assert.equal(off.statusCode, 200);
+  const staffList = (await app.inject({ method: 'GET', url: '/api/templates', headers: wangHeaders })).json();
+  assert.ok(staffList.every((t) => t.owner === wangId), 'sync off must hide the shared admin scripts');
+  assert.equal((await app.inject({ method: 'POST', url: '/api/templates', payload: { title: 'Blocked', body: 'x' }, headers: wangHeaders })).statusCode, 403);
+  await app.inject({ method: 'POST', url: '/api/templates', payload: { title: 'Shared again', body: 'shared text' }, headers: adminHeaders });
+  await app.inject({ method: 'PUT', url: '/api/settings', payload: { staffTemplatesSync: true }, headers: adminHeaders });
+  const staffList2 = (await app.inject({ method: 'GET', url: '/api/templates', headers: wangHeaders })).json();
+  assert.ok(staffList2.some((t) => t.owner === 'admin'), 'sync on restores the shared view');
 });
 
 test.after(async () => {

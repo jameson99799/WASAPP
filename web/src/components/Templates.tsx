@@ -113,7 +113,6 @@ export function Templates({ templates, onRefresh, onToast, role, staffTemplatesS
     setForm({ title: '', body: '', bodyZh: '', category: activeCat === 'all' ? '通用' : activeCat });
     setEditing('new');
   }
-
   function openEdit(t: ChatTemplate) {
     setForm({
       title: t.title,
@@ -323,17 +322,24 @@ export function Templates({ templates, onRefresh, onToast, role, staffTemplatesS
           <Field label="标题">
             <input className="input" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
           </Field>
-          <Field label="分类（标签分组）">
-            <input
+          <Field label="分类（标签分组）" hint="从现有分组选择，或选「新建分组…」创建一个。">
+            <select
               className="input"
-              list="tpl-categories"
               value={form.category}
-              onChange={(e) => setForm({ ...form, category: e.target.value })}
-              placeholder="例如：日常 / 价格 / 合同"
-            />
-            <datalist id="tpl-categories">
-              {cats.map((c) => <option key={c.name} value={c.name} />)}
-            </datalist>
+              onChange={(e) => {
+                if (e.target.value === '__new__') {
+                  const name = window.prompt('新分组名称（最多 24 字）');
+                  if (name && name.trim()) setForm({ ...form, category: name.trim().slice(0, 24) });
+                  return;
+                }
+                setForm({ ...form, category: e.target.value });
+              }}
+            >
+              {(form.category && !cats.some((c) => c.name === form.category) ? [{ name: form.category, count: 0 }, ...cats] : cats).map((c) => (
+                <option key={c.name} value={c.name}>{c.name}{c.count > 0 ? `（${c.count}）` : ''}</option>
+              ))}
+              <option value="__new__">＋ 新建分组…</option>
+            </select>
           </Field>
           <Field label="English（发送用）">
             <textarea className="input textarea" rows={5} value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} placeholder="English original…" />

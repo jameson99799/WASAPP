@@ -1256,7 +1256,11 @@ export async function registerRoutes(app) {
         const auth = authOf(req);
         let rows;
         if (auth.role === 'staff' && auth.staffUserId) {
-            rows = getDb().prepare("SELECT * FROM templates WHERE owner = 'admin' OR owner = ? ORDER BY sort ASC, title ASC").all(auth.staffUserId);
+            // Sync on: shared admin scripts + own group. Sync off: own scripts only.
+            const scope = staffTemplatesSyncOn()
+                ? "owner = 'admin' OR owner = ?"
+                : 'owner = ?';
+            rows = getDb().prepare(`SELECT * FROM templates WHERE ${scope} ORDER BY sort ASC, title ASC`).all(auth.staffUserId);
         }
         else {
             rows = getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all();
@@ -1436,6 +1440,89 @@ export async function registerRoutes(app) {
                 ownerName: templateOwnerName(r.owner || 'admin'),
             })),
         };
+    });
+    // ---------- template groups (categories) ----------
+    app.get('/api/templates/groups', async (req) => {
+        const db = getDb();
+        const groups = new Map();
+        for (const g of db.prepare('SELECT name FROM template_groups ORDER BY name ASC').all()) {
+            groups.set(g.name, 0);
+        }
+        const rows = getSetting('staff_templates_sync', '1') === '1'
+            ? db.prepare('SELECT category, COUNT(*) AS n FROM templates GROUP BY category').all()
+            : (() => {
+                const auth = authOf(req);
+                const owner = auth.role === 'staff' ? auth.staffUserId : null;
+                return owner
+                    ? db.prepare('SELECT category, COUNT(*) AS n FROM templates WHERE owner = ? GROUP BY category').all(owner)
+                    : db.prepare('SELECT category, COUNT(*) AS n FROM templates GROUP BY category').all();
+            })();
+        for (const r of rows) {
+            const name = String(r.category ?? '');
+            if (name)
+                groups.set(name, Number(r.n));
+        }
+        return Array.from(groups.entries()).map(([name, count]) => ({ name, count }));
+    });
+    app.post('/api/templates/groups', async (req, reply) => {
+        const auth = authOf(req);
+        const name = String(req.body?.name ?? '').trim().slice(0, 24);
+        if (!name)
+            return reply.code(400).send({ error: '分组名称不能为空' });
+        const exists = getDb().prepare('SELECT name FROM template_groups WHERE name = ?').get(name)
+            || getDb().prepare('SELECT id FROM templates WHERE category = ? LIMIT 1').get(name);
+        if (exists)
+            return reply.code(400).send({ error: '该分组已存在' });
+        getDb().prepare('INSERT INTO template_groups (name, created_at) VALUES (?,?)').run(name, Date.now());
+        return { ok: true, name };
+    });
+    /** Move scripts out of a group before deleting it (optional id list). */
+    app.post('/api/templates/groups/move', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        const body = (req.body ?? {});
+        const from = String(body.from ?? '').trim();
+        const to = String(body.to ?? '').trim();
+        if (!from || !to)
+            return reply.code(400).send({ error: '缺少 from / to 分组' });
+        if (from === to)
+            return reply.code(400).send({ error: '目标分组不能与原分组相同' });
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : null;
+        const info = ids && ids.length > 0
+            ? getDb().prepare(`UPDATE templates SET category = ? WHERE category = ? AND id IN (${ids.map(() => '?').join(',')})`).run(to, from, ...ids)
+            : getDb().prepare('UPDATE templates SET category = ? WHERE category = ?').run(to, from);
+        return { ok: true, moved: Number(info?.changes ?? 0) };
+    });
+    app.delete('/api/templates/groups/:name', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        const name = String(req.params.name);
+        const db = getDb();
+        const remaining = Number(db.prepare('SELECT COUNT(*) AS n FROM templates WHERE category = ?').get(name).n);
+        if (remaining > 0) {
+            return reply.code(400).send({ error: `该分组下还有 ${remaining} 条话术，请先移动或选择删除`, remaining });
+        }
+        db.prepare('DELETE FROM template_groups WHERE name = ?').run(name);
+        return { ok: true };
+    });
+    /** Group detail: scripts inside, for the move-before-delete picker. */
+    app.get('/api/templates/groups/:name', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        const name = String(req.params.name);
+        const rows = getDb().prepare('SELECT id, title FROM templates WHERE category = ? ORDER BY sort ASC, title ASC').all(name);
+        return { name, count: rows.length, items: rows };
+    });
+    /** Admin force-delete: remove the group AND all of its scripts. */
+    app.post('/api/templates/groups/purge', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        const name = String(req.body?.name ?? '').trim();
+        if (!name)
+            return reply.code(400).send({ error: '缺少分组名称' });
+        const info = getDb().prepare('DELETE FROM templates WHERE category = ?').run(name);
+        getDb().prepare('DELETE FROM template_groups WHERE name = ?').run(name);
+        return { ok: true, deleted: Number(info?.changes ?? 0) };
     });
     // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
     app.get('/api/avatar', async (req, reply) => {
@@ -3065,7 +3152,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.57',
+        version: '0.9.58',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

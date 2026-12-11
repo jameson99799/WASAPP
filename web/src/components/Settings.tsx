@@ -50,6 +50,173 @@ function statusLabel(status: string): string {
   return status || '未知';
 }
 
+type TemplateGroup = { name: string; count: number; items?: { id: string; title: string }[] };
+
+function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 'ok' | 'err', text: string) => void; onChanged: () => Promise<void> | void; syncOn: boolean }) {
+  const [groups, setGroups] = useState<TemplateGroup[]>([]);
+  const [newName, setNewName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<TemplateGroup | null>(null);
+  const [moveTo, setMoveTo] = useState('');
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+
+  const load = async () => {
+    try {
+      setGroups(await get<TemplateGroup[]>('/templates/groups'));
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取分组失败');
+    }
+  };
+  useEffect(() => { void load(); }, []);
+
+  async function addGroup() {
+    if (!newName.trim()) return;
+    setBusy(true);
+    try {
+      await post('/templates/groups', { name: newName.trim() });
+      setNewName('');
+      await load();
+      onToast('ok', '分组已创建');
+    } catch (e: any) {
+      onToast('err', e.message ?? '创建失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function tryDelete(group: TemplateGroup) {
+    setBusy(true);
+    try {
+      // Check inside first: a non-empty group opens the move-or-delete sheet.
+      const detail = await get<TemplateGroup>(`/templates/groups/${encodeURIComponent(group.name)}`);
+      if (detail.count > 0) {
+        setMoveTo(groups.find((g) => g.name !== group.name)?.name ?? '');
+        setDeleteTarget({ ...group, items: detail.items });
+        return;
+      }
+      await del(`/templates/groups/${encodeURIComponent(group.name)}`);
+      await load();
+      await onChanged();
+      onToast('ok', `已删除空分组「${group.name}」`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function purge(group: TemplateGroup) {
+    setBusy(true);
+    try {
+      await post('/templates/groups/purge', { name: group.name });
+      setDeleteTarget(null);
+      await load();
+      await onChanged();
+      onToast('ok', `已删除分组「${group.name}」及其 ${group.count} 条话术`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function moveSelected() {
+    if (!deleteTarget) return;
+    const ids = [...picked];
+    if (ids.length === 0 || !moveTo) return;
+    setBusy(true);
+    try {
+      await post('/templates/groups/move', { from: deleteTarget.name, to: moveTo, ids });
+      // Every script moved out: delete the now-empty group.
+      await del(`/templates/groups/${encodeURIComponent(deleteTarget.name)}`);
+      setDeleteTarget(null);
+      setPicked(new Set());
+      await load();
+      await onChanged();
+      onToast('ok', `已移动 ${ids.length} 条话术并删除分组「${deleteTarget.name}」`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '移动失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="settings-card">
+        <div className="card-head">
+          <div className="card-title"><strong>标签分组管理</strong></div>
+          <span className="badge-soft">{groups.length} 个分组</span>
+        </div>
+        <div className="feature-action-row">
+          <input
+            className="input"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="新分组名称，例如：日常 / 价格 / 合同"
+            onKeyDown={(e) => { if (e.key === 'Enter') void addGroup(); }}
+          />
+          <button className="btn-mini" disabled={busy || !newName.trim()} onClick={() => void addGroup()}>新增分组</button>
+        </div>
+        <div className="tpl-list">
+          {groups.length === 0 && <p className="muted">还没有分组</p>}
+          {groups.map((g) => (
+            <div key={g.name} className="backup-conv">
+              <span className="backup-conv-name">{g.name}</span>
+              <span className="badge-soft">{g.count} 条</span>
+              <button className="icon-btn danger" title="删除分组" disabled={busy} onClick={() => void tryDelete(g)}>
+                <IconTrash size={15} />
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <Sheet open={deleteTarget !== null} title={`删除分组「${deleteTarget?.name ?? ''}」`} onClose={() => { if (!busy) setDeleteTarget(null); }}>
+        <div className="form">
+          <p>该分组下还有 <strong>{deleteTarget?.count}</strong> 条话术。你可以把要保留的话术移动到其他分组，或连同话术一起删除。</p>
+          <Field label="移动到">
+            <select className="input" value={moveTo} onChange={(e) => setMoveTo(e.target.value)}>
+              {(groups.filter((g) => g.name !== deleteTarget?.name)).map((g) => (
+                <option key={g.name} value={g.name}>{g.name}{g.count > 0 ? `（${g.count}）` : ''}</option>
+              ))}
+            </select>
+          </Field>
+          <div className="kv">
+            <button className="btn-mini" onClick={() => setPicked(new Set((deleteTarget?.items ?? []).map((s) => s.id)))}>全选</button>
+            <button className="btn-mini" onClick={() => setPicked(new Set())}>取消全选</button>
+            <span className="muted small">已选 {picked.size} 条</span>
+          </div>
+          <div className="tpl-list">
+            {(deleteTarget?.items ?? []).map((s) => (
+              <label key={s.id} className="bulk-target">
+                <input
+                  type="checkbox"
+                  checked={picked.has(s.id)}
+                  onChange={(e) => {
+                    const next = new Set(picked);
+                    if (e.target.checked) next.add(s.id);
+                    else next.delete(s.id);
+                    setPicked(next);
+                  }}
+                />
+                <span>{s.title}</span>
+              </label>
+            ))}
+          </div>
+          <button className="btn btn-primary btn-block" disabled={busy || picked.size === 0 || !moveTo} onClick={() => void moveSelected()}>
+            移动所选 {picked.size} 条到「{moveTo}」并删除分组
+          </button>
+          <button className="btn danger btn-block" disabled={busy} onClick={() => deleteTarget && void purge(deleteTarget)}>
+            不移动，删除分组和全部 {deleteTarget?.count} 条话术
+          </button>
+          <button className="btn btn-ghost btn-block" disabled={busy} onClick={() => setDeleteTarget(null)}>取消</button>
+        </div>
+      </Sheet>
+    </>
+  );
+}
+
 type StaffRow = { id: string; label: string; loginKey: string; accountId: string | null; accountName: string; createdAt: number };
 
 
@@ -1635,13 +1802,18 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
         {tab === 'staff' && <StaffManager accounts={accounts} onToast={onToast} />}
 
         {tab === 'templates' && (
-          <Templates
-            templates={templates}
-            onRefresh={onRefresh}
-            onToast={onToast}
-            role={role}
-            staffTemplatesSync={settings.staffTemplatesSync ?? true}
-          />
+          <>
+            {!isStaff && (
+              <TemplateGroupManager onToast={onToast} onChanged={onRefresh} syncOn={settings.staffTemplatesSync ?? true} />
+            )}
+            <Templates
+              templates={templates}
+              onRefresh={onRefresh}
+              onToast={onToast}
+              role={role}
+              staffTemplatesSync={settings.staffTemplatesSync ?? true}
+            />
+          </>
         )}
 
         {tab === 'backup' && <BackupManager onToast={onToast} onRefresh={onRefresh} />}
