@@ -113,25 +113,36 @@ export async function registerRoutes(app) {
             return reply.code(401).send({ error: '访问密钥不正确' });
         }
         if (staff) {
-            const bound = accountRow(staff.account_id);
-            if (!bound)
+            // A staff member may be created without a WhatsApp binding; they bind
+            // (create their own account) from their own settings page later.
+            if (staff.account_id && !accountRow(staff.account_id)) {
                 return reply.code(401).send({ error: '该员工绑定的 WhatsApp 账号已被删除，请联系管理员' });
+            }
         }
         if (entry)
             loginFails.delete(ip);
         const role = staff ? 'staff' : 'admin';
-        const accountId = staff ? staff.account_id : null;
-        return { token: issueTokenFor(role, accountId), role, accountId, label: staff?.label ?? '管理员' };
+        const accountId = staff ? (staff.account_id || null) : null;
+        return { token: issueTokenFor(role, accountId, staff?.id ?? null), role, accountId, label: staff?.label ?? '管理员' };
     });
     /**
      * Auth context of the current request. Everything below is either admin-only
-     * (`staffAccountId` null) or hard-scoped to the staff member's bound account.
+     * (`isStaff` false) or hard-scoped to the staff member's bound account, which
+     * may be unset until the staff member creates their own WhatsApp account.
      */
     function authOf(req) {
-        return authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token) ?? { role: 'staff', accountId: null };
+        // The global guard (index.ts) rejects invalid tokens with 401 before any
+        // route runs; direct callers without a header are treated as admin, the
+        // pre-staff behaviour, so test harnesses that register routes alone keep
+        // working.
+        return authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token) ?? { role: 'admin', accountId: null, staffUserId: null };
     }
+    function isStaff(req) {
+        return authOf(req).role === 'staff';
+    }
+    /** The staff member's bound WhatsApp account (null while unbound). */
     function staffAccountId(req) {
-        return authOf(req).role === 'staff' ? authOf(req).accountId : null;
+        return isStaff(req) ? authOf(req).accountId : null;
     }
     const ADMIN_ONLY = '仅管理员账号可以执行此操作';
     function denyStaff(reply) {
@@ -145,9 +156,13 @@ export async function registerRoutes(app) {
      * Admin requests pass the value through unchanged (possibly empty).
      */
     function scopedAccountId(req, reply, requested) {
-        const own = staffAccountId(req);
-        if (!own)
+        if (!isStaff(req))
             return String(requested ?? '').trim();
+        const own = staffAccountId(req);
+        if (!own) {
+            reply.code(403).send({ error: '请先在「我的账号」里绑定你的 WhatsApp 账号' });
+            return STAFF_DENIED;
+        }
         const value = String(requested ?? '').trim();
         if (!value || value === own)
             return own;
@@ -177,18 +192,18 @@ export async function registerRoutes(app) {
         id: row.id,
         label: row.label,
         loginKey: row.login_key,
-        accountId: row.account_id,
-        accountName: accountRow(row.account_id)?.name ?? '(已删除)',
+        accountId: row.account_id || null,
+        accountName: row.account_id ? (accountRow(row.account_id)?.name ?? '(已删除)') : '(未绑定)',
         createdAt: row.created_at,
     });
     app.get('/api/staff', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const rows = getDb().prepare('SELECT * FROM staff_users ORDER BY created_at ASC').all();
         return rows.map(staffDto);
     });
     app.post('/api/staff', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const body = (req.body ?? {});
         const label = String(body.label ?? '').trim();
@@ -198,8 +213,8 @@ export async function registerRoutes(app) {
             return reply.code(400).send({ error: '员工名称须为 1–50 个字符' });
         if (!/^[A-Za-z0-9_-]{4,64}$/.test(loginKey))
             return reply.code(400).send({ error: '登录密钥须为 4–64 位字母、数字、下划线或短横线' });
-        if (!accountId || !accountRow(accountId))
-            return reply.code(400).send({ error: '请选择要绑定的 WhatsApp 账号' });
+        if (accountId && !accountRow(accountId))
+            return reply.code(400).send({ error: '绑定的 WhatsApp 账号不存在' });
         const dupe = getDb().prepare('SELECT id FROM staff_users WHERE lower(login_key) = lower(?)').get(loginKey);
         if (dupe)
             return reply.code(400).send({ error: '该登录密钥已被使用' });
@@ -209,7 +224,7 @@ export async function registerRoutes(app) {
         return staffDto(row);
     });
     app.patch('/api/staff/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const row = getDb().prepare('SELECT * FROM staff_users WHERE id = ?').get(String(req.params.id));
         if (!row)
@@ -231,20 +246,26 @@ export async function registerRoutes(app) {
         }
         if (body.accountId !== undefined) {
             account_id = String(body.accountId ?? '').trim();
-            if (!accountRow(account_id))
+            if (account_id && !accountRow(account_id))
                 return reply.code(400).send({ error: '请选择要绑定的 WhatsApp 账号' });
+            if (account_id !== row.account_id) {
+                // A changed binding must not leave the old device scoped to the
+                // previous account; revoke its sessions so they log in again.
+                revokeStaffSessions(row.account_id);
+            }
         }
         getDb().prepare('UPDATE staff_users SET label = ?, login_key = ?, account_id = ? WHERE id = ?').run(label, login_key, account_id, row.id);
         return staffDto({ ...row, label, login_key, account_id });
     });
     app.delete('/api/staff/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const row = getDb().prepare('SELECT * FROM staff_users WHERE id = ?').get(String(req.params.id));
         if (!row)
             return reply.code(404).send({ error: '员工不存在' });
         getDb().prepare('DELETE FROM staff_users WHERE id = ?').run(row.id);
-        revokeStaffSessions(row.account_id);
+        if (row.account_id)
+            revokeStaffSessions(row.account_id);
         return { ok: true };
     });
     app.get('/api/public-config', async () => {
@@ -271,20 +292,59 @@ export async function registerRoutes(app) {
     });
     // ---------- accounts ----------
     app.get('/api/accounts', async (req) => {
+        if (!isStaff(req))
+            return listAccounts();
         const own = staffAccountId(req);
-        if (own)
-            return listAccounts().filter((a) => a.id === own);
-        return listAccounts();
+        return own ? listAccounts().filter((a) => a.id === own) : [];
     });
+    /**
+     * Admin gateway defaults: every new OpenWA account inherits Base URL and
+     * API key from here, so "add WhatsApp" is just a remark (+ type for admin).
+     */
+    function gatewayDefaults() {
+        return {
+            baseUrl: getSetting('gateway_base_url', ''),
+            apiKey: getSetting('gateway_api_key', ''),
+        };
+    }
     app.post('/api/accounts', async (req, reply) => {
-        if (staffAccountId(req))
-            return denyStaff(reply);
+        const auth = authOf(req);
+        const body = (req.body ?? {});
+        if (!body.name)
+            return reply.code(400).send({ error: '缺少账号名称' });
+        const provider = ['mock', 'openwa', 'cloud'].includes(body.provider) ? body.provider : 'mock';
+        const name = String(body.name).slice(0, 100);
+        if (auth.role === 'staff') {
+            // Staff create exactly one WhatsApp account, bound to themselves, and
+            // inherit the admin's gateway defaults — no credentials to type.
+            if (provider !== 'openwa')
+                return reply.code(403).send({ error: '员工账号只能绑定 WhatsApp（OpenWA）账号' });
+            if (staffAccountId(req))
+                return reply.code(403).send({ error: '你已绑定 WhatsApp 账号，如需更换请联系管理员' });
+            const defaults = gatewayDefaults();
+            if (!defaults.baseUrl || !defaults.apiKey) {
+                return reply.code(400).send({ error: '管理员还没有设置默认网关配置，请联系管理员' });
+            }
+            const row = createAccount({ name, provider: 'openwa', config: { baseUrl: defaults.baseUrl, apiKey: defaults.apiKey, sessionId: '' } });
+            if (row && auth.staffUserId) {
+                getDb().prepare('UPDATE staff_users SET account_id = ? WHERE id = ?').run(row.id, auth.staffUserId);
+            }
+            if (!row)
+                return reply.code(500).send({ error: '账号创建失败' });
+            broadcast({ type: 'account.updated', account: aiSafeAccount(row) });
+            return aiSafeAccount(row);
+        }
+        if (provider === 'openwa' && !String(body.config?.baseUrl ?? '').trim() && !String(body.config?.apiKey ?? '').trim()) {
+            // Admin form is simplified too: an OpenWA account without explicit
+            // gateway settings inherits the stored defaults.
+            const defaults = gatewayDefaults();
+            if (!defaults.baseUrl || !defaults.apiKey) {
+                return reply.code(400).send({ error: '请先在 设置 → 账号 → 网关默认配置 里填写 Base URL 和 API Key' });
+            }
+            body.config = { ...(body.config ?? {}), baseUrl: defaults.baseUrl, apiKey: defaults.apiKey };
+        }
         try {
-            const body = (req.body ?? {});
-            if (!body.name)
-                return reply.code(400).send({ error: '缺少账号名称' });
-            const provider = ['mock', 'openwa', 'cloud'].includes(body.provider) ? body.provider : 'mock';
-            const row = createAccount({ name: String(body.name), provider, config: body.config ?? {} });
+            const row = createAccount({ name, provider, config: body.config ?? {} });
             return aiSafeAccount(row);
         }
         catch (e) {
@@ -354,7 +414,7 @@ export async function registerRoutes(app) {
         }
     });
     app.delete('/api/accounts/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         try {
             const id = String(req.params.id);
@@ -383,7 +443,7 @@ export async function registerRoutes(app) {
         }
     });
     app.patch('/api/accounts/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         try {
             const { id } = req.params;
@@ -410,9 +470,11 @@ export async function registerRoutes(app) {
     app.get('/api/conversations', async (req, reply) => {
         const own = staffAccountId(req);
         const requested = String(req.query.accountId ?? '').trim();
-        if (own) {
-            // Staff lists are pinned to their bound account; a foreign filter is a
-            // probing attempt and gets refused instead of returning another view.
+        if (isStaff(req)) {
+            // Staff lists are pinned to their bound account; an unbound staff member
+            // has nothing to see yet, and a foreign filter is a probing attempt.
+            if (!own)
+                return [];
             if (requested && requested !== own)
                 return reply.code(403).send({ error: '员工账号只能查看自己绑定的 WhatsApp 账号' });
             return listConversations(own);
@@ -836,7 +898,7 @@ export async function registerRoutes(app) {
     });
     // ---------- messages ----------
     app.get('/api/messages/:id/media-debug', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         try {
             const id = String(req.params.id);
@@ -1029,7 +1091,7 @@ export async function registerRoutes(app) {
         return listConfigs().map(aiDto);
     });
     app.post('/api/ai-configs', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const body = (req.body ?? {});
         if (!body.name)
@@ -1042,7 +1104,7 @@ export async function registerRoutes(app) {
         return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id));
     });
     app.patch('/api/ai-configs/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const { id } = req.params;
         const row = getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id);
@@ -1060,13 +1122,13 @@ export async function registerRoutes(app) {
         return aiDto(getDb().prepare('SELECT * FROM ai_configs WHERE id = ?').get(id));
     });
     app.delete('/api/ai-configs/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         getDb().prepare('DELETE FROM ai_configs WHERE id = ?').run(req.params.id);
         return { ok: true };
     });
     app.post('/api/ai-configs/:id/test', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const row = getDb()
             .prepare('SELECT * FROM ai_configs WHERE id = ?')
@@ -1076,7 +1138,7 @@ export async function registerRoutes(app) {
         return testConfig(row);
     });
     app.get('/api/ai-configs/:id/models', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const row = getDb()
             .prepare('SELECT * FROM ai_configs WHERE id = ?')
@@ -1092,7 +1154,7 @@ export async function registerRoutes(app) {
     });
     // 未保存的配置也能先拉模型
     app.post('/api/ai/models', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const body = (req.body ?? {});
         let url = String(body.url ?? '');
@@ -1122,7 +1184,7 @@ export async function registerRoutes(app) {
         return rows.map((r) => ({ ...r, bodyZh: r.body_zh ?? null }));
     });
     app.post('/api/templates', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const body = (req.body ?? {});
         if (!body.title || !body.body)
@@ -1134,7 +1196,7 @@ export async function registerRoutes(app) {
         return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
     });
     app.patch('/api/templates/:id', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const { id } = req.params;
         const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
@@ -1152,7 +1214,7 @@ export async function registerRoutes(app) {
     });
     /** 清空全部话术（“全部清除重新导入”）：只动 templates 表。 */
     app.delete('/api/templates', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const info = getDb().prepare('DELETE FROM templates').run();
         return { cleared: Number(info?.changes ?? 0) };
@@ -1163,7 +1225,7 @@ export async function registerRoutes(app) {
      * 去重：分类+内容 相同的跳过（库内已有或本批重复）。
      */
     app.post('/api/templates/import', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const payload = (req.body ?? {});
         const items = [];
@@ -1366,15 +1428,17 @@ export async function registerRoutes(app) {
             accessKey: currentAccessKey(),
             serverAddress: getSetting('server_address', config.publicBaseUrl || ''),
             publicBaseUrl: config.publicBaseUrl,
+            gatewayBaseUrl: getSetting('gateway_base_url', ''),
+            gatewayApiKey: getSetting('gateway_api_key', ''),
         };
         if (staffScope) {
             // Staff clients never see the admin's access key or server wiring.
-            const { accessKey: _a, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, ...rest } = payload;
+            const { accessKey: _a, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, gatewayBaseUrl: _f, gatewayApiKey: _g, ...rest } = payload;
             return rest;
         }
         return payload;
     }
-    app.get('/api/settings', async (req) => settingsPayload(staffAccountId(req)));
+    app.get('/api/settings', async (req) => settingsPayload(isStaff(req) ? 'staff' : null));
     const STAFF_SETTING_FIELDS = new Set([
         'autoTranslateInbound', 'autoLoadImages', 'autoLoadVideos', 'autoLoadAudio',
         'draftLangs', 'timeColor', 'chatSyncLimit', 'translateHotkey', 'hotkeyRepeatSeconds',
@@ -1439,6 +1503,23 @@ export async function registerRoutes(app) {
                 return reply.code(400).send({ error: '访问密钥至少 6 位' });
             db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('access_key', key);
         }
+        if (body.gatewayBaseUrl !== undefined) {
+            const value = String(body.gatewayBaseUrl ?? '').trim().replace(/\/+$/, '');
+            if (value && !/^https?:\/\/\S+$/i.test(value)) {
+                return reply.code(400).send({ error: '网关 Base URL 必须以 http:// 或 https:// 开头' });
+            }
+            if (value)
+                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('gateway_base_url', value);
+            else
+                db.prepare('DELETE FROM settings WHERE key = ?').run('gateway_base_url');
+        }
+        if (body.gatewayApiKey !== undefined) {
+            const value = String(body.gatewayApiKey ?? '').trim();
+            if (value)
+                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('gateway_api_key', value);
+            else
+                db.prepare('DELETE FROM settings WHERE key = ?').run('gateway_api_key');
+        }
         if (typeof body.serverAddress === 'string') {
             const address = body.serverAddress.trim().replace(/\/+$/, '');
             if (address && !/^https?:\/\/[^\s]+$/i.test(address)) {
@@ -1454,7 +1535,7 @@ export async function registerRoutes(app) {
         return settingsPayload();
     });
     app.get('/api/accounts/:id/webhook-url', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const { id } = req.params;
         const base = publicWebhookBase() || 'https://<你的域名>';
@@ -1464,7 +1545,7 @@ export async function registerRoutes(app) {
     // OpenWA 网关管理密钥（登录用户可见）：同机部署时直接读取网关的 data/.api-key，
     // 新增账号免 SSH。密钥长期不变；网关在别的机器上时返回带 SSH 命令的中文报错。
     app.get('/api/openwa-api-key', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         try {
             return { key: getOpenwaApiKey() };
@@ -2797,7 +2878,7 @@ export async function registerRoutes(app) {
     });
     // ---------- dev / demo ----------
     app.post('/api/dev/simulate', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const body = (req.body ?? {});
         const accounts = listAccounts();
@@ -2821,7 +2902,7 @@ export async function registerRoutes(app) {
     });
     /** Full data export (backup). Secrets are included — treat the file as a credential. */
     app.get('/api/export', async (req, reply) => {
-        if (staffAccountId(req))
+        if (isStaff(req))
             return denyStaff(reply);
         const db = getDb();
         const tables = ['accounts', 'contacts', 'conversations', 'messages', 'templates', 'ai_configs', 'settings'];
@@ -2841,7 +2922,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.52',
+        version: '0.9.53',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

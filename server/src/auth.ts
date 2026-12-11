@@ -70,6 +70,8 @@ export function issueToken(): string {
 export interface AuthContext {
   role: 'admin' | 'staff';
   accountId: string | null;
+  /** Set for staff tokens so the binding can be resolved live from staff_users. */
+  staffUserId: string | null;
 }
 
 /**
@@ -78,14 +80,14 @@ export interface AuthContext {
  * deleting it revokes the device immediately (used when a staff login or its
  * bound account is removed).
  */
-export function issueTokenFor(role: 'admin' | 'staff', accountId: string | null = null): string {
+export function issueTokenFor(role: 'admin' | 'staff', accountId: string | null = null, staffUserId: string | null = null): string {
   const sessionId = randomBytes(12).toString('base64url');
   const exp = Date.now() + TOKEN_TTL_MS;
   const sig = sign(`v2.${sessionId}.${exp}`);
   try {
     getDb()
-      .prepare('INSERT OR REPLACE INTO auth_sessions (session_id, role, account_id, revoked, created_at) VALUES (?,?,?,?,?)')
-      .run(sessionId, role, accountId, 0, Date.now());
+      .prepare('INSERT OR REPLACE INTO auth_sessions (session_id, role, account_id, revoked, staff_user_id, created_at) VALUES (?,?,?,?,?,?)')
+      .run(sessionId, role, accountId, 0, staffUserId, Date.now());
   } catch {
     /* a failed bookkeeping write must not block login */
   }
@@ -102,19 +104,30 @@ export function authContext(token: string | undefined | null): AuthContext | nul
   if (!verifyToken(token)) return null;
   const sessionId = String(token).split('.')[1];
   try {
-    const row = getDb().prepare('SELECT role, account_id, revoked FROM auth_sessions WHERE session_id = ?').get(sessionId) as
-      | { role?: string; account_id?: string | null; revoked?: number }
+    const row = getDb().prepare('SELECT role, account_id, revoked, staff_user_id FROM auth_sessions WHERE session_id = ?').get(sessionId) as
+      | { role?: string; account_id?: string | null; revoked?: number; staff_user_id?: string | null }
       | undefined;
     if (row) {
       // A revoked row means the staff login (or its account) was deleted:
       // the device is logged out at once.
       if (row.revoked) return null;
-      return { role: row.role === 'staff' ? 'staff' : 'admin', accountId: row.account_id ?? null };
+      if (row.role === 'staff') {
+        // The binding lives in staff_users so an unbound staff member can bind
+        // (or an admin can re-bind) without re-issuing the token.
+        const staff = row.staff_user_id
+          ? getDb().prepare('SELECT id, account_id FROM staff_users WHERE id = ?').get(row.staff_user_id) as
+            | { id: string; account_id: string | null }
+            | undefined
+          : undefined;
+        if (!staff) return null;
+        return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
+      }
+      return { role: 'admin', accountId: row.account_id ?? null, staffUserId: null };
     }
   } catch {
     /* database not ready: fall through to legacy admin */
   }
-  return { role: 'admin', accountId: null };
+  return { role: 'admin', accountId: null, staffUserId: null };
 }
 
 export function authContextFromRequest(headers: { authorization?: string | string[] | undefined }, queryToken?: unknown): AuthContext | null {
@@ -161,7 +174,7 @@ export function issueWsTicket(token: string | undefined | null): string {
   for (const [key, value] of wsTickets) {
     if (value.exp < now) wsTickets.delete(key);
   }
-  const context = authContext(token) ?? { role: 'admin' as const, accountId: null };
+  const context = authContext(token) ?? { role: 'admin' as const, accountId: null, staffUserId: null };
   const ticket = randomBytes(18).toString('base64url');
   wsTickets.set(ticket, { exp: now + WS_TICKET_TTL_MS, context });
   return ticket;

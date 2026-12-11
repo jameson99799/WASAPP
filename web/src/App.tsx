@@ -85,6 +85,26 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [role] = useState<LoginRole>(() => currentLoginRole());
+
+  /**
+   * Staff self-binding: after the staff member creates their WhatsApp account,
+   * the workspace must follow it immediately (localStorage + state).
+   */
+  const bindStaffAccount = useCallback((accountId: string) => {
+    const next = String(accountId ?? '');
+    if (!next) return;
+    localStorage.setItem('wa_staff_account', next);
+    localStorage.setItem('wa_active_account', next);
+    accountRef.current = next;
+    setActiveAccount(next);
+    openRequestRef.current++;
+    activeRef.current = null;
+    messagesRef.current = [];
+    setActiveConv(null);
+    setMessages([]);
+    setQuery('');
+    setSearchResults([]);
+  }, []);
   const settingsOpenRef = useRef(false);
   settingsOpenRef.current = settingsOpen;
 
@@ -235,8 +255,7 @@ export default function App() {
     // Staff workspaces are pinned to their bound account; there is nothing to
     // switch (the server also refuses foreign account ids).
     if (currentStaffAccountId()) return;
-    const next = String(id ?? '');
-    accountRef.current = next;
+    const next = String(id ?? '');    accountRef.current = next;
     if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
     else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
     setActiveAccount(next);
@@ -1223,6 +1242,7 @@ export default function App() {
           role={role}
           activeAccount={activeAccount}
           onAccountChange={selectAccount}
+          onStaffBound={bindStaffAccount}
           onClose={() => setSettingsOpen(false)}
           onRefresh={refreshAll}
           onLogout={logout}

@@ -16,6 +16,8 @@ interface Props {
   role: 'admin' | 'staff';
   activeAccount: string;
   onAccountChange: (id: string) => void;
+  /** Staff self-binding: the app must pin its workspace to the new account. */
+  onStaffBound?: (accountId: string) => void;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onLogout: () => void;
@@ -141,8 +143,9 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
             <Field label="登录密钥" hint="4–64 位字母、数字、下划线或短横线，例如 A789456；不区分大小写。">
               <input className="input" value={form.loginKey} onChange={(e) => setForm({ ...form, loginKey: e.target.value })} placeholder="A789456" />
             </Field>
-            <Field label="绑定的 WhatsApp 账号">
+            <Field label="绑定的 WhatsApp 账号" hint="可以先不绑定：员工登录后在自己的「我的账号」里创建并绑定 WhatsApp。">
               <select className="input" value={form.accountId} onChange={(e) => setForm({ ...form, accountId: e.target.value })}>
+                <option value="">暂不绑定（员工自己绑定）</option>
                 {accounts.map((a) => (
                   <option key={a.id} value={a.id}>{a.name}（{a.provider}）</option>
                 ))}
@@ -158,7 +161,7 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   );
 }
 
-export function Settings({ accounts, aiConfigs, settings, role, activeAccount, onAccountChange, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
   const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs' | 'staff'>(isStaff ? 'accounts' : 'ai');
 
@@ -190,6 +193,42 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
   const [serverAddressForm, setServerAddressForm] = useState(settings.serverAddress ?? '');
   const serverAddress = settings.serverAddress || settings.publicBaseUrl || getApiBase() || window.location.origin;
 
+  useEffect(() => {
+    setGatewayBaseUrlForm(settings.gatewayBaseUrl ?? '');
+    setGatewayApiKeyForm(settings.gatewayApiKey ?? '');
+  }, [settings.gatewayBaseUrl, settings.gatewayApiKey]);
+
+  async function saveGatewayDefaults() {
+    setGatewaySaving(true);
+    try {
+      await put('/settings', { gatewayBaseUrl: gatewayBaseUrlForm.trim(), gatewayApiKey: gatewayApiKeyForm.trim() });
+      await onRefresh();
+      onToast('ok', '网关默认配置已保存，之后新增的 WhatsApp 账号都会自动使用它');
+    } catch (e: any) {
+      onToast('err', e.message ?? '保存失败');
+    } finally {
+      setGatewaySaving(false);
+    }
+  }
+
+  async function bindMyWhatsapp() {
+    if (!staffBindName.trim()) return onToast('err', '请填写备注名称');
+    setStaffBindBusy(true);
+    try {
+      const row = await post<{ id: string }>('/accounts', { name: staffBindName.trim(), provider: 'openwa' });
+      localStorage.setItem('wa_staff_account', row.id);
+      localStorage.setItem('wa_active_account', row.id);
+      onStaffBound?.(row.id);
+      setStaffBindName('');
+      await onRefresh();
+      onToast('ok', '已绑定，点「连接」扫码登录你的 WhatsApp');
+    } catch (e: any) {
+      onToast('err', e.message ?? '绑定失败');
+    } finally {
+      setStaffBindBusy(false);
+    }
+  }
+
   // accounts
   const [accEditing, setAccEditing] = useState(false);
   const [remarkEditing, setRemarkEditing] = useState<Account | null>(null);
@@ -197,6 +236,13 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
   const [remarkBusy, setRemarkBusy] = useState(false);
   const [remarkError, setRemarkError] = useState('');
   const [accForm, setAccForm] = useState({ name: '', provider: 'openwa', baseUrl: '', apiKey: '', phoneNumberId: '', accessToken: '', apiVersion: 'v21.0' });
+  // 网关默认配置（管理员）：以后新增的 OpenWA 账号自动继承，无需重复填写。
+  const [gatewayBaseUrlForm, setGatewayBaseUrlForm] = useState(settings.gatewayBaseUrl ?? '');
+  const [gatewayApiKeyForm, setGatewayApiKeyForm] = useState(settings.gatewayApiKey ?? '');
+  const [gatewaySaving, setGatewaySaving] = useState(false);
+  // 员工自助绑定：未绑定员工在这里创建并绑定自己的 WhatsApp 账号。
+  const [staffBindName, setStaffBindName] = useState('');
+  const [staffBindBusy, setStaffBindBusy] = useState(false);
   const [qr, setQr] = useState<{ account: Account; qrCode?: string; status: string } | null>(null);
   const [pairPhone, setPairPhone] = useState('');
   const [pairCode, setPairCode] = useState<string | null>(null);
@@ -439,12 +485,12 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
     }
   }
 
-  /** 从同机的 OpenWA 网关读取管理密钥（data/.api-key），自动填入表单。 */
+  /** 从同机的 OpenWA 网关读取管理密钥（data/.api-key），填入网关默认配置。 */
   async function readGatewayKey() {
     try {
       const r = await get<{ key: string }>('/openwa-api-key');
-      setAccForm((f) => ({ ...f, apiKey: r.key }));
-      onToast('ok', '已读取网关密钥（该密钥由网关首次启动生成，长期有效）');
+      setGatewayApiKeyForm(r.key);
+      onToast('ok', '已读取网关密钥（该密钥由网关首次启动生成，长期有效），记得点保存');
     } catch (e: any) {
       onToast('err', e.message ?? '读取失败');
     }
@@ -452,9 +498,11 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
 
   async function saveAccount() {
     if (!accForm.name.trim()) return onToast('err', '请填写账号名称');
+    // OpenWA accounts no longer ask for Base URL / API Key: the admin sets the
+    // gateway defaults once and every account inherits them.
     const config: Record<string, any> =
       accForm.provider === 'openwa'
-        ? { baseUrl: accForm.baseUrl, ...(accForm.apiKey ? { apiKey: accForm.apiKey } : {}) }
+        ? {}
         : accForm.provider === 'cloud'
           ? {
               phoneNumberId: accForm.phoneNumberId,
@@ -466,7 +514,7 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
       await post('/accounts', { name: accForm.name, provider: accForm.provider, config });
       setAccEditing(false);
       await onRefresh();
-      onToast('ok', '账号已添加');
+      onToast('ok', '账号已添加，点「连接」扫码绑定 WhatsApp');
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -920,9 +968,63 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
                 <button className="icon-btn" onClick={() => setAccEditing(true)} title="新增账号"><IconPlus /></button>
               )}
             </div>
-            {isStaff && (
+            {isStaff && accounts.length === 0 && (
+              <div className="settings-card">
+                <div className="card-head">
+                  <div className="card-title"><strong>绑定我的 WhatsApp</strong></div>
+                </div>
+                <p className="field-hint">只需要填写备注名称；网关连接配置已由管理员设置好，添加后点「连接」扫码登录。</p>
+                <input
+                  className="input"
+                  value={staffBindName}
+                  onChange={(e) => setStaffBindName(e.target.value)}
+                  placeholder="例如：小王的售后号"
+                />
+                <button className="btn btn-primary btn-block" disabled={staffBindBusy} onClick={() => void bindMyWhatsapp()}>
+                  {staffBindBusy ? '创建中…' : '创建并绑定我的 WhatsApp'}
+                </button>
+              </div>
+            )}
+            {isStaff && accounts.length > 0 && (
               <div className="notice">
-                这是管理员分配给你的 WhatsApp 账号。可以在这里扫码绑定你自己的 WhatsApp；会话、联系人、动态与群发都只属于这个账号。
+                这是你的 WhatsApp 账号。可以在这里扫码绑定/重新登录你的 WhatsApp；会话、联系人、动态与群发都只属于这个账号。
+              </div>
+            )}
+            {isStaff && accounts.length === 0 && <p className="muted">还没有绑定 WhatsApp 账号</p>}
+            {!isStaff && (
+              <div className="settings-card">
+                <div className="card-head">
+                  <div className="card-title"><strong>网关默认配置</strong></div>
+                  <span className="badge-soft">新增账号自动使用</span>
+                </div>
+                <div className="kv">
+                  <span>OpenWA Base URL</span>
+                  <input
+                    className="input input-inline"
+                    value={gatewayBaseUrlForm}
+                    onChange={(e) => setGatewayBaseUrlForm(e.target.value)}
+                    placeholder="http://127.0.0.1:2785/api"
+                  />
+                </div>
+                <div className="kv">
+                  <span>OpenWA API Key</span>
+                  <input
+                    className="input input-inline"
+                    type="password"
+                    value={gatewayApiKeyForm}
+                    onChange={(e) => setGatewayApiKeyForm(e.target.value)}
+                    placeholder="owa_k1_..."
+                  />
+                  <button className="icon-btn" onClick={() => void readGatewayKey()} title="读取网关密钥">
+                    <IconCopy size={15} />
+                  </button>
+                </div>
+                <button className="btn-mini" disabled={gatewaySaving} onClick={() => void saveGatewayDefaults()}>
+                  {gatewaySaving ? '保存中…' : '保存网关默认配置'}
+                </button>
+                <p className="field-hint">
+                  这里设置一次，以后添加 WhatsApp（管理员或员工）都自动使用这两个值，只需要填备注名称；员工也会读取这份配置。
+                </p>
               </div>
             )}
             {!isStaff && (
@@ -1498,18 +1600,9 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
             </select>
           </Field>
           {accForm.provider === 'openwa' && (
-            <>
-              <Field label="OpenWA Base URL">
-                <input className="input" value={accForm.baseUrl} onChange={(e) => setAccForm({ ...accForm, baseUrl: e.target.value })} placeholder="http://服务器IP:2785/api" />
-              </Field>
-              <Field label="OpenWA API Key">
-                <input className="input" type="password" value={accForm.apiKey} onChange={(e) => setAccForm({ ...accForm, apiKey: e.target.value })} />
-                <button className="btn" onClick={() => void readGatewayKey()} title="读取网关密钥">
-                  读取网关密钥
-                </button>
-                <p className="muted">密钥由网关首次启动生成、长期不变；CRM 与网关同机时点一下即可自动填入。</p>
-              </Field>
-            </>
+            <p className="field-hint">
+              将使用管理员在「网关默认配置」里设置的 OpenWA Base URL 和 API Key，无需重复填写；添加后点「连接」扫码绑定 WhatsApp。
+            </p>
           )}
           {accForm.provider === 'cloud' && (
             <>

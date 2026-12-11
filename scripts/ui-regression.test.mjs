@@ -60,7 +60,12 @@ const server = createServer(async (req, res) => {
     const input = body && req.headers['content-type']?.includes('application/json') ? JSON.parse(body) : {};
     let result = {};
     let status = 200;
-    if (endpoint === '/accounts') result = state.staff ? state.accounts.filter((a) => a.id === 'account-a') : state.accounts;
+    if (endpoint === '/accounts' && req.method === 'POST') {
+      state.accountCreated = input;
+      state.accounts.push(result = { id: 'acc-staff-new', name: input.name, provider: 'openwa', status: 'disconnected',
+        config: { baseUrl: 'http://gateway.default/api', sessionId: '', hasApiKey: true, hasAccessToken: false, hasWebhookSecret: false } });
+    }
+    else if (endpoint === '/accounts') result = state.staff === 'unbound' ? [] : state.staff ? state.accounts.filter((a) => a.id === 'account-a') : state.accounts;
     else if (/^\/accounts\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
       state.accountPatch = { id: endpoint.split('/')[2], input };
       result = state.accounts.find((a) => a.id === state.accountPatch.id);
@@ -95,7 +100,9 @@ const server = createServer(async (req, res) => {
       result = { defaultLang: 'zh', autoTranslateInbound: false,
       autoLoadImages: false, autoLoadVideos: false, autoLoadAudio: false, draftLangs: ['en', 'zh'],
       translateHotkey: 'F4', hotkeyRepeatSeconds: 5, timeColor: '#667781', chatSyncLimit: 500,
-      accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1', ...state.settings };
+      accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1',
+      gatewayBaseUrl: state.staff ? '' : 'http://gateway.default/api', gatewayApiKey: state.staff ? '' : 'owa_k1_default',
+      ...state.settings };
     }
     else if (endpoint === '/version') result = { version: '0.9.38', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
@@ -326,8 +333,7 @@ async function pageFor(t, {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, [], 'uncaught browser errors'); });
-  await page.evaluateOnNewDocument((opts) => {
-    // Clear defaults only on the first document of this tab. A reload must keep
+  await page.evaluateOnNewDocument((opts) => {    // Clear defaults only on the first document of this tab. A reload must keep
     // localStorage (active account) exactly like the real app.
     if (!sessionStorage.getItem('wa_fixture_ready')) {
       localStorage.clear();
@@ -335,7 +341,11 @@ async function pageFor(t, {
       localStorage.setItem('wa_bulk_custom:account-a', JSON.stringify({ enabled: true, text: '15553333333' }));
       localStorage.setItem('wa_bulk_custom:account-b', JSON.stringify({ enabled: true, text: '15554444444' }));
       if (opts.activeAccount) localStorage.setItem('wa_active_account', opts.activeAccount);
-      if (opts.staff) {
+      if (opts.staff === 'unbound') {
+        localStorage.setItem('wa_role', 'staff');
+        localStorage.removeItem('wa_staff_account');
+        localStorage.removeItem('wa_active_account');
+      } else if (opts.staff) {
         localStorage.setItem('wa_role', 'staff');
         localStorage.setItem('wa_staff_account', 'account-a');
         localStorage.setItem('wa_active_account', 'account-a');
@@ -391,17 +401,16 @@ test('disconnected account does not offer device logout', async (t) => {
   assert.equal(await page.$$eval('[title="解绑设备，保留本机聊天记录"]', (els) => els.length), 1);
 });
 
-test('the add-account form can pull the gateway API key with one click', async (t) => {
+test('the gateway defaults card can pull the gateway API key with one click', async (t) => {
   const page = await pageFor(t);
   await rail(page, 0);
   await clickText(page, '.settings-tabs button', '账号');
-  await page.click('[title="新增账号"]');
   await page.waitForSelector('[title="读取网关密钥"]');
-  assert.equal(await page.$eval('[title="新增账号"] ~ * [type="password"], .sheet [type="password"]', (el) => el.value), '');
   await page.click('[title="读取网关密钥"]');
   await page.waitForFunction(() => {
-    const input = document.querySelector('.sheet [type="password"]');
-    return input && input.value === 'owa_k1_fixture-gateway-key';
+    const input = [...document.querySelectorAll('.settings-page [type="password"]')]
+      .find((el) => el.value === 'owa_k1_fixture-gateway-key');
+    return Boolean(input);
   });
   assert.match(await page.$eval('.toast', (el) => el.textContent), /已读取网关密钥/);
 });
@@ -1401,7 +1410,7 @@ test('a staff login sees only its bound account and no admin surfaces', async (t
   assert.match(tabs, /我的账号/);
   assert.equal(tabs.includes('AI 翻译'), false, 'staff must not see the AI config tab');
   assert.equal(tabs.includes('员工'), false, 'staff must not see the staff manager');
-  assert.match(await page.$eval('.settings-page', (el) => el.textContent), /管理员分配给你的 WhatsApp 账号/);
+  assert.match(await page.$eval('.settings-page', (el) => el.textContent), /这是你的 WhatsApp 账号/);
 });
 
 test('the admin can create a staff login bound to one account', async (t) => {
@@ -1418,4 +1427,37 @@ test('the admin can create a staff login bound to one account', async (t) => {
   await clickText(page, '.sheet button', '保存');
   await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('密钥 A789456'));
   assert.deepEqual(scenario.staffCreated, { label: '小王', loginKey: 'A789456', accountId: 'account-b' });
+});
+
+test('adding a WhatsApp account only needs a remark; gateway defaults live in one place', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '账号');
+  // The gateway defaults card is the single place to configure the gateway.
+  assert.match(await page.$eval('.settings-page', (el) => el.textContent), /网关默认配置/);
+  await page.waitForFunction(() => Boolean(document.querySelector('[title="新增账号"]')));
+  await page.click('[title="新增账号"]');
+  await page.$eval('.sheet input', (el) => { el.focus(); });
+  await page.keyboard.type('新手机号');
+  // No Base URL / API Key fields for OpenWA any more: one remark input only.
+  assert.equal(await page.$$eval('.sheet input', (els) => els.length), 1);
+  await clickText(page, '.sheet button', '添加');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('新手机号'));
+  assert.deepEqual(scenario.accountCreated, { name: '新手机号', provider: 'openwa', config: {} });
+});
+
+test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {
+  const page = await pageFor(t, { staff: 'unbound', waitForConv: false });
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '我的账号');
+  await page.waitForSelector('.settings-page .settings-card input');
+  await page.$eval('.settings-page .settings-card input', (el) => { el.focus(); });
+  await page.keyboard.type('小王的售后号');
+  const postP = page.waitForResponse((r) => r.url().includes('/api/accounts') && r.request().method() === 'POST');
+  await clickText(page, '.settings-page button', '创建并绑定我的 WhatsApp');
+  const created = await postP;
+  const createdBody = JSON.parse(await created.text());
+  assert.equal(createdBody.name, '小王的售后号');
+  assert.equal(createdBody.provider, 'openwa');
+  assert.equal(await page.evaluate(() => localStorage.getItem('wa_staff_account')), 'acc-staff-new');
 });

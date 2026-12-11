@@ -579,6 +579,10 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**缓存 key 是 accountId**，不要按"当前用户"缓存（员工与管理员看同一账号必须共享同一份）；发布/删除动态后必须 `invalidateStatusCache`；`sync-settings-regression` 与 `status-api-compat-regression` 顶部设 `STATUS_CACHE_MS=0`，因为它们在同一账号上反复改 `state.statuses` 断言实时结果。
     验证：119 项服务端回归（新增：90s 内两次读取只打一次网关、发布后缓存失效）+ 70 项浏览器回归通过；APK 0.9.52 / code 101。
 
+85. **网关默认配置 + 员工自助绑定**（0.9.53）：添加 WhatsApp 只填备注名称。管理员在 设置 → 账号 → 「网关默认配置」（`gateway_base_url`/`gateway_api_key` 两个 settings 键，PUT /api/settings 仅管理员可写，员工 settings 载荷脱敏不返回）填一次 Base URL + API Key（「读取网关密钥」按钮从同机 `data/.api-key` 自动填入）；`POST /api/accounts` 对 openwa 类型：config 未显式提供 baseUrl/apiKey 时继承默认，两者都没配置返回 400 提示先去配置。员工流程：创建员工时可不选绑定（`staff_users.account_id` 存空串表示未绑定）；未绑定员工登录（authContext 实时从 `staff_users` 取绑定，token 无需重发）后数据面为空（会话/联系人/动态返回空或 403 提示绑定），在「我的账号」创建 openwa 账号即自动 `UPDATE staff_users SET account_id` 绑定到自己，同 token 立即生效；一个员工只能绑定一个账号。管理员 PATCH 更换/清空员工绑定时 `revokeStaffSessions` 撤销旧设备。
+    红线：**未绑定员工 ≠ 未认证**——`authOf` 对无 token 的直连调用（生产被全局守卫拦）回落为 admin，是测试直连注册路由的前提；绝不能回落成 staff（会把所有 admin-only 测试变 403，audit-regression 因此全红过一次）。`staff_users.account_id` 用空串表示未绑定（列有 NOT NULL 旧库约束，SQLite 不能改列），所有读取侧 `row.account_id || null` 归一。
+    验证：121 项服务端回归（新增：默认配置缺失 400、管理员简化创建自动填充、员工设置脱敏、未绑定员工登录→自绑→同 token 立即生效、二次绑定 403、更换绑定撤销会话）+ 72 项浏览器回归（网关默认配置卡读取密钥、简化表单仅一个输入、未绑定员工自助绑定并写入 localStorage）全部通过；APK 0.9.53 / code 102。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

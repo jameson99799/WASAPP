@@ -68,8 +68,10 @@ test('admin key logs in with the admin role', async () => {
 });
 
 test('admin creates a staff account bound to one WhatsApp account', async () => {
-  const missing = await app.inject({ method: 'POST', url: '/api/staff', payload: { label: 'Alice', loginKey: 'A789456' }, headers: { authorization: `Bearer ${adminToken}` } });
-  assert.equal(missing.statusCode, 400);
+  // An unbound staff member is valid: they bind their own WhatsApp later.
+  const unbound = await app.inject({ method: 'POST', url: '/api/staff', payload: { label: 'NoBind', loginKey: 'NOBIND1', accountId: '' }, headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(unbound.statusCode, 200, unbound.body);
+  assert.equal(unbound.json().accountId, null);
   const res = await app.inject({ method: 'POST', url: '/api/staff', payload: { label: 'Alice', loginKey: 'A789456', accountId: accountA.id }, headers: { authorization: `Bearer ${adminToken}` } });
   assert.equal(res.statusCode, 200, res.body);
   assert.equal(res.json().accountId, accountA.id);
@@ -77,8 +79,9 @@ test('admin creates a staff account bound to one WhatsApp account', async () => 
   assert.equal(dupe.statusCode, 400);
   const list = await app.inject({ method: 'GET', url: '/api/staff', headers: { authorization: `Bearer ${adminToken}` } });
   assert.equal(list.statusCode, 200);
-  assert.equal(list.json().length, 1);
-  assert.equal(list.json()[0].loginKey, 'A789456');
+  assert.equal(list.json().length, 2);
+  assert.ok(list.json().some((row) => row.loginKey === 'A789456' && row.accountId === accountA.id));
+  assert.ok(list.json().some((row) => row.loginKey === 'NOBIND1' && row.accountId === null));
 });
 
 test('a staff key logs in and is scoped to its WhatsApp account', async () => {
@@ -151,11 +154,64 @@ test('websocket fanout filters other accounts away from staff clients', async ()
   }
 });
 
+test('gateway defaults power simplified account creation for admin and staff', async () => {
+  const adminHeaders = { authorization: `Bearer ${adminToken}` };
+  // Admin sets the shared gateway defaults once.
+  const saved = await app.inject({ method: 'PUT', url: '/api/settings', payload: { gatewayBaseUrl: 'http://127.0.0.1:9/api', gatewayApiKey: 'owa_k1_default-gateway' }, headers: adminHeaders });
+  assert.equal(saved.statusCode, 200, saved.body);
+  // Simplified admin creation: no baseUrl/apiKey in the payload.
+  const simple = await app.inject({ method: 'POST', url: '/api/accounts', payload: { name: 'Simplified phone', provider: 'openwa' }, headers: adminHeaders });
+  assert.equal(simple.statusCode, 200, simple.body);
+  const cfg = JSON.parse(String((getDb().prepare('SELECT config_json FROM accounts WHERE id = ?').get(simple.json().id)).config_json));
+  assert.equal(cfg.baseUrl, 'http://127.0.0.1:9/api');
+  assert.equal(cfg.apiKey, 'owa_k1_default-gateway');
+  // Staff settings are sanitized and staff cannot change admin fields.
+  const staffHeaders = { authorization: `Bearer ${staffToken}` };
+  const staffSettings = await app.inject({ method: 'GET', url: '/api/settings', headers: staffHeaders });
+  assert.equal(staffSettings.json().gatewayApiKey, undefined);
+  assert.equal(staffSettings.json().gatewayBaseUrl, undefined);
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/settings', payload: { gatewayBaseUrl: 'http://evil' }, headers: staffHeaders })).statusCode, 403);
+});
+
+test('an unbound staff member creates and binds its own WhatsApp account', async () => {
+  const adminHeaders = { authorization: `Bearer ${adminToken}` };
+  const created = await app.inject({ method: 'POST', url: '/api/staff', payload: { label: 'Bob', loginKey: 'B777777', accountId: '' }, headers: adminHeaders });
+  assert.equal(created.statusCode, 200, created.body);
+  assert.equal(created.json().accountId, null);
+  assert.match(created.json().accountName, /未绑定/);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { key: 'b777777' } });
+  assert.equal(login.statusCode, 200, login.body);
+  const bobToken = login.json().token;
+  const bobHeaders = { authorization: `Bearer ${bobToken}` };
+  assert.equal(login.json().accountId, null);
+  // No binding yet: empty lists, data endpoints refuse.
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/api/accounts', headers: bobHeaders })).json(), []);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/api/conversations', headers: bobHeaders })).json(), []);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/status?accountId=whatever', headers: bobHeaders })).statusCode, 403);
+  // Self-binding: create the WhatsApp account, which binds it automatically.
+  const bind = await app.inject({ method: 'POST', url: '/api/accounts', payload: { name: 'Bob 的手机', provider: 'openwa' }, headers: bobHeaders });
+  assert.equal(bind.statusCode, 200, bind.body);
+  const newId = bind.json().id;
+  const cfg = JSON.parse(String((getDb().prepare('SELECT config_json FROM accounts WHERE id = ?').get(newId)).config_json));
+  assert.equal(cfg.baseUrl, 'http://127.0.0.1:9/api', 'staff accounts inherit the gateway defaults');
+  assert.equal(cfg.apiKey, 'owa_k1_default-gateway');
+  const staffRow = getDb().prepare("SELECT account_id FROM staff_users WHERE login_key = 'B777777'").get();
+  assert.equal(staffRow.account_id, newId);
+  // The same token now scopes to the new account without re-login.
+  const mine = await app.inject({ method: 'GET', url: '/api/accounts', headers: bobHeaders });
+  assert.deepEqual(mine.json().map((a) => a.id), [newId]);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/api/conversations', headers: bobHeaders })).json().length, 0);
+  // One account per staff member.
+  assert.equal((await app.inject({ method: 'POST', url: '/api/accounts', payload: { name: 'second', provider: 'openwa' }, headers: bobHeaders })).statusCode, 403);
+  // The admin sees the new account and the binding.
+  assert.ok((await app.inject({ method: 'GET', url: '/api/accounts', headers: adminHeaders })).json().some((a) => a.id === newId));
+});
+
 test('deleting the staff login revokes its tokens immediately', async () => {
   const h = { authorization: `Bearer ${adminToken}` };
   const list = await app.inject({ method: 'GET', url: '/api/staff', headers: h });
-  const id = list.json()[0].id;
-  const res = await app.inject({ method: 'DELETE', url: `/api/staff/${id}`, headers: h });
+  const row = list.json().find((r) => r.loginKey === 'A789456');
+  const res = await app.inject({ method: 'DELETE', url: `/api/staff/${row.id}`, headers: h });
   assert.equal(res.statusCode, 200);
   const after = await app.inject({ method: 'GET', url: '/api/conversations', headers: { authorization: `Bearer ${staffToken}` } });
   assert.equal(after.statusCode, 401);

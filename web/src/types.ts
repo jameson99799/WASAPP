@@ -131,6 +131,9 @@ export interface SettingsInfo {
   accessKey: string;
   serverAddress: string;
   publicBaseUrl: string;
+  /** Admin-only gateway defaults every new OpenWA account inherits. */
+  gatewayBaseUrl?: string;
+  gatewayApiKey?: string;
 }
 
 export const LANGS: { code: string; label: string; zh: string }[] = [

@@ -173,6 +173,7 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
   role TEXT NOT NULL DEFAULT 'admin',
   account_id TEXT,
   revoked INTEGER NOT NULL DEFAULT 0,
+  staff_user_id TEXT,
   created_at INTEGER NOT NULL
 );
 `;
@@ -240,6 +241,7 @@ function migrate(db: DatabaseSync): void {
   add('messages', 'mimetype', 'TEXT');
   // auth_sessions predates the revoked flag; older installs get the column here.
   add('auth_sessions', 'revoked', 'INTEGER NOT NULL DEFAULT 0');
+  add('auth_sessions', 'staff_user_id', 'TEXT');
 
   // One-time repair: OpenWA/Baileys mislabels some documents (PDF, zip…) as
   // voice notes. The giveaway is a document placeholder on an audio-typed row.
