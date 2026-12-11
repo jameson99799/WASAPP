@@ -792,7 +792,7 @@ export default function App() {
       if (!Capacitor.isNativePlatform()) return;
       const { LocalNotifications } = await import('@capacitor/local-notifications');
       await LocalNotifications.createChannel({
-        id: 'wa-messages',
+        id: 'wa-messages-v2',
         name: '新消息',
         description: '收到 WhatsApp 新消息时提醒',
         importance: 4,
@@ -808,7 +808,7 @@ export default function App() {
             id: notificationId(opts?.seed ?? `${title}-${body}`),
             title: String(title ?? '新消息').slice(0, 60),
             body: cleanNotifyBody(body),
-            channelId: 'wa-messages',
+            channelId: 'wa-messages-v2',
             smallIcon: 'ic_stat_wa',
             iconColor: '#5b5bd6',
             sound: 'default',

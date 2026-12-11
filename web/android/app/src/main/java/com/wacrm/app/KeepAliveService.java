@@ -42,7 +42,7 @@ import okhttp3.WebSocketListener;
  */
 public class KeepAliveService extends Service {
     public static final String CHANNEL_ID = "wa-service";
-    public static final String MESSAGE_CHANNEL_ID = "wa-messages";
+    public static final String MESSAGE_CHANNEL_ID = "wa-messages-v2";
     public static final int NOTIFICATION_ID = 101;
     public static final String PREFS = "wa-keepalive";
     public static final String KEY_BASE = "server_base";
@@ -257,16 +257,13 @@ public class KeepAliveService extends Service {
         service.setDescription("保持 WhatsApp 客服台在线，及时收到新消息");
         service.setShowBadge(false);
         nm.createNotificationChannel(service);
-        // 消息渠道必须是 HIGH（悬浮横幅）。渠道级别创建后系统不允许程序再改：
-        // 旧版本曾以 DEFAULT 先建过，这里自检并删除重建，已装设备自动修复。
-        NotificationChannel existing = nm.getNotificationChannel(MESSAGE_CHANNEL_ID);
-        if (existing != null && existing.getImportance() >= NotificationManager.IMPORTANCE_HIGH) {
-            return;
-        }
-        nm.deleteNotificationChannel(MESSAGE_CHANNEL_ID);
+        // 消息渠道用全新 ID（v2）：渠道级别创建后系统不允许程序更改，旧 ID 在部分
+        // 设备上曾被以低优先级创建过，换 ID 才能保证悬浮横幅级别。旧渠道一并清理。
+        nm.deleteNotificationChannel("wa-messages");
         NotificationChannel messages = new NotificationChannel(
             MESSAGE_CHANNEL_ID, "新消息", NotificationManager.IMPORTANCE_HIGH);
         messages.setDescription("收到 WhatsApp 新消息时提醒");
+        messages.enableVibration(true);
         nm.createNotificationChannel(messages);
     }
 

@@ -518,7 +518,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
           return;
         }
         await LocalNotifications.createChannel({
-          id: 'wa-messages',
+          id: 'wa-messages-v2',
           name: '新消息',
           description: '收到 WhatsApp 新消息时提醒',
           importance: 4,
@@ -534,7 +534,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
               id: 1,
               title: 'WA 客服台',
               body: '本地通知已开启，收到新消息会提醒你。',
-              channelId: 'wa-messages',
+              channelId: 'wa-messages-v2',
               smallIcon: 'ic_stat_wa',
               iconColor: '#5b5bd6',
               sound: 'default',
