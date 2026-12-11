@@ -58,14 +58,25 @@ export async function wsUrl(tokenValue: string): Promise<string> {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const hasBody = init.body !== undefined && init.body !== null;
-  const res = await fetch(`${apiBase}/api${path}`, {
-    ...init,
-    headers: {
-      ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}/api${path}`, {
+      ...init,
+      signal: init.signal ?? AbortSignal.timeout(90_000),
+      headers: {
+        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init.headers ?? {}),
+      },
+    });
+  } catch (e: any) {
+    // A hung request must surface as a retryable error instead of an endless
+    // spinner ("正在读取…"): servers behind a proxy can hold connections open.
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+      throw Object.assign(new Error('请求超时，请点「重新读取」重试'), { code: 'CLIENT_TIMEOUT' });
+    }
+    throw Object.assign(new Error('网络连接失败，请检查服务器地址后重试'), { code: 'NETWORK_ERROR' });
+  }
   if (res.status === 401) {
     setToken(null);
     window.dispatchEvent(new Event('wa:unauthorized'));
