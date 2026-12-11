@@ -37,7 +37,8 @@ function isOnlineStatus(status: string): boolean {
 }
 
 function statusLabel(status: string): string {
-  const v = (status || '').toLowerCase();
+  const v = (status || '').trim().toLowerCase();
+  if (v === 'connecting') return '连接中';
   if (v.includes('disconnect') || v.includes('logout') || v.includes('closed')) return '未连接';
   if (isOnlineStatus(v)) return '在线';
   if (v.includes('qr')) return '等待扫码';
@@ -646,19 +647,24 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
   }
 
   async function connect(acc: Account) {
+    // Immediate feedback: the sheet opens with a placeholder right away, so a
+    // slow gateway never looks like a dead button. Errors close it with a toast.
+    setPairCode(null);
+    setQr({ account: acc, qrCode: undefined, status: 'connecting' });
     try {
       const r = await post<{ status: string; qrCode?: string }>(`/accounts/${acc.id}/connect`);
       // A just-started gateway can report qr_ready before the image exists.
       // Keep the scan sheet open and let the 2.5s poll fill in the code; only
-      // skip the sheet when the session is genuinely online.
+      // close when the session is genuinely online.
       if (r.qrCode || (acc.provider === 'openwa' && !isOnlineStatus(r.status))) {
-        setPairCode(null);
         setQr({ account: acc, qrCode: r.qrCode, status: r.status });
       } else {
+        setQr(null);
         onToast('ok', `状态：${r.status}`);
         await onRefresh();
       }
     } catch (e: any) {
+      setQr(null);
       onToast('err', e.message);
     }
   }
