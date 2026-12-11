@@ -113,19 +113,17 @@ export function ConversationList(props: Props) {
     return conversations;
   }, [conversations, filter]);
 
-  const sole = accounts.length === 1 ? accounts[0] : undefined;
-  const account = accounts.find((a) => a.id === activeAccount) ?? sole;
+  const account = accounts.find((a) => a.id === activeAccount);
+  const activeOpenwa = accounts.find((a) => a.provider === 'openwa' && a.id === activeAccount);
   const unreadCount = conversations.reduce((n, c) => n + c.unread, 0);
 
   /* ------------------------------ 新对话：输入陌生号码直接发起（WhatsApp 风格） --- */
-  const openwaAccounts = accounts.filter((a) => a.provider === 'openwa');
   const [newChatOpen, setNewChatOpen] = useState(false);
-  const [newChatAccount, setNewChatAccount] = useState('');
   const [newChatNumber, setNewChatNumber] = useState('');
   const [newChatBusy, setNewChatBusy] = useState(false);
   const [newChatResult, setNewChatResult] = useState<any>(null);
   const [newChatError, setNewChatError] = useState('');
-  const newChatAccountId = newChatAccount || openwaAccounts[0]?.id || '';
+  const newChatAccountId = activeOpenwa?.id ?? '';
 
   async function checkNewChatNumber() {
     const number = newChatNumber.replace(/\D/g, '');
@@ -175,14 +173,14 @@ export function ConversationList(props: Props) {
         <div className="list-title">
           <h1>会话</h1>
           <span className="brand-sub">
-            {account ? account.name : accounts.length > 1 ? `${accounts.length} 个账号` : 'WA 客服台'}
+            {account ? account.name : accounts.length > 0 ? '请选择账号' : 'WA 客服台'}
           </span>
         </div>
         <div className="list-actions">
-          {openwaAccounts.length > 0 && (
+          {activeOpenwa && (
             <button
               className="icon-btn"
-              title="给陌生号码发起新对话"
+              title={`用「${activeOpenwa.name}」给陌生号码发起新对话`}
               aria-label="新建对话"
               onClick={() => {
                 setNewChatOpen(true);
@@ -193,10 +191,10 @@ export function ConversationList(props: Props) {
               <IconPlus />
             </button>
           )}
-          {accounts.some((a) => a.provider === 'openwa') && (
+          {activeOpenwa && (
             <button
               className="icon-btn"
-              title={syncing ? '正在同步…' : '同步所有账号的历史消息'}
+              title={syncing ? '正在同步…' : `同步「${activeOpenwa.name}」的历史消息`}
               aria-label="同步历史消息"
               onClick={onSyncAll}
               disabled={syncing}
@@ -217,9 +215,6 @@ export function ConversationList(props: Props) {
 
       {accounts.length > 1 && (
         <div className="chips">
-          <button className={`chip ${activeAccount === '' ? 'on' : ''}`} onClick={() => onAccountChange('')}>
-            全部
-          </button>
           {accounts.map((a) => (
             <button
               key={a.id}
@@ -382,17 +377,10 @@ export function ConversationList(props: Props) {
       </Sheet>
       <Sheet open={newChatOpen} title="新对话" onClose={() => setNewChatOpen(false)}>
         <div className="form">
-          {openwaAccounts.length > 1 && (
-            <Field label="账号">
-              <select className="input" value={newChatAccountId} onChange={(e) => setNewChatAccount(e.target.value)}>
-                {openwaAccounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
-          )}
+          <div className="kv">
+            <span>发送账号</span>
+            <strong>{activeOpenwa?.name ?? '未选择 WhatsApp 账号'}</strong>
+          </div>
           <Field label="手机号（含国家码）" hint="输入对方号码，先检查是否开通 WhatsApp，再发起对话。">
             <input
               className="input"

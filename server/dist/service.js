@@ -704,8 +704,15 @@ export function ingest(accountId, event, opts = {}) {
     }
     const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
     if (!opts.silent) {
-        broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
-        broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
+        const conversationSnapshot = conversationDto(conv.id);
+        broadcast({
+            type: 'message.new',
+            conversationId: conv.id,
+            accountId: conv.account_id,
+            contactName: conversationSnapshot?.contact?.name ?? null,
+            message: messageDto(row),
+        });
+        broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
     }
     if (!opts.silent &&
         direction === 'in' &&
@@ -1054,14 +1061,21 @@ export async function discoverAccountChats(accountId, limit = 500) {
     return { found: chats.length, created, updated };
 }
 /** Syncs every openwa conversation that is not complete yet, one after another. */
-export function startGlobalSync() {
+export function startGlobalSync(accountId) {
     if (globalSyncJob?.running)
         return globalSyncJob;
+    const targetAccount = String(accountId ?? '').trim();
+    const openwaAccounts = listAccounts().filter((a) => a.provider === 'openwa' && a.id === targetAccount);
+    if (openwaAccounts.length === 0) {
+        throw Object.assign(new Error('请指定要同步的 OpenWA 账号'), { code: 'BAD_REQUEST' });
+    }
+    const account = openwaAccounts[0];
     const db = getDb();
-    const openwaAccounts = listAccounts().filter((a) => a.provider === 'openwa');
-    const openwaIds = new Set(openwaAccounts.map((a) => a.id));
+    const openwaIds = new Set([account.id]);
     const job = {
         running: true,
+        accountId: account.id,
+        accountName: account.name,
         total: 0,
         completed: 0,
         messages: 0,
@@ -1408,8 +1422,15 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         /* cache is best effort */
     }
     db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
-    broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(row) });
-    broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
+    const conversationSnapshot = conversationDto(conv.id);
+    broadcast({
+        type: 'message.new',
+        conversationId: conv.id,
+        accountId: conv.account_id,
+        contactName: conversationSnapshot?.contact?.name ?? null,
+        message: messageDto(row),
+    });
+    broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
     return messageDto(row);
 }
 /** Adds/removes a reaction on one message. */
@@ -1639,8 +1660,15 @@ export async function forwardMessageById(messageId, targetConversationId) {
     db.prepare('INSERT INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, sender_name, sender_id, status, created_at, raw, filename, mimetype, forwarded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, target.id, target.account_id, sent.id ?? null, 'out', m.type, m.text, null, null, null, null, 'sent', at, null, m.filename ?? null, m.mimetype ?? null, 1);
     db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(at, target.id);
     const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
-    broadcast({ type: 'message.new', conversationId: target.id, message: messageDto(row) });
-    broadcast({ type: 'conversation.updated', conversation: conversationDto(target.id) });
+    const conversationSnapshot = conversationDto(target.id);
+    broadcast({
+        type: 'message.new',
+        conversationId: target.id,
+        accountId: target.account_id,
+        contactName: conversationSnapshot?.contact?.name ?? null,
+        message: messageDto(row),
+    });
+    broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
     return messageDto(row);
 }
 /** Stars / unstars a message (private bookmark). */
@@ -4074,20 +4102,24 @@ export async function refreshAccountDirectory(accountId) {
     return updated;
 }
 /** Puts every conversation back to "never synced" so a full pull starts from scratch. */
-export function resetAllSyncStatuses() {
+export function resetAllSyncStatuses(accountId) {
+    const targetAccount = String(accountId ?? '').trim();
+    if (!targetAccount) {
+        throw Object.assign(new Error('请指定账号'), { code: 'BAD_REQUEST' });
+    }
     const db = getDb();
-    const result = db
-        .prepare(`UPDATE conversations SET sync_status = NULL, sync_total = 0, sync_fetched = 0, last_synced_at = NULL`)
-        .run();
+    const conversations = db
+        .prepare('SELECT id FROM conversations WHERE account_id = ?')
+        .all(targetAccount);
     // Drop both the in-memory and persisted per-chat jobs, otherwise the UI keeps
     // showing an old "synced" badge from before the reset.
-    syncJobs.clear();
-    try {
-        db.prepare('DELETE FROM sync_jobs').run();
-    }
-    catch {
-        /* best effort */
-    }
+    db.prepare('DELETE FROM sync_jobs WHERE conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)').run(targetAccount);
+    for (const conversation of conversations)
+        syncJobs.delete(conversation.id);
+    const result = db
+        .prepare(`UPDATE conversations SET sync_status = NULL, sync_total = 0, sync_fetched = 0, last_synced_at = NULL
+       WHERE account_id = ?`)
+        .run(targetAccount);
     return Number(result.changes ?? 0);
 }
 /** Re-registers webhooks so own sends from WhatsApp Web arrive as `message.sent`. */
@@ -4500,7 +4532,14 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
         : db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
     const finalRow = row ?? db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
     db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
-    broadcast({ type: 'message.new', conversationId: conv.id, message: messageDto(finalRow) });
-    broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
+    const conversationSnapshot = conversationDto(conv.id);
+    broadcast({
+        type: 'message.new',
+        conversationId: conv.id,
+        accountId: conv.account_id,
+        contactName: conversationSnapshot?.contact?.name ?? null,
+        message: messageDto(finalRow),
+    });
+    broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
     return messageDto(finalRow);
 }

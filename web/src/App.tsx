@@ -29,11 +29,22 @@ function sameConversation(a: Conversation, b: Conversation): boolean {
   return Boolean(ad && bd && ad === bd);
 }
 
+/** Persisted workspace account: every list and write action is scoped to it. */
+const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
+
+function resolveActiveAccount(list: Account[], current: string): string {
+  const ids = new Set(list.map((a) => a.id));
+  if (current && ids.has(current)) return current;
+  const saved = localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '';
+  if (saved && ids.has(saved)) return saved;
+  return (list.find((a) => a.provider === 'openwa') ?? list[0])?.id ?? '';
+}
+
 export default function App() {
   const [token, setTokenState] = useState<string>(getToken());
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [activeAccount, setActiveAccount] = useState('');
+  const [activeAccount, setActiveAccount] = useState(() => localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '');
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [messageLoad, setMessageLoad] = useState({ id: '', loading: false, error: '' });
@@ -181,6 +192,7 @@ export default function App() {
   const deletedConversationIds = useRef(new Set<string>());
   const listRefreshTimer = useRef<number | null>(null);
   const accountRef = useRef('');
+  const accountsRef = useRef<Account[]>([]);
   const toastTimer = useRef<number | null>(null);
   // Android hardware back: components (chat overlays, sheets…) can register a
   // handler that returns true when it consumed the event; otherwise we fall
@@ -197,6 +209,27 @@ export default function App() {
     setToast({ kind, text });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  /**
+   * Switching accounts closes the open chat and clears its messages: a chat
+   * pane must never keep showing another account's conversation.
+   */
+  const selectAccount = useCallback((id: string) => {
+    const next = String(id ?? '');
+    accountRef.current = next;
+    if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
+    else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
+    setActiveAccount(next);
+    openRequestRef.current++;
+    activeRef.current = null;
+    messagesRef.current = [];
+    setActiveConv(null);
+    setMessages([]);
+    setMessageLoad({ id: '', loading: false, error: '' });
+    setTyping(null);
+    setQuery('');
+    setSearchResults([]);
   }, []);
 
   const discardConversation = useCallback((id: string) => {
@@ -226,7 +259,12 @@ export default function App() {
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
     const requestId = ++listRequestRef.current;
-    const list = await get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`);
+    // Never request the whole database: an empty filter would merge accounts.
+    if (!filter) {
+      if (requestId === listRequestRef.current) setConversations([]);
+      return [];
+    }
+    const list = await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(filter)}`);
     // Discard stale responses: with WS events, polling and manual refreshes all
     // calling in, an older response must never overwrite a newer list.
     if (requestId !== listRequestRef.current) return list;
@@ -341,17 +379,36 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const filter = accountRef.current;
     const requestId = ++listRequestRef.current;
-    const [accs, convs, cfgs, tpls, st] = await Promise.all([
+    const [accs, cfgs, tpls, st] = await Promise.all([
       get<Account[]>('/accounts'),
-      get<Conversation[]>(`/conversations${filter ? `?accountId=${filter}` : ''}`),
       get<AiConfig[]>('/ai-configs'),
       get<ChatTemplate[]>('/templates'),
       get<SettingsInfo>('/settings'),
     ]);
     setAccounts(accs);
-    if (requestId === listRequestRef.current && filter === accountRef.current) setConversations(convs.filter((c) => !deletedConversationIds.current.has(c.id)));
+    accountsRef.current = accs;
+    const next = resolveActiveAccount(accs, accountRef.current);
+    if (next !== accountRef.current) {
+      accountRef.current = next;
+      setActiveAccount(next);
+      // The previous account (or a deleted one) must not leave its chat open.
+      openRequestRef.current++;
+      activeRef.current = null;
+      messagesRef.current = [];
+      setActiveConv(null);
+      setMessages([]);
+      setQuery('');
+      setSearchResults([]);
+    }
+    if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
+    else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
+    const convs = next
+      ? await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(next)}`)
+      : [];
+    if (requestId === listRequestRef.current && next === accountRef.current) {
+      setConversations(convs.filter((c) => !deletedConversationIds.current.has(c.id)));
+    }
     setAiConfigs(cfgs);
     setTemplates(tpls);
     setSettings(st);
@@ -413,6 +470,10 @@ export default function App() {
   }, [activeAccount]);
 
   useEffect(() => {
+    accountsRef.current = accounts;
+  }, [accounts]);
+
+  useEffect(() => {
     const onUnauthorized = () => {
       setTokenState('');
       setActiveConv(null);
@@ -441,14 +502,16 @@ export default function App() {
 
   useEffect(() => {
     const q = query.trim();
-    if (!q) {
+    if (!q || !activeAccount) {
       setSearchResults([]);
       return;
     }
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const results = await get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`);
+        const results = await get<SearchHit[]>(
+          `/search?q=${encodeURIComponent(q)}&accountId=${encodeURIComponent(activeAccount)}`,
+        );
         // A slower response for an older query must not replace newer results.
         if (!cancelled) setSearchResults(results.filter((hit) => !deletedConversationIds.current.has(hit.conversationId)));
       } catch {
@@ -459,7 +522,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, activeAccount]);
 
   // Realtime channel
   useEffect(() => {
@@ -505,8 +568,11 @@ export default function App() {
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
+            const contactName = String(evt.contactName ?? conv?.contact.name ?? '新消息');
+            const account = accountsRef.current.find((a) => a.id === (evt.accountId ?? conv?.accountId));
+            const title = accountsRef.current.length > 1 && account ? `${contactName} · ${account.name}` : contactName;
             notify(
-              conv?.contact.name ?? '新消息',
+              title,
               humanizeMessageText(msg.translation || msg.text),
               { seed: msg.id, conversationId: evt.conversationId },
             );
@@ -610,6 +676,15 @@ export default function App() {
 
   async function openConversation(conv: Conversation) {
     if (deletedConversationIds.current.has(conv.id)) return;
+    // A notification (or a deep link) may belong to another account. Switch the
+    // whole workspace first so the list, contacts and features follow the chat.
+    if (conv.accountId && conv.accountId !== accountRef.current) {
+      accountRef.current = conv.accountId;
+      localStorage.setItem(ACTIVE_ACCOUNT_KEY, conv.accountId);
+      setActiveAccount(conv.accountId);
+      setQuery('');
+      setSearchResults([]);
+    }
     const requestId = ++openRequestRef.current;
     activeRef.current = conv;
     setActiveConv(conv);
@@ -733,10 +808,16 @@ export default function App() {
 
   async function syncAll() {
     if (syncing) return;
+    const accountId = accountRef.current;
+    const account = accountsRef.current.find((a) => a.id === accountId);
+    if (!accountId || account?.provider !== 'openwa') {
+      showToast('err', '请先选择要同步的 WhatsApp 账号');
+      return;
+    }
     setSyncing(true);
     try {
-      await post('/sync-all');
-      showToast('ok', '开始同步全部未完成会话…');
+      await post('/sync-all', { accountId });
+      showToast('ok', `开始同步「${account.name}」的未完成会话…`);
       const timer = window.setInterval(async () => {
         try {
           const status = await get<any>('/sync-all/status');
@@ -744,6 +825,7 @@ export default function App() {
             window.clearInterval(timer);
             setSyncing(false);
             await refreshConversations();
+            if (status.accountId && status.accountId !== accountId) return;
             showToast('ok', `同步完成：${status.completed ?? 0}/${status.total ?? 0} 个会话，${status.messages ?? 0} 条消息`);
             notify('同步完成', `${status.completed ?? 0} 个会话 / ${status.messages ?? 0} 条消息`);
           }
@@ -965,7 +1047,7 @@ export default function App() {
               activeId={activeConv?.id ?? null}
               query={query}
               searchResults={searchResults}
-              onAccountChange={setActiveAccount}
+              onAccountChange={selectAccount}
               onQuery={setQuery}
               onSelect={openConversation}
               onOpenHit={openSearchHit}
@@ -988,7 +1070,7 @@ export default function App() {
             <Contacts
               accounts={accounts}
               activeAccount={activeAccount}
-              onAccountChange={setActiveAccount}
+              onAccountChange={selectAccount}
               onOpen={openContactItem}
               onOpenConversationFromCheck={async (conv) => {
                 await refreshConversations();
@@ -1003,7 +1085,7 @@ export default function App() {
               activeId={activeConv?.id ?? null}
               query={query}
               searchResults={searchResults}
-              onAccountChange={setActiveAccount}
+              onAccountChange={selectAccount}
               onQuery={setQuery}
               onSelect={openConversation}
               onOpenHit={openSearchHit}
@@ -1029,7 +1111,7 @@ export default function App() {
               accounts={accounts}
               conversations={conversations}
               activeAccount={activeAccount}
-              onAccountChange={setActiveAccount}
+              onAccountChange={selectAccount}
               onClose={() => setTab('chats')}
               onToast={showToast}
               registerBack={registerBack}
@@ -1119,6 +1201,8 @@ export default function App() {
           accounts={accounts}
           aiConfigs={aiConfigs}
           settings={settings}
+          activeAccount={activeAccount}
+          onAccountChange={selectAccount}
           onClose={() => setSettingsOpen(false)}
           onRefresh={refreshAll}
           onLogout={logout}

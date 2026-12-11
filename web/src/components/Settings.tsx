@@ -13,6 +13,8 @@ interface Props {
   accounts: Account[];
   aiConfigs: AiConfig[];
   settings: SettingsInfo;
+  activeAccount: string;
+  onAccountChange: (id: string) => void;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onLogout: () => void;
@@ -42,7 +44,7 @@ function statusLabel(status: string): string {
   return status || '未知';
 }
 
-export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings, activeAccount, onAccountChange, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
   const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs'>('ai');
 
   // AI configs
@@ -87,6 +89,16 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   const [formModels, setFormModels] = useState<string[]>([]);
   const [formModelsLoading, setFormModelsLoading] = useState(false);
   const [webhookUrls, setWebhookUrls] = useState<Record<string, string>>({});
+
+  // 同步页只操作当前选中的 OpenWA 账号；另一个账号正在同步时只提示，不混用进度。
+  const openwaAccounts = accounts.filter((a) => a.provider === 'openwa');
+  const syncAccountId = openwaAccounts.find((a) => a.id === activeAccount)?.id ?? '';
+  const syncAccountName = openwaAccounts.find((a) => a.id === syncAccountId)?.name ?? '';
+  const syncJobHere = Boolean(globalSync?.running && globalSync?.accountId === syncAccountId);
+  const syncJobElsewhere = Boolean(
+    globalSync?.running && globalSync?.accountId && globalSync.accountId !== syncAccountId,
+  );
+  const syncElsewhereName = openwaAccounts.find((a) => a.id === globalSync?.accountId)?.name ?? '其他账号';
 
   useEffect(() => registerBack?.(() => {
     if (remarkEditing) {
@@ -153,7 +165,9 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
     const load = async () => {
       try {
         const [list, status] = await Promise.all([
-          get<Conversation[]>('/conversations'),
+          syncAccountId
+            ? get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(syncAccountId)}`)
+            : Promise.resolve([] as Conversation[]),
           get<any>('/sync-all/status'),
         ]);
         if (!cancelled) {
@@ -170,7 +184,7 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [tab]);
+  }, [tab, syncAccountId]);
 
   useEffect(() => {
     if (!qr) return;
@@ -493,21 +507,29 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   }
 
   async function startGlobalSync() {
+    if (!syncAccountId) {
+      onToast('err', '请先选择要同步的 WhatsApp 账号');
+      return;
+    }
     try {
-      await post('/sync-all');
-      setGlobalSync({ running: true, total: 0, completed: 0, messages: 0 });
-      onToast('ok', '开始同步全部未完成会话…');
+      await post('/sync-all', { accountId: syncAccountId });
+      setGlobalSync({ running: true, accountId: syncAccountId, accountName: syncAccountName, total: 0, completed: 0, messages: 0 });
+      onToast('ok', `开始同步「${syncAccountName}」的未完成会话…`);
     } catch (e: any) {
       onToast('err', e.message);
     }
   }
 
   async function resetAndResync() {
-    if (!window.confirm('把所有会话恢复为未同步，然后重新拉取全部对话和消息？这不会删除现有消息，但耗时较长。')) return;
+    if (!syncAccountId) {
+      onToast('err', '请先选择要同步的 WhatsApp 账号');
+      return;
+    }
+    if (!window.confirm(`把「${syncAccountName}」的所有会话恢复为未同步，然后重新拉取这个账号的全部对话和消息？这不会删除现有消息，但耗时较长。`)) return;
     try {
-      await post('/sync-all/reset');
-      setGlobalSync({ running: true, total: 0, completed: 0, messages: 0 });
-      onToast('ok', '已重置，正在重新同步全部会话…');
+      await post('/sync-all/reset', { accountId: syncAccountId });
+      setGlobalSync({ running: true, accountId: syncAccountId, accountName: syncAccountName, total: 0, completed: 0, messages: 0 });
+      onToast('ok', `已重置「${syncAccountName}」，正在重新同步…`);
       await onRefresh();
     } catch (e: any) {
       onToast('err', e.message);
@@ -515,10 +537,14 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
   }
 
   async function dedupeNow() {
+    if (!syncAccountId) {
+      onToast('err', '请先选择要同步的 WhatsApp 账号');
+      return;
+    }
     try {
-      const r = await post<{ merged: number }>('/dedupe');
+      const r = await post<{ merged: number }>('/dedupe', { accountId: syncAccountId });
       await onRefresh();
-      onToast('ok', r.merged > 0 ? `已合并 ${r.merged} 个重复会话` : '没有发现重复会话');
+      onToast('ok', r.merged > 0 ? `已在「${syncAccountName}」合并 ${r.merged} 个重复会话` : `「${syncAccountName}」没有发现重复会话`);
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -840,37 +866,65 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
             <div className="settings-card">
               <div className="card-head">
                 <div className="card-title">
-                  <strong>全部会话同步</strong>
+                  <strong>{syncAccountId ? `「${syncAccountName}」会话同步` : '会话同步'}</strong>
                   <span className="badge-soft">
-                    {globalSync?.running ? `${globalSync.completed ?? 0}/${globalSync.total ?? '…'}` : '空闲'}
+                    {syncJobHere
+                      ? `${globalSync.completed ?? 0}/${globalSync.total ?? '…'}`
+                      : syncJobElsewhere
+                        ? `${syncElsewhereName} 同步中`
+                        : '空闲'}
                   </span>
                 </div>
               </div>
+              <div className="kv">
+                <span>同步账号</span>
+                {openwaAccounts.length > 0 ? (
+                  <select
+                    className="input input-inline"
+                    aria-label="同步账号"
+                    value={syncAccountId}
+                    onChange={(e) => onAccountChange(e.target.value)}
+                  >
+                    <option value="" disabled>选择账号</option>
+                    {openwaAccounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="muted">还没有 OpenWA 账号</span>
+                )}
+              </div>
+              {!syncAccountId && (
+                <p className="field-hint">当前账号不是 WhatsApp 账号，请选择要同步的 OpenWA 账号。</p>
+              )}
+              {syncJobElsewhere && (
+                <p className="form-error">「{syncElsewhereName}」正在同步，完成后再开始本账号。</p>
+              )}
               <div className="sync-progress-row">
                 <div className="sync-bar">
                   <i
                     style={{
-                      width: `${globalSync?.total ? Math.min(100, Math.round(((globalSync.completed ?? 0) / globalSync.total) * 100)) : globalSync?.running ? 5 : 100}%`,
+                      width: `${syncJobHere && globalSync?.total ? Math.min(100, Math.round(((globalSync.completed ?? 0) / globalSync.total) * 100)) : syncJobHere ? 5 : 100}%`,
                     }}
                   />
                 </div>
                 <span className="sync-progress-pct">
-                  {globalSync?.running
+                  {syncJobHere
                     ? `${Math.min(100, Math.round(((globalSync.completed ?? 0) / (globalSync.total || 1)) * 100))}%`
                     : '100%'}
                 </span>
               </div>
-              {globalSync?.running && (
+              {syncJobHere && (
                 <p className="field-hint">正在同步：{globalSync.currentName ?? '准备中…'}</p>
               )}
               <div className="sync-actions">
-                <button className="btn-mini" disabled={globalSync?.running} onClick={startGlobalSync}>
-                  同步全部未完成
+                <button className="btn-mini" disabled={Boolean(globalSync?.running) || !syncAccountId} onClick={startGlobalSync}>
+                  同步未完成
                 </button>
-                <button className="btn-mini" disabled={globalSync?.running} onClick={resetAndResync}>
-                  重置并全部重同步
+                <button className="btn-mini" disabled={Boolean(globalSync?.running) || !syncAccountId} onClick={resetAndResync}>
+                  重置并重同步
                 </button>
-                <button className="btn-mini" onClick={dedupeNow}>
+                <button className="btn-mini" disabled={Boolean(globalSync?.running) || !syncAccountId} onClick={dedupeNow}>
                   合并重复会话
                 </button>
               </div>
@@ -885,11 +939,11 @@ export function Settings({ accounts, aiConfigs, settings, onClose, onRefresh, on
                   onChange={(e) => updatePrefs({ chatSyncLimit: Number(e.target.value) || 500 })}
                 />
               </div>
-              <p className="field-hint">WhatsApp 有几百个对话时调到 1000，然后点「重置并全部重同步」。已完成的会话会自动跳过；新会话收到消息后自动同步。</p>
+              <p className="field-hint">同步、重置和合并只作用于上面选中的账号。WhatsApp 有几百个对话时把数量调到 1000，然后点「重置并重同步」。已完成的会话会自动跳过；新会话收到消息后自动同步。</p>
             </div>
 
             <div className="section-head">
-              <h4>单个会话进度</h4>
+              <h4>{syncAccountName ? `「${syncAccountName}」单个会话进度` : '单个会话进度'}</h4>
               <span className="badge-soft">{syncItems.length}</span>
             </div>
             <p className="field-hint">

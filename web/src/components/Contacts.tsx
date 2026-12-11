@@ -14,25 +14,55 @@ interface Props {
 }
 
 /**
- * 通讯录保存在模块级缓存里：切到联系人页直接上屏，60 秒内不重新请求；
- * 手动点刷新按钮才强制从 OpenWA 拉取。打开页面不再"每次都要等"。
+ * 通讯录按账号分别缓存：切回同一账号直接上屏，60 秒内不重新请求；
+ * 手动点刷新按钮才强制从 OpenWA 拉取。不同账号之间绝不共用一份缓存。
  */
-let cachedContacts: ContactListItem[] | null = null;
-let contactsCachedAt = 0;
+const contactsCache = new Map<string, { list: ContactListItem[]; at: number }>();
 const CONTACTS_TTL = 60_000;
 
 export function Contacts(props: Props) {
-  const accountId = props.accounts.find((a) => a.provider === 'openwa' && a.id === props.activeAccount)?.id
-    ?? props.accounts.find((a) => a.provider === 'openwa')?.id ?? '';
+  const accountId = props.accounts.find((a) => a.provider === 'openwa' && a.id === props.activeAccount)?.id ?? '';
+  if (!accountId) {
+    const openwa = props.accounts.filter((a) => a.provider === 'openwa');
+    return (
+      <div className="list-wrap tpl-page">
+        <header className="list-head">
+          <div className="list-title">
+            <h1>联系人</h1>
+            <span className="brand-sub">未选择 WhatsApp 账号</span>
+          </div>
+        </header>
+        <div className="empty-list">
+          <p>{openwa.length > 0 ? '请选择要查看的 WhatsApp 账号' : '还没有 OpenWA 账号'}</p>
+          <p className="muted">
+            {openwa.length > 0
+              ? '联系人和群组按账号独立保存，切换账号后才能读取对应通讯录。'
+              : '请先在设置 → 账号里添加并扫码登录。'}
+          </p>
+          {openwa.length > 0 && (
+            <select
+              className="input"
+              aria-label="选择通讯录账号"
+              value=""
+              onChange={(e) => props.onAccountChange(e.target.value)}
+            >
+              <option value="" disabled>选择账号</option>
+              {openwa.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+          )}
+        </div>
+      </div>
+    );
+  }
   return <AccountContacts key={accountId} {...props} accountId={accountId} />;
 }
 
 function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAccountChange, accountId }: Props & { accountId: string }) {
-  const [contacts, setContacts] = useState<ContactListItem[]>(() => cachedContacts ?? []);
+  const [contacts, setContacts] = useState<ContactListItem[]>(() => contactsCache.get(accountId)?.list ?? []);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [groupForm, setGroupForm] = useState({ accountId: '', name: '', participants: '' });
+  const [groupForm, setGroupForm] = useState({ name: '', participants: '' });
   const [createError, setCreateError] = useState('');
   const [checkOpen, setCheckOpen] = useState(false);
   const [checkInput, setCheckInput] = useState('');
@@ -133,22 +163,23 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
   }
 
   async function load(syncDirectory = false, force = false) {
+    if (!accountId) return;
     setLoading(true);
     try {
       let list: ContactListItem[];
       if (syncDirectory) {
-        list = await post<ContactListItem[]>('/contacts/sync');
+        list = await post<ContactListItem[]>('/contacts/sync', { accountId });
       } else {
         // Cache hit keeps the tab instant; the manual refresh button forces a
         // gateway round-trip via the sync endpoint instead.
-        if (!force && cachedContacts && Date.now() - contactsCachedAt < CONTACTS_TTL) {
-          setContacts(cachedContacts);
+        const cached = contactsCache.get(accountId);
+        if (!force && cached && Date.now() - cached.at < CONTACTS_TTL) {
+          setContacts(cached.list);
           return;
         }
-        list = await get<ContactListItem[]>('/contacts');
+        list = await get<ContactListItem[]>(`/contacts?accountId=${encodeURIComponent(accountId)}`);
       }
-      cachedContacts = list;
-      contactsCachedAt = Date.now();
+      contactsCache.set(accountId, { list, at: Date.now() });
       setContacts(list);
     } catch {
       /* keep the old list */
@@ -158,13 +189,14 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
   }
 
   useEffect(() => {
-    if (cachedContacts && Date.now() - contactsCachedAt < CONTACTS_TTL) {
-      setContacts(cachedContacts);
+    const cached = contactsCache.get(accountId);
+    if (cached && Date.now() - cached.at < CONTACTS_TTL) {
+      setContacts(cached.list);
       return;
     }
     void load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [accountId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -178,26 +210,27 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
   const people = filtered.filter((c) => !c.isGroup);
 
   async function createGroup() {
-    const accountId = groupForm.accountId || openwaAccountId();
     const participants = groupForm.participants.split(/[\s,;]+/).map((p) => p.trim()).filter(Boolean);
     if (!accountId || !groupForm.name.trim() || participants.length === 0) return;
     try {
       await post('/groups', { accountId, name: groupForm.name.trim(), participants });
       setCreateOpen(false);
       setCreateError('');
-      setGroupForm({ accountId: '', name: '', participants: '' });
+      setGroupForm({ name: '', participants: '' });
       await load(true);
     } catch (e: any) {
       setCreateError(e.message ?? '创建群组失败');
     }
   }
 
+  const accountName = accounts.find((a) => a.id === accountId)?.name ?? '';
+
   return (
     <div className="list-wrap tpl-page">
       <header className="list-head">
         <div className="list-title">
           <h1>联系人</h1>
-          <span className="brand-sub">{contacts.length} 个</span>
+          <span className="brand-sub">{accountName ? `${accountName} · ${contacts.length} 个` : `${contacts.length} 个`}</span>
         </div>
         <div className="card-actions">
           <button className="icon-btn" title="检查号码是否注册 WhatsApp" onClick={() => setCheckOpen(true)}>
@@ -277,17 +310,10 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
       </div>
       <Sheet open={createOpen} title="新建群组" onClose={() => setCreateOpen(false)}>
         <div className="form">
-          <Field label="账号">
-            <select
-              className="input"
-              value={groupForm.accountId || accountId}
-              onChange={(e) => setGroupForm({ ...groupForm, accountId: e.target.value })}
-            >
-              {accounts.filter((a) => a.provider === 'openwa').map((account) => (
-                <option key={account.id} value={account.id}>{account.name}</option>
-              ))}
-            </select>
-          </Field>
+          <div className="kv">
+            <span>创建账号</span>
+            <strong>{accountName}</strong>
+          </div>
           <Field label="群名称">
             <input className="input" value={groupForm.name} onChange={(e) => setGroupForm({ ...groupForm, name: e.target.value })} />
           </Field>

@@ -108,8 +108,42 @@ function typeLabel(type: unknown): string {
 
 export function Features(props: Props) {
   const [tab, setTab] = useState<Tab>('status');
-  const accountId = props.accounts.find((a) => a.provider === 'openwa' && a.id === props.activeAccount)?.id
-    ?? props.accounts.find((a) => a.provider === 'openwa')?.id ?? '';
+  const accountId = props.accounts.find((a) => a.provider === 'openwa' && a.id === props.activeAccount)?.id ?? '';
+  if (!accountId) {
+    const openwa = props.accounts.filter((a) => a.provider === 'openwa');
+    return (
+      <div className="features-page">
+        <header className="features-head">
+          <button className="icon-btn only-mobile" onClick={props.onClose} aria-label="返回">
+            ←
+          </button>
+          <div className="features-title">
+            <h1>WhatsApp 功能</h1>
+            <span className="brand-sub">未选择 WhatsApp 账号</span>
+          </div>
+        </header>
+        <div className="feature-empty">
+          <p>{openwa.length > 0 ? '请选择要操作的 WhatsApp 账号' : '还没有 OpenWA 账号'}</p>
+          <span className="muted">
+            {openwa.length > 0
+              ? '动态、频道、商品、标签、群发和资料都按账号独立，不会混用其他账号。'
+              : '请先在设置 → 账号里添加并扫码登录。'}
+          </span>
+          {openwa.length > 0 && (
+            <select
+              className="input"
+              aria-label="选择功能账号"
+              value=""
+              onChange={(e) => props.onAccountChange(e.target.value)}
+            >
+              <option value="" disabled>选择账号</option>
+              {openwa.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+          )}
+        </div>
+      </div>
+    );
+  }
   // Every form, selection and in-flight update belongs to one account instance.
   return <AccountFeatures key={accountId} {...props} tab={tab} setTab={setTab} />;
 }
@@ -125,9 +159,9 @@ function readBulkCustom(accountId: string): { enabled: boolean; text: string } {
 
 function AccountFeatures({ accounts, conversations, activeAccount, onAccountChange, onClose, onToast, registerBack, tab, setTab }: Props & { tab: Tab; setTab: (tab: Tab) => void }) {
   const openwa = accounts.filter((a) => a.provider === 'openwa');
-  const accountId = openwa.find((a) => a.id === activeAccount)?.id ?? openwa[0]?.id ?? '';
+  const accountId = activeAccount;
   const accountConversations = conversations.filter((c) => c.accountId === accountId);
-  const accountName = openwa.find((a) => a.id === accountId)?.name ?? '';
+  const accountName = accounts.find((a) => a.id === accountId)?.name ?? '';
 
   const chatIdOf = (conv: Conversation | undefined, fallback: string): string => {
     const raw = String(conv?.contact?.waId ?? '').trim();
@@ -953,7 +987,8 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
         : []),
     ];
     const confirmed = window.confirm(
-      `即将依次发送：会话 ${bulkTargets.length} 人 + 通讯录联系人 ${extraContactTargets.length} 人 + 自定义号码 ${bulkCustomCount} 个` +
+      `发送账号：${accountName}\n\n` +
+        `即将依次发送：会话 ${bulkTargets.length} 人 + 通讯录联系人 ${extraContactTargets.length} 人 + 自定义号码 ${bulkCustomCount} 个` +
         `（内容 ${enabled.length} 条轮流，间隔 ${bulkInterval[0]}-${bulkInterval[1]} 秒随机）。\n\n` +
         '群发是 WhatsApp 风控重点，建议只发给同意接收的客户。\n\n确定继续？',
     );
@@ -1946,6 +1981,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                       </button>
                     </div>
                   )}
+                  <p className="field-hint">发送账号：<strong>{accountName}</strong>；目标和群发记录都只属于这个账号。</p>
                   <button
                     className="btn btn-primary btn-block"
                     disabled={bulkTargets.length + bulkContactTargets.length + bulkCustomCount === 0 || bulkBusy || Boolean(bulkActive)}

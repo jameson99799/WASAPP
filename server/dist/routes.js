@@ -259,12 +259,14 @@ export async function registerRoutes(app) {
     });
     app.post('/api/contacts/sync', async (req, reply) => {
         try {
-            const requested = String(req.body?.accountId ?? '');
-            const accounts = listAccounts().filter((a) => a.provider === 'openwa' && (!requested || a.id === requested));
+            const requested = String(req.body?.accountId ?? '').trim();
+            if (!requested)
+                return reply.code(400).send({ error: '请指定账号' });
+            const accounts = listAccounts().filter((a) => a.provider === 'openwa' && a.id === requested);
             for (const account of accounts) {
                 await refreshAccountDirectory(account.id).catch(() => { });
             }
-            return listContacts(requested || undefined);
+            return listContacts(requested);
         }
         catch (e) {
             return fail(reply, e);
@@ -338,17 +340,37 @@ export async function registerRoutes(app) {
         };
     });
     app.get('/api/sync-jobs', async () => listSyncJobs());
-    app.post('/api/sync-all', async () => startGlobalSync());
+    app.post('/api/sync-all', async (req, reply) => {
+        try {
+            const accountId = String(req.body?.accountId ?? '').trim();
+            if (!accountId)
+                return reply.code(400).send({ error: '请指定账号' });
+            return startGlobalSync(accountId);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
     app.get('/api/sync-all/status', async () => getGlobalSyncJob() ?? { running: false, total: 0, completed: 0, messages: 0 });
-    app.post('/api/sync-all/reset', async () => {
-        const reset = resetAllSyncStatuses();
-        const job = startGlobalSync();
-        return { ok: true, reset, job };
+    app.post('/api/sync-all/reset', async (req, reply) => {
+        try {
+            const accountId = String(req.body?.accountId ?? '').trim();
+            if (!accountId)
+                return reply.code(400).send({ error: '请指定账号' });
+            const reset = resetAllSyncStatuses(accountId);
+            const job = startGlobalSync(accountId);
+            return { ok: true, reset, job };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
     });
     app.post('/api/dedupe', async (req, reply) => {
         try {
-            const accountId = String(req.body?.accountId ?? '');
-            const accounts = listAccounts().filter((a) => a.provider === 'openwa' && (!accountId || a.id === accountId));
+            const accountId = String(req.body?.accountId ?? '').trim();
+            if (!accountId)
+                return reply.code(400).send({ error: '请指定账号' });
+            const accounts = listAccounts().filter((a) => a.provider === 'openwa' && a.id === accountId);
             let merged = 0;
             for (const account of accounts) {
                 await refreshAccountDirectory(account.id).catch(() => { });
@@ -2172,7 +2194,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.46',
+        version: '0.9.47',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

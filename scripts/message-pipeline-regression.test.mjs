@@ -15,6 +15,7 @@ const gatewayDb = new DatabaseSync(process.env.OPENWA_DB_PATH);
 gatewayDb.exec("CREATE TABLE lid_mappings (lid TEXT, phone TEXT); INSERT INTO lid_mappings VALUES ('123456789012350', '15550009988')");
 gatewayDb.close();
 const service = await import('../server/dist/service.js');
+const { addClient } = await import('../server/dist/ws.js');
 const { openWaProvider } = await import('../server/dist/providers/openwa.js');
 const translation = await import('../server/dist/translation.js');
 const { getDb } = await import('../server/dist/db.js');
@@ -400,4 +401,24 @@ test('the gateway audit fixes send the documented field names', async () => {
   const checked = await service.checkNumber(f.account.id, '15550001234');
   assert.equal(checked.onWhatsApp, true);
   assert.equal(checked.waId, '15550001234@c.us');
+});
+
+test('message.new identifies its account and contact for background notifications', () => {
+  const f = fixture();
+  const events = [];
+  const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+  addClient(client);
+  try {
+    const message = service.ingest(
+      f.account.id,
+      { waChatId: f.jid, timestamp: 1700000000000, waMessageId: `notify-${++serial}`, text: 'Notify me', type: 'text' },
+      { translate: false },
+    );
+    const event = events.find((item) => item.type === 'message.new' && item.message?.id === message.id);
+    assert.ok(event, 'message.new was broadcast');
+    assert.equal(event.accountId, f.account.id);
+    assert.equal(event.contactName, 'Fixture contact');
+  } finally {
+    client.readyState = 3;
+  }
 });

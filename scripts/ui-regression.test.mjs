@@ -28,6 +28,11 @@ const conversations = ['a', 'b'].map((id, i) => ({ id: `chat-${id}`, accountId: 
   contact: contact(`contact-${id}`, 'account-a', `Customer ${id.toUpperCase()}`, `1555000000${i}`),
   lastMessage: { text: `History ${id.toUpperCase()}`, translation: null, direction: 'in', createdAt: 1000 },
 }));
+const bOnlyConversation = { ...conversations[0], id: 'chat-c', accountId: 'account-b',
+  contact: { ...contact('contact-c', 'account-b', 'Customer C', '15550000999') },
+  lastMessage: { text: 'History C', translation: null, direction: 'in', createdAt: 1000 },
+};
+const fixtureConversations = (state) => state.includeAccountB ? [...conversations, bOnlyConversation] : conversations;
 const message = (conversationId, text, id = `${conversationId}-message`) => ({ id, conversationId,
   waMessageId: id, direction: 'in', type: 'text', text, translation: null, translatedLang: null,
   senderName: null, senderId: null, senderPhone: null, mentions: [], reaction: null, transcript: null,
@@ -62,7 +67,7 @@ const server = createServer(async (req, res) => {
       result.name = input.name;
     }
     else if (endpoint === '/ws-ticket') result = { ticket: 'fixture' };
-    else if (endpoint === '/conversations') result = conversations
+    else if (endpoint === '/conversations') result = fixtureConversations(state)
       .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
       .map((c) => ({ ...c, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}), contact: { ...c.contact,
@@ -105,6 +110,7 @@ const server = createServer(async (req, res) => {
     }
     else if (endpoint === '/status') {
       const accountId = url.searchParams.get('accountId');
+      (state.statusRequests ??= []).push(accountId);
       if (state.statusErrors?.[accountId]) {
         status = 429;
         result = { code: 'GATEWAY_RATE_LIMITED', error: state.statusErrors[accountId] };
@@ -123,6 +129,40 @@ const server = createServer(async (req, res) => {
       if (state.failDelete) { status = 502; result = { error: 'Fixture delete failed' }; }
       else { state.deleted.add(endpoint.split('/')[2]); result = { ok: true }; }
     }
+    else if (/^\/conversations\/[^/]+$/.test(endpoint) && req.method === 'GET') {
+      result = fixtureConversations(state).find((c) => c.id === endpoint.split('/')[2]) ?? null;
+      if (!result) status = 404;
+    }
+    else if (endpoint === '/sync-all' && req.method === 'POST') {
+      (state.syncAllRequests ??= []).push(input);
+      result = { running: false, accountId: input.accountId, accountName: input.accountId, total: 0, completed: 0, messages: 0 };
+    }
+    else if (endpoint === '/sync-all/status') result = state.syncStatus ?? { running: false, accountId: '', total: 0, completed: 0, messages: 0 };
+    else if (endpoint === '/sync-all/reset') {
+      (state.syncResetRequests ??= []).push(input);
+      result = { ok: true, reset: 0, job: { running: false, accountId: input.accountId, total: 0, completed: 0, messages: 0 } };
+    }
+    else if (endpoint === '/dedupe') {
+      (state.dedupeRequests ??= []).push(input);
+      result = { ok: true, merged: 0 };
+    }
+    else if (endpoint === '/search') {
+      const accountId = url.searchParams.get('accountId');
+      result = fixtureConversations(state)
+        .filter((c) => c.accountId === accountId)
+        .map((c) => ({ id: `hit-${c.id}`, conversationId: c.id, accountId: c.accountId,
+          contactName: c.contact.name, direction: 'in', text: c.lastMessage.text, translation: null, createdAt: 1000 }));
+    }
+    else if (endpoint === '/contacts/avatar') {
+      state.contactAvatarRequests = state.contactAvatarRequests ?? [];
+      state.contactAvatarRequests.push({ accountId: url.searchParams.get('accountId'), jid: url.searchParams.get('jid') });
+      result = { url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
+    }
+    else if (endpoint === '/contacts/sync') {
+      (state.contactSyncRequests ??= []).push(input);
+      result = [contact(`person-${input.accountId}`, input.accountId, `Friend ${input.accountId}`,
+        input.accountId === 'account-a' ? '15551111111' : '15552222222')];
+    }
     else if (endpoint === '/bulk/config') {
       if (state.holdBulk && state.holdBulk.accountId === url.searchParams.get('accountId')) {
         state.holdBulk.started.resolve();
@@ -132,9 +172,16 @@ const server = createServer(async (req, res) => {
         variables: { lettersLen: 6, digitsLen: 6, alnumLen: 8, emojiCount: 1, emojis: [] } };
     } else if (endpoint === '/bulk/active') result = state.active ?? null;
     else if (endpoint === '/bulk/records') result = state.records ?? [];
+    else if (endpoint === '/bulk/run') {
+      (state.bulkRunRequests ??= []).push(input);
+      result = { recordId: `run-${input.accountId}`, total: 1 };
+    }
     else if (endpoint === '/contacts/check') result = { onWhatsApp: true, waId: '15556666666@c.us', name: `Checked ${url.searchParams.get('accountId')}` };
     else if (endpoint === '/contacts/blocked') { status = 502; result = { error: 'Fixture blocked list unavailable' }; }
-    else if (endpoint === '/contacts') result = [contact(`person-${url.searchParams.get('accountId')}`, url.searchParams.get('accountId'), `Friend ${url.searchParams.get('accountId')}`, url.searchParams.get('accountId') === 'account-a' ? '15551111111' : '15552222222')];
+    else if (endpoint === '/contacts') {
+      (state.contactRequests ??= []).push(url.searchParams.get('accountId'));
+      result = [contact(`person-${url.searchParams.get('accountId')}`, url.searchParams.get('accountId'), `Friend ${url.searchParams.get('accountId')}`, url.searchParams.get('accountId') === 'account-a' ? '15551111111' : '15552222222')];
+    }
     else if (endpoint === '/bulk/contents') {
       if (state.holdSave) {
         state.holdSave.started.resolve();
@@ -251,24 +298,57 @@ after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-async function pageFor(t, { noClipboard = false, sameNames = false, withAi = false } = {}) {
-  scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')] }, qrPolls: 0, sameNames,
-    accounts: structuredClone(accounts), deleted: new Set(), deleteRequests: [], settings: {},
+async function pageFor(t, {
+  noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
+  includeAccountB = false, waitForConv = true, pendingOpen = '', native = false,
+} = {}) {
+  scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
+    'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB,
+    accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {},
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
   page.setDefaultTimeout(7000);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, [], 'uncaught browser errors'); });
-  await page.evaluateOnNewDocument((disableClipboard) => {
-    localStorage.clear();
-    localStorage.setItem('wa_token', 'fixture-token');
-    localStorage.setItem('wa_bulk_custom:account-a', JSON.stringify({ enabled: true, text: '15553333333' }));
-    localStorage.setItem('wa_bulk_custom:account-b', JSON.stringify({ enabled: true, text: '15554444444' }));
-    if (disableClipboard) Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
-  }, noClipboard);
+  await page.evaluateOnNewDocument((opts) => {
+    // Clear defaults only on the first document of this tab. A reload must keep
+    // localStorage (active account) exactly like the real app.
+    if (!sessionStorage.getItem('wa_fixture_ready')) {
+      localStorage.clear();
+      localStorage.setItem('wa_token', 'fixture-token');
+      localStorage.setItem('wa_bulk_custom:account-a', JSON.stringify({ enabled: true, text: '15553333333' }));
+      localStorage.setItem('wa_bulk_custom:account-b', JSON.stringify({ enabled: true, text: '15554444444' }));
+      if (opts.activeAccount) localStorage.setItem('wa_active_account', opts.activeAccount);
+      sessionStorage.setItem('wa_fixture_ready', '1');
+    }
+    if (opts.disableClipboard) Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    if (opts.native) {
+      // Simulate an Android cold start where the KeepAlive service carries a
+      // pending conversation from a system notification. The platform stays
+      // "web" so Capacitor keeps using its web plugin implementations; only
+      // isNativePlatform() (and therefore the native-only effects) is faked.
+      window.CapacitorPlatforms = {
+        currentPlatform: { name: 'web', getPlatform: () => 'web', isNativePlatform: () => true },
+        platforms: new Map([['web', { name: 'web' }]]),
+      };
+      window.Capacitor = window.Capacitor || {};
+      window.Capacitor.Plugins = {
+        ...(window.Capacitor.Plugins || {}),
+        KeepAlive: {
+          start: async () => {},
+          stop: async () => {},
+          takePendingOpen: async () => {
+            const conversationId = localStorage.getItem('wa_fixture_pending_open') || '';
+            return conversationId ? { conversationId } : null;
+          },
+        },
+      };
+      if (opts.pendingOpen) localStorage.setItem('wa_fixture_pending_open', opts.pendingOpen);
+    }
+  }, { disableClipboard: noClipboard, activeAccount, native, pendingOpen });
   await page.goto(base, { waitUntil: 'networkidle0' });
-  await page.waitForSelector('.conv');
+  if (waitForConv) await page.waitForSelector('.conv');
   return page;
 }
 const clickText = (page, selector, text) => page.evaluate((sel, label) => {
@@ -1094,4 +1174,200 @@ test('status account selection and refresh stay visible with long account remark
     }));
     assert.ok(controls.every((control) => control.visible), `account controls must fit ${width}px: ${JSON.stringify(controls)}`);
   }
+});
+
+test('account chips never offer an all-accounts view', async (t) => {
+  const page = await pageFor(t);
+  const chips = await page.$$eval('.list-wrap .chips button', (els) => els.map((el) => el.textContent.trim()));
+  assert.deepEqual(chips, ['account-a', 'account-b']);
+  assert.equal(chips.includes('全部'), false);
+});
+
+test('the workspace remembers the last selected account across reloads', async (t) => {
+  const page = await pageFor(t);
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem('wa_active_account')), 'account-b');
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.trim() === 'account-b');
+  assert.equal(await page.$$eval('.conv', (els) => els.length), 0);
+  await clickText(page, '.list-wrap .chips button', 'account-a');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.trim() === 'account-a');
+  assert.equal(await page.$$eval('.conv', (els) => els.length), 2);
+});
+
+test('a stale saved account id falls back to a valid account', async (t) => {
+  const page = await pageFor(t, { activeAccount: 'ghost-account' });
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.trim() === 'account-a');
+  assert.equal(await page.$$eval('.conv', (els) => els.length), 2);
+});
+
+test('the conversation sync button posts the active account', async (t) => {
+  const page = await pageFor(t);
+  const first = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/sync-all');
+  await page.click('[aria-label="同步历史消息"]');
+  assert.deepEqual(JSON.parse((await first).postData()), { accountId: 'account-a' });
+  await page.waitForFunction(() => !document.querySelector('[aria-label="同步历史消息"]')?.disabled);
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 0);
+  assert.match(await page.$eval('[aria-label="同步历史消息"]', (el) => el.getAttribute('title')), /account-b/);
+  const second = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/sync-all');
+  await page.click('[aria-label="同步历史消息"]');
+  assert.deepEqual(JSON.parse((await second).postData()), { accountId: 'account-b' });
+});
+
+test('settings sync is scoped to the selected account', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '同步');
+  await page.waitForSelector('select[aria-label="同步账号"]');
+  assert.equal(await page.$eval('select[aria-label="同步账号"]', (el) => el.value), 'account-a');
+  await page.waitForFunction(() => document.querySelectorAll('.sync-item').length === 2);
+  const startReq = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/sync-all');
+  await clickText(page, '.sync-actions button', '同步未完成');
+  assert.deepEqual(JSON.parse((await startReq).postData()), { accountId: 'account-a' });
+  await page.waitForFunction(() => ![...document.querySelectorAll('.sync-actions button')].some((b) => b.disabled));
+  const convReq = page.waitForRequest((r) => r.url().includes('/api/conversations?accountId=account-b'));
+  await page.select('select[aria-label="同步账号"]', 'account-b');
+  await convReq;
+  await page.waitForFunction(() => document.querySelectorAll('.sync-item').length === 0);
+  const dedupeReq = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/dedupe');
+  await clickText(page, '.sync-actions button', '合并重复会话');
+  assert.deepEqual(JSON.parse((await dedupeReq).postData()), { accountId: 'account-b' });
+});
+
+test('another account syncing is announced instead of shown as this account progress', async (t) => {
+  const page = await pageFor(t);
+  scenario.syncStatus = { running: true, accountId: 'account-b', accountName: 'account-b', total: 10, completed: 4, currentName: 'B chat' };
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '同步');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('account-b 同步中'));
+  assert.match(await page.$eval('.form-error', (el) => el.textContent), /account-b/);
+  assert.equal(await page.$eval('.sync-progress-row .sync-bar i', (el) => el.style.width), '100%');
+  assert.deepEqual(await page.$$eval('.sync-actions button', (els) => els.map((el) => el.disabled)), [true, true, true]);
+  scenario.syncStatus = null;
+});
+
+test('contacts and their cache stay inside the active account', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 3);
+  await page.waitForFunction(() => document.querySelector('.contacts-list')?.textContent.includes('Friend account-a'));
+  const bReq = page.waitForRequest((r) => r.url().includes('/api/contacts?accountId=account-b'));
+  await page.select('[aria-label="通讯录操作账号"]', 'account-b');
+  await bReq;
+  await page.waitForFunction(() => {
+    const text = document.querySelector('.contacts-list')?.textContent ?? '';
+    return text.includes('Friend account-b') && !text.includes('Friend account-a');
+  });
+  const syncReq = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/contacts/sync');
+  await page.click('[title="从 OpenWA 刷新联系人"]');
+  assert.deepEqual(JSON.parse((await syncReq).postData()), { accountId: 'account-b' });
+  await page.select('[aria-label="通讯录操作账号"]', 'account-a');
+  await page.waitForFunction(() => document.querySelector('.contacts-list')?.textContent.includes('Friend account-a'));
+  assert.equal(
+    scenario.contactRequests.filter((id) => id === 'account-a').length,
+    1,
+    'the cached account must not refetch its contacts',
+  );
+});
+
+test('features and contacts never fall back to the first OpenWA account', async (t) => {
+  const page = await pageFor(t, {
+    activeAccount: 'mock-a',
+    waitForConv: false,
+    extraAccounts: [{ id: 'mock-a', name: 'Mock account', provider: 'mock', status: 'ready', config: {} }],
+  });
+  await page.waitForFunction(() => document.querySelector('.brand-sub')?.textContent.trim() === 'Mock account');
+  await rail(page, 4);
+  await page.waitForFunction(() => document.querySelector('.features-page')?.textContent.includes('未选择 WhatsApp 账号'));
+  assert.match(await page.$eval('.features-page', (el) => el.textContent), /请选择要操作的 WhatsApp 账号/);
+  assert.equal((scenario.statusRequests ?? []).includes('account-a'), false, 'must not query the first OpenWA account');
+  await rail(page, 3);
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('未选择 WhatsApp 账号'));
+  assert.match(await page.$eval('.list-wrap', (el) => el.textContent), /请选择要查看的 WhatsApp 账号/);
+  assert.equal((scenario.contactRequests ?? []).length, 0, 'must not load contacts of another account');
+});
+
+test('message search carries the active account filter', async (t) => {
+  const page = await pageFor(t);
+  const first = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/search');
+  await page.type('.search input', 'History');
+  assert.equal(new URL((await first).url()).searchParams.get('accountId'), 'account-a');
+  await page.waitForSelector('.conv.search-hit');
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 0);
+  const second = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/search');
+  await page.type('.search input', 'History');
+  const req = await second;
+  assert.equal(new URL(req.url()).searchParams.get('accountId'), 'account-b');
+  await page.waitForFunction(() => document.querySelectorAll('.conv.search-hit').length === 0);
+});
+
+test('opening a notification from another account switches the whole workspace', async (t) => {
+  const page = await pageFor(t, { includeAccountB: true, native: true, pendingOpen: 'chat-c' });
+  await page.waitForFunction(() => document.querySelector('.chat-identity')?.textContent.includes('Customer C'));
+  assert.equal(await page.evaluate(() => localStorage.getItem('wa_active_account')), 'account-b');
+  assert.equal(await page.$eval('.list-wrap .chips button.on', (el) => el.textContent.trim()), 'account-b');
+  assert.deepEqual(await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent)), ['Customer C']);
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History C'));
+});
+
+test('contact avatars are cached per account, not per phone number', async (t) => {
+  const page = await pageFor(t, { includeAccountB: true });
+  scenario.messages['chat-a'].push({ ...message('chat-a', 'Shared card 15550007777', 'card-a'), type: 'contact' });
+  scenario.messages['chat-c'].push({ ...message('chat-c', 'Shared card 15550007777', 'card-c'), type: 'contact' });
+  const first = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/contacts/avatar');
+  await openChat(page, 'A');
+  const r1 = await first;
+  assert.equal(new URL(r1.url()).searchParams.get('accountId'), 'account-a');
+  assert.equal(new URL(r1.url()).searchParams.get('jid'), '15550007777@c.us');
+  await page.waitForSelector('.contact-card img');
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 1);
+  const second = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/contacts/avatar');
+  await clickText(page, '.conv .conv-name-text', 'Customer C');
+  const r2 = await second;
+  assert.equal(new URL(r2.url()).searchParams.get('accountId'), 'account-b');
+  assert.equal(new URL(r2.url()).searchParams.get('jid'), '15550007777@c.us');
+  await page.waitForSelector('.contact-card img');
+  assert.equal(scenario.contactAvatarRequests.length, 2);
+});
+
+test('the bulk confirmation names the sending account', async (t) => {
+  const page = await pageFor(t);
+  await openBulk(page);
+  await clickText(page, '.bulk-tabs button', '发送');
+  await page.waitForNetworkIdle();
+  assert.match(await page.$eval('.features-body', (el) => el.textContent), /发送账号：account-a/);
+  let firstText = '';
+  const seen1 = deferred();
+  page.once('dialog', async (d) => { firstText = d.message(); await d.dismiss(); seen1.resolve(); });
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('button')].find((b) => b.textContent.trim().startsWith('开始群发'));
+    if (!button) throw new Error('missing bulk start button');
+    button.click();
+  });
+  await seen1.promise;
+  assert.match(firstText, /发送账号：account-a/);
+  assert.equal((scenario.bulkRunRequests ?? []).length, 0, 'a dismissed confirmation must not start a run');
+  await page.select('.features-account', 'account-b');
+  // remount resets to the contents view: wait for that account's content list
+  // to load before switching to the send view.
+  await page.waitForSelector('.bulk-content textarea');
+  await clickText(page, '.bulk-tabs button', '发送');
+  await page.waitForFunction(() => document.querySelector('.bulk-custom-numbers')?.value === '15554444444');
+  await clickText(page, '.bulk-tabs button', '发送');
+  let secondText = '';
+  const seen2 = deferred();
+  page.once('dialog', async (d) => { secondText = d.message(); await d.dismiss(); seen2.resolve(); });
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('button')].find((b) => b.textContent.trim().startsWith('开始群发'));
+    if (!button) throw new Error('missing bulk start button');
+    button.click();
+  });
+  await seen2.promise;
+  assert.match(secondText, /发送账号：account-b/);
+  assert.equal((scenario.bulkRunRequests ?? []).length, 0);
 });

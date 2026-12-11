@@ -53,10 +53,17 @@ function ContactCard({
   const { name, phone } = parseContactCard(text);
   const digits = phone.replace(/\D/g, '');
   const jid = digits ? `${digits}@c.us` : '';
-  const [avatar, setAvatar] = useState<string | null>(contactAvatarCache.get(jid) ?? null);
+  // The same phone number can exist in several WhatsApp accounts with
+  // different photos; the cache key must include the account.
+  const cacheKey = accountId && jid ? `${accountId}:${jid}` : '';
+  const [avatar, setAvatar] = useState<string | null>(() => (cacheKey ? contactAvatarCache.get(cacheKey) ?? null : null));
   useEffect(() => {
-    if (!jid || !accountId || contactAvatarCache.has(jid)) {
-      setAvatar(contactAvatarCache.get(jid) ?? null);
+    if (!cacheKey) {
+      setAvatar(null);
+      return;
+    }
+    if (contactAvatarCache.has(cacheKey)) {
+      setAvatar(contactAvatarCache.get(cacheKey) ?? null);
       return;
     }
     let cancelled = false;
@@ -64,17 +71,17 @@ function ContactCard({
       `/contacts/avatar?accountId=${encodeURIComponent(accountId)}&jid=${encodeURIComponent(jid)}`,
     )
       .then((res) => {
-        contactAvatarCache.set(jid, res?.url ?? null);
+        contactAvatarCache.set(cacheKey, res?.url ?? null);
         if (!cancelled) setAvatar(res?.url ?? null);
       })
       .catch(() => {
-        contactAvatarCache.set(jid, null);
+        contactAvatarCache.set(cacheKey, null);
         if (!cancelled) setAvatar(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [accountId, jid]);
+  }, [accountId, jid, cacheKey]);
   return (
     <div className="contact-card">
       <div className="contact-card-main">

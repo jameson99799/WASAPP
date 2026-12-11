@@ -402,3 +402,48 @@ test('status sender payload variants keep their identity without treating body t
     assert.equal(res.json()[0].contactName, name, JSON.stringify(sender));
   }
 });
+
+test('global sync requires and scopes to one account', async () => {
+  const a = fixture({ chats: [] });
+  const b = fixture({ chats: [] });
+  service.ensureConversation(a.account.id, '15550008001@c.us', 'Only A');
+  service.ensureConversation(b.account.id, '15550008002@c.us', 'Only B');
+
+  const missing = await app.inject({ method: 'POST', url: '/api/sync-all' });
+  assert.equal(missing.statusCode, 400);
+
+  const res = await app.inject({ method: 'POST', url: '/api/sync-all', payload: { accountId: a.account.id } });
+  assert.equal(res.statusCode, 200);
+  const job = res.json();
+  assert.equal(job.accountId, a.account.id);
+  assert.equal(job.accountName, a.account.name);
+
+  const deadline = Date.now() + 5000;
+  while (service.getGlobalSyncJob()?.running && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(service.getGlobalSyncJob()?.running, false);
+});
+
+test('reset and directory writes require a single account', async () => {
+  const a = fixture({ chats: [] });
+  const b = fixture({ chats: [] });
+  service.ensureConversation(a.account.id, '15550008003@c.us', 'Reset A');
+  service.ensureConversation(b.account.id, '15550008004@c.us', 'Reset B');
+
+  const missingReset = await app.inject({ method: 'POST', url: '/api/sync-all/reset' });
+  assert.equal(missingReset.statusCode, 400);
+  const reset = await app.inject({ method: 'POST', url: '/api/sync-all/reset', payload: { accountId: a.account.id } });
+  assert.equal(reset.statusCode, 200);
+  assert.equal(reset.json().reset, 1);
+
+  const missingContacts = await app.inject({ method: 'POST', url: '/api/contacts/sync', payload: {} });
+  assert.equal(missingContacts.statusCode, 400);
+  const missingDedupe = await app.inject({ method: 'POST', url: '/api/dedupe', payload: {} });
+  assert.equal(missingDedupe.statusCode, 400);
+
+  const deadline = Date.now() + 5000;
+  while (service.getGlobalSyncJob()?.running && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+});
