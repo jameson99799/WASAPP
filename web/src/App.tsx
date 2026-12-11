@@ -529,6 +529,25 @@ export default function App() {
     return () => window.removeEventListener('wa:unauthorized', onUnauthorized);
   }, []);
 
+  // 把静音会话清单同步给 Android 前台服务：进程被杀后由原生服务弹通知，
+  // 服务需要知道哪些会话被静音才不会弹。
+  const mutedKey = useMemo(
+    () => conversations.filter((c) => c.muted).map((c) => c.id).join(','),
+    [conversations],
+  );
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    void (async () => {
+      try {
+        const plugin = (Capacitor as any).Plugins?.KeepAlive;
+        if (!plugin?.setMutedConversations) return;
+        await plugin.setMutedConversations({ ids: mutedKey });
+      } catch {
+        /* plugin unavailable */
+      }
+    })();
+  }, [mutedKey]);
+
   useEffect(() => {
     if (!token) return;
     void refreshAll().catch((e) => showToast('err', e.message));
@@ -633,6 +652,10 @@ export default function App() {
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
+            if (conv?.muted) {
+              debouncedRefreshList();
+              return;
+            }
             const contactName = String(evt.contactName ?? conv?.contact.name ?? '新消息');
             const account = accountsRef.current.find((a) => a.id === (evt.accountId ?? conv?.accountId));
             const title = accountsRef.current.length > 1 && account ? `${contactName} · ${account.name}` : contactName;

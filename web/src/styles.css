@@ -2754,3 +2754,7 @@ select.input-inline { display: block; }
   .script-batch-bar .btn { flex: 1; }
   .script-item-actions { flex-direction: column; }
 }
+
+/* 静音会话：未读徽章变灰，不抢注意力 */
+.conv.muted-chat .badge { background: #9aa5ad; }
+.conv.muted-chat .conv-time.unread { color: #9aa5ad; }

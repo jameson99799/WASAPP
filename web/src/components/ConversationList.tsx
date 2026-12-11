@@ -43,7 +43,7 @@ interface Props {
   registerBack?: (handler: () => boolean) => () => void;
 }
 
-type Filter = 'all' | 'unread' | 'groups';
+type Filter = 'all' | 'unread' | 'groups' | 'archived';
 
 export function ConversationList(props: Props) {
   const {
@@ -108,9 +108,11 @@ export function ConversationList(props: Props) {
     }
   }
   const visible = useMemo(() => {
-    if (filter === 'unread') return conversations.filter((c) => c.unread > 0);
-    if (filter === 'groups') return conversations.filter((c) => c.isGroup);
-    return conversations;
+    const live = conversations.filter((c) => !c.archived);
+    const active = filter === 'archived' ? conversations.filter((c) => c.archived) : live;
+    if (filter === 'unread') return active.filter((c) => c.unread > 0);
+    if (filter === 'groups') return active.filter((c) => c.isGroup);
+    return active;
   }, [conversations, filter]);
 
   const account = accounts.find((a) => a.id === activeAccount);
@@ -245,6 +247,7 @@ export function ConversationList(props: Props) {
             ['all', '全部'],
             ['unread', unreadCount > 0 ? `未读 ${unreadCount}` : '未读'],
             ['groups', '群组'],
+            ['archived', '归档'],
           ] as [Filter, string][]
         ).map(([key, label]) => (
           <button
@@ -280,7 +283,7 @@ export function ConversationList(props: Props) {
 
         {visible.length === 0 && (
           <div className="empty-list">
-            <p>{filter === 'unread' ? '没有未读会话' : filter === 'groups' ? '没有群组会话' : '还没有会话'}</p>
+            <p>{filter === 'unread' ? '没有未读会话' : filter === 'groups' ? '没有群组会话' : filter === 'archived' ? '没有归档会话' : '还没有会话'}</p>
             <p className="muted">
               {filter === 'all' ? '连接 WhatsApp 账号或模拟一条消息开始测试' : '换个筛选条件看看'}
             </p>
@@ -295,7 +298,7 @@ export function ConversationList(props: Props) {
           return (
             <button
               key={c.id}
-              className={`conv ${activeId === c.id ? 'on' : ''}`}
+              className={`conv ${activeId === c.id ? 'on' : ''} ${c.muted ? 'muted-chat' : ''}`}
               title="点击打开；长按 3 秒、右键或按 Delete 删除会话记录"
               onPointerDown={(e) => {
                 cancelHold();

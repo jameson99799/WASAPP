@@ -50,6 +50,21 @@ public class KeepAlivePlugin extends Plugin {
         }
     }
 
+    /** WebView 把静音会话的 id 列表同步进来；服务用它过滤原生通知。 */
+    @PluginMethod
+    public void setMutedConversations(PluginCall call) {
+        try {
+            String ids = call.getString("ids", "");
+            getContext()
+                .getSharedPreferences(KeepAliveService.PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KeepAliveService.KEY_MUTED, ids == null ? "" : ids)
+                .apply();
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage() == null ? "同步失败" : e.getMessage());
+        }
+    }
+
     @PluginMethod
     public void takePendingOpen(PluginCall call) {
         String value = pendingOpen;

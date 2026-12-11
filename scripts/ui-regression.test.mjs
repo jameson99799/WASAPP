@@ -75,7 +75,10 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/conversations') result = fixtureConversations(state)
       .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
-      .map((c) => ({ ...c, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}), contact: { ...c.contact,
+      .map((c) => ({ ...c, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}),
+        muted: state.mutedIds ? state.mutedIds.has(c.id) : c.muted,
+        archived: state.archivedIds ? state.archivedIds.has(c.id) : c.archived,
+        contact: { ...c.contact,
         ...(state.sameNames ? { name: 'Shared display name' } : {}),
         ...(state.avatars?.[c.id] ? { avatar: state.avatars[c.id] } : {}),
       } }));
@@ -338,9 +341,12 @@ after(async () => {
 async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
+  muteChatA = false, archivedChatA = false, forceHidden = false,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
+    mutedIds: muteChatA ? new Set(['chat-a']) : null,
+    archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {},
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
@@ -367,6 +373,17 @@ async function pageFor(t, {
       }
       sessionStorage.setItem('wa_fixture_ready', '1');
     }
+    // Record web notifications so tests can assert what the user would see.
+    window.__notifLog = window.__notifLog || [];
+    window.Notification = function (title, opts) {
+      window.__notifLog.push(String(title) + '|' + String((opts && opts.body) || ''));
+      this.close = function () {};
+    };
+    window.Notification.permission = 'granted';
+    if (opts.forceHidden) {
+      Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true });
+    }
     if (opts.disableClipboard) Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
     if (opts.native) {
       // Simulate an Android cold start where the KeepAlive service carries a
@@ -391,7 +408,7 @@ async function pageFor(t, {
       };
       if (opts.pendingOpen) localStorage.setItem('wa_fixture_pending_open', opts.pendingOpen);
     }
-  }, { disableClipboard: noClipboard, activeAccount, native, pendingOpen, staff });
+  }, { disableClipboard: noClipboard, activeAccount, native, pendingOpen, staff, forceHidden });
   await page.goto(base, { waitUntil: 'networkidle0' });
   if (waitForConv) await page.waitForSelector('.conv');
   return page;
@@ -1512,6 +1529,29 @@ test('settings gains a dedicated script-management tab for admin and staff', asy
   await rail(staffPage, 0);
   await clickText(staffPage, '.settings-tabs button', '话术管理');
   assert.ok(await staffPage.$('.script-manage'), 'staff script management lives in settings too');
+});
+
+test('muted conversations never raise notifications', async (t) => {
+  const page = await pageFor(t, { muteChatA: true, forceHidden: true });
+  await page.waitForFunction(() => document.querySelector('.conv.muted-chat'), 'muted chip style applied');
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-a', message: message('chat-a', 'Muted ping', 'muted-1') }));
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-b', message: message('chat-b', 'Loud ping', 'loud-1') }));
+  await page.waitForFunction(() => (window.__notifLog || []).some((t) => t.includes('Customer B')));
+  const log = await page.evaluate(() => window.__notifLog);
+  assert.ok(log.every((t) => !t.includes('Customer A')), JSON.stringify(log));
+});
+
+test('archived conversations hide from the main list and live under the 归档 filter', async (t) => {
+  const page = await pageFor(t, { archivedChatA: true });
+  await page.waitForFunction(() => {
+    const names = [...document.querySelectorAll('.conv .conv-name-text')].map((el) => el.textContent);
+    return names.length === 1 && names[0] === 'Customer B';
+  });
+  await clickText(page, '.filter-tab', '归档');
+  await page.waitForFunction(() => {
+    const names = [...document.querySelectorAll('.conv .conv-name-text')].map((el) => el.textContent);
+    return names.length === 1 && names[0] === 'Customer A';
+  });
 });
 
 test('the admin can create a staff login bound to one account', async (t) => {

@@ -47,6 +47,7 @@ public class KeepAliveService extends Service {
     public static final String PREFS = "wa-keepalive";
     public static final String KEY_BASE = "server_base";
     public static final String KEY_TOKEN = "token";
+    public static final String KEY_MUTED = "muted_conversations";
 
     /** WebView 是否活着（MainActivity 生命周期维护）；活着时通知由 WebView 负责。 */
     private static volatile boolean webAlive = false;
@@ -160,6 +161,7 @@ public class KeepAliveService extends Service {
             if (!"message.new".equals(evt.optString("type"))) return;
             if (webAlive) return;
             String conversationId = evt.optString("conversationId", "");
+            if (isMuted(conversationId)) return;
             JSONObject message = evt.optJSONObject("message");
             if (conversationId.isEmpty() || message == null) return;
             if ("out".equals(message.optString("direction"))) return;
@@ -187,6 +189,17 @@ public class KeepAliveService extends Service {
         } catch (Exception ignored) {
             /* 非消息帧（hello 等）直接忽略 */
         }
+    }
+
+    /** 静音会话清单（WebView 同步写进 prefs）：这些会话不弹原生通知。 */
+    private boolean isMuted(String conversationId) {
+        if (conversationId == null || conversationId.isEmpty()) return false;
+        String raw = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MUTED, "");
+        if (raw == null || raw.isEmpty()) return false;
+        for (String id : raw.split(",")) {
+            if (conversationId.equals(id.trim())) return true;
+        }
+        return false;
     }
 
     /** 只接受 JSON 字符串：JSON null / 数字 / 对象一律视为缺失。 */
