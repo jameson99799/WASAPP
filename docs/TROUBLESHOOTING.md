@@ -518,42 +518,25 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
-现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。
-长期解是改用 TLS；服务器已内置 HTTPS 直出（无新依赖、默认关闭）。服务以 `ubuntu` 用户运行、环境变量在 `server/.env`，`/etc/letsencrypt/live` 对它不可读，证书要复制到 `/home/ubuntu/WASAPP/tls/`：
+现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
+
+实际部署（2026-12-11，生产服务器 43.159.129.164）：官网已占用 80/443，故 `wa` 子域名走 **nginx 反向代理 + certbot --nginx**，官网配置文件零改动：
 
 ```bash
-# 1. DNS：A 记录 你的域名 → 43.159.129.164；腾讯云安全组放行 TCP 80（签发与续期用）
-# 2. 签发（服务器先 git pull 拿到 HTTPS 支持）：
-sudo apt update && sudo apt install -y certbot
-sudo certbot certonly --standalone -d 你的域名
-# 3. 复制证书并授权：
-sudo mkdir -p /home/ubuntu/WASAPP/tls
-sudo cp /etc/letsencrypt/live/你的域名/{fullchain,privkey}.pem /home/ubuntu/WASAPP/tls/
-sudo chown -R ubuntu:ubuntu /home/ubuntu/WASAPP/tls
-# 4. server/.env 追加：
-TLS_CERT_PATH=/home/ubuntu/WASAPP/tls/fullchain.pem
-TLS_KEY_PATH=/home/ubuntu/WASAPP/tls/privkey.pem
-PUBLIC_BASE_URL=https://你的域名:18787
-# 5. cd ~/WASAPP && git pull && sudo systemctl restart wasapp-api
-# 6. 验证：curl https://你的域名:18787/health  →  {"ok":true,...}
+# 1. DNS：wa.sunseasteel.com 的 A 记录指到 43.159.129.164，且必须「DNS only」灰云
+#    （默认橙云会经 Cloudflare 中转，绕开直连路线，HTTP-01 也不可靠）
+# 2. sudo apt install -y certbot python3-certbot-nginx
+# 3. 新建 /etc/nginx/sites-available/wasapp.conf：listen 80 + server_name wa.… +
+#    proxy_pass http://127.0.0.1:18787（含 Upgrade/Host 头、client_max_body_size 64m、
+#    proxy_read_timeout 3600s，媒体与 WebSocket 走同一入口），软链到 sites-enabled 后
+#    nginx -t && systemctl reload nginx
+# 4. sudo certbot --nginx -d wa.sunseasteel.com（选择 Redirect）
+# 5. 验证：curl -s https://wa.sunseasteel.com/health → {"ok":true}；
+#    官网两条 URL 照常；sudo certbot renew --dry-run 模拟续期成功。
 ```
 
-自动续期（90 天后过期，续期后要重新复制并重启服务）：
-
-```bash
-sudo certbot renew --dry-run
-sudo tee /etc/letsencrypt/renewal-hooks/deploy/wasapp-tls.sh <<'EOF'
-#!/bin/sh
-cp /etc/letsencrypt/live/你的域名/fullchain.pem /home/ubuntu/WASAPP/tls/fullchain.pem
-cp /etc/letsencrypt/live/你的域名/privkey.pem /home/ubuntu/WASAPP/tls/privkey.pem
-chown ubuntu:ubuntu /home/ubuntu/WASAPP/tls/*
-systemctl try-restart wasapp-api
-EOF
-sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/wasapp-tls.sh
-```
-
-手机端在登录页把服务器地址改成 `https://你的域名:18787`（老登录态需退出登录后重新填写；数据都在服务器，不丢）。证书用 Let's Encrypt 免费签发；Android 7.0 以下系统不内置 ISRG Root X1，极老设备可能不信任（APK minSdk 22）。端口 80 需在续期时保持可达；若不能长期开放，改用 acme.sh 的 DNS-01 验证。证书文件缺失时服务明确报错并拒绝启动，不会退回明文。
-验证：本地生成证书实测 `/health` 经 HTTPS 返回 200；错误路径（证书文件不存在）明确中文报错并退出。
+手机端登录页服务器地址改为 `https://wa.sunseasteel.com`，此后明文 HTTP 干扰不再影响访问。Node 侧 `.env` 与 18787 服务保持原样（webhook 仍直连 Node 端口）；服务端内置的 `TLS_CERT_PATH/TLS_KEY_PATH` 直出方案保留，适用于没有 nginx 的部署场景。证书缺失时服务明确报错并拒绝启动，不会退回明文。
+本地验证记录：自签证书实测 `/health` 经 HTTPS 返回 200；错误路径（证书文件不存在）明确中文报错并退出。
 真机仍未连接，覆盖安装、原生通知直达及后台行为未实机验证。没有向真实客户发送测试消息。
 
 ---
