@@ -1505,12 +1505,13 @@ test('settings gains a dedicated script-management tab for admin and staff', asy
   const page = await pageFor(t);
   await rail(page, 0);
   await clickText(page, '.settings-tabs button', '话术管理');
+  await clickText(page, '.script-sub-tabs button', '导入 / 导出');
   assert.match(await page.$eval('.settings-page', (el) => el.textContent), /员工话术同步/);
   // Staff sees the same management surface inside settings.
   const staffPage = await pageFor(t, { staff: true });
   await rail(staffPage, 0);
   await clickText(staffPage, '.settings-tabs button', '话术管理');
-  assert.ok(await staffPage.$('button[title*="新增话术"]'), 'staff script management lives in settings too');
+  assert.ok(await staffPage.$('.script-manage'), 'staff script management lives in settings too');
 });
 
 test('the admin can create a staff login bound to one account', async (t) => {

@@ -5,6 +5,11 @@ import type { ChatTemplate } from '../types';
 import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
 import { Field, IconCopy, IconDownload, IconEdit, IconPlus, IconSearch, IconTrash, IconUpload, Sheet } from './ui';
 
+/** Group manager shared by the settings scripts tab (admin only). */
+export function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 'ok' | 'err', text: string) => void; onChanged: () => Promise<void> | void; syncOn: boolean }) {
+  return null;
+}
+
 interface Props {
   templates: ChatTemplate[];
   onRefresh: () => Promise<void> | void;

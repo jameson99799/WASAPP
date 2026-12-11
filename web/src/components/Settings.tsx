@@ -1,15 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { del, get, getApiBase, patch, post, put } from '../api';
-import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';
-import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
+import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
 import {
   Avatar, Field, IconBook, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
 } from './ui';
-import { Templates } from './Templates';
-
 interface Props {
   accounts: Account[];
   aiConfigs: AiConfig[];
@@ -51,6 +49,332 @@ function statusLabel(status: string): string {
 }
 
 type TemplateGroup = { name: string; count: number; items?: { id: string; title: string }[] };
+type ScriptRow = { id: string; title: string; body: string; bodyZh?: string | null; category: string; owner?: string; ownerName?: string };
+
+/**
+ * Full-height script management surface: large list, per-item move, multi-select
+ * batch move/delete. Rendered inline in settings and full-screen via portal.
+ */
+function ScriptListManager({ templates, role, onToast, onChanged }: {
+  templates: ScriptRow[];
+  role: 'admin' | 'staff';
+  onToast: (kind: 'ok' | 'err', text: string) => void;
+  onChanged: () => Promise<void> | void;
+}) {
+  const isStaff = role === 'staff';
+  const groups: { name: string; count: number }[] = [];
+  for (const t of templates) {
+    const category = t.category || '通用';
+    if (!groups.some((g) => g.name === category)) groups.push({ name: category, count: 0 });
+  }
+  const [selectMode, setSelectMode] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [batchTarget, setBatchTarget] = useState('');
+  const [moveTarget, setMoveTarget] = useState<{ id: string; title: string } | null>(null);
+  const [moveTo, setMoveTo] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const owned = (t: ScriptRow) => !isStaff || (t.owner || 'admin') !== 'admin';
+
+  async function bulkMove() {
+    const ids = [...picked];
+    if (ids.length === 0 || !batchTarget) return;
+    setBusy(true);
+    try {
+      const res = await post<{ moved: number }>('/templates/bulk-move', { ids, category: batchTarget });
+      setPicked(new Set());
+      setSelectMode(false);
+      await onChanged();
+      onToast('ok', `已移动 ${res.moved} 条话术到「${batchTarget}」`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '批量移动失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function bulkDelete() {
+    const ids = [...picked];
+    if (ids.length === 0) return;
+    if (!window.confirm(`确定删除所选 ${ids.length} 条话术？此操作不可恢复。`)) return;
+    setBusy(true);
+    try {
+      const res = await post<{ deleted: number }>('/templates/bulk-delete', { ids });
+      setPicked(new Set());
+      setSelectMode(false);
+      await onChanged();
+      onToast('ok', `已删除 ${res.deleted} 条话术`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '批量删除失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function moveOne() {
+    if (!moveTarget || !moveTo) return;
+    setBusy(true);
+    try {
+      await post('/templates/bulk-move', { ids: [moveTarget.id], category: moveTo });
+      setMoveTarget(null);
+      await onChanged();
+      onToast('ok', `已移动「${moveTarget.title}」到「${moveTo}」`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '移动失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const list = (
+    <div className="script-manage-list">
+      <div className="kv script-manage-tools">
+        {!selectMode ? (
+          <button className="btn-mini" disabled={templates.length === 0} onClick={() => { setPicked(new Set()); setSelectMode(true); }}>批量管理</button>
+        ) : (          <>
+            <button className="btn-mini" onClick={() => setPicked(new Set(templates.filter(owned).map((t) => t.id)))}>全选</button>
+            <button className="btn-mini" onClick={() => setPicked(new Set())}>取消全选</button>
+            <button className="btn-mini" onClick={() => { setSelectMode(false); setPicked(new Set()); }}>退出批量</button>
+            <span className="muted small">已选 {picked.size} / {templates.filter(owned).length}</span>
+          </>
+        )}
+      </div>
+      {templates.length === 0 && <p className="muted">还没有话术</p>}
+      {templates.map((t) => (
+        <div key={t.id} className="script-manage-item">
+          {selectMode ? (
+            <input
+              type="checkbox"
+              className="script-check"
+              disabled={!owned(t)}
+              checked={picked.has(t.id)}
+              onChange={(e) => {
+                const next = new Set(picked);
+                if (e.target.checked) next.add(t.id);
+                else next.delete(t.id);
+                setPicked(next);
+              }}
+            />
+          ) : null}
+          <div className="script-item-main">
+            <div className="script-item-title">
+              <span>{t.title}</span>
+              <span className="badge-soft">{t.ownerName || '管理员'}</span>
+            </div>
+            <span className="muted small">{(t.bodyZh || t.body || '').slice(0, 40)}</span>
+          </div>
+          <div className="script-item-actions">
+            {owned(t) && (
+              <>
+                <button className="btn-mini" onClick={() => { setMoveTarget({ id: t.id, title: t.title }); setMoveTo(groups.find((g) => g.name !== t.category)?.name ?? ''); }}>移动</button>
+                <button
+                  className="btn-mini danger"
+                  onClick={async () => {
+                    if (!window.confirm(`删除话术「${t.title}」？`)) return;
+                    try {
+                      await post('/templates/bulk-delete', { ids: [t.id] });
+                      await onChanged();
+                      onToast('ok', '已删除');
+                    } catch (e: any) {
+                      onToast('err', e.message ?? '删除失败');
+                    }
+                  }}
+                >删除</button>
+              </>
+            )}
+          </div>
+        </div>
+      ))}
+      {selectMode && (
+        <div className="script-batch-bar">
+          <select className="input" value={batchTarget} onChange={(e) => setBatchTarget(e.target.value)}>
+            <option value="">移动到分组…</option>
+            {groups.filter((g) => g.name !== '').map((g) => (
+              <option key={g.name} value={g.name}>{g.name}</option>
+            ))}
+          </select>
+          <button className="btn btn-primary" disabled={busy || picked.size === 0 || !batchTarget} onClick={() => void bulkMove()}>移动所选</button>
+          <button className="btn danger" disabled={busy || picked.size === 0} onClick={() => void bulkDelete()}>删除所选</button>
+        </div>
+      )}
+
+      <Sheet open={moveTarget !== null} title={`移动「${moveTarget?.title ?? ''}」`} onClose={() => { if (!busy) setMoveTarget(null); }}>
+        <div className="form">
+          <Field label="移动到分组">
+            <select className="input" value={moveTo} onChange={(e) => setMoveTo(e.target.value)}>
+              {groups.map((g) => (
+                <option key={g.name} value={g.name}>{g.name}{g.count > 0 ? `（${g.count}）` : ''}</option>
+              ))}
+            </select>
+          </Field>
+          <button className="btn btn-primary btn-block" disabled={busy || !moveTo} onClick={() => void moveOne()}>移动</button>
+          <button className="btn btn-ghost btn-block" disabled={busy} onClick={() => setMoveTarget(null)}>取消</button>
+        </div>
+      </Sheet>
+    </div>
+  );
+
+  if (isStaff) {
+    return <div className="script-manage">{list}</div>;
+  }
+  return <div className="script-manage">{list}</div>;
+}
+/** Sub-nav for the settings scripts tab: list / groups / import-export. */
+function TemplatesManagerTabs({ templates, role, onToast, onChanged, syncOn }: {
+  templates: ScriptRow[];
+  role: 'admin' | 'staff';
+  onToast: (kind: 'ok' | 'err', text: string) => void;
+  onChanged: () => Promise<void> | void;
+  syncOn: boolean;
+}) {
+  const isStaff = role === 'staff';
+  const [sub, setSub] = useState<'list' | 'groups' | 'io'>('list');
+  const [fullOpen, setFullOpen] = useState(false);
+  const subTabs: [typeof sub, string][] = [['list', '话术列表'], ['groups', '分组管理'], ['io', '导入 / 导出']];
+  return (
+    <>
+      <div className="settings-tabs script-sub-tabs">
+        {subTabs.map(([id, label]) => (
+          <button key={id} className={sub === id ? 'on' : ''} onClick={() => setSub(id)}>{label}</button>
+        ))}
+      </div>
+      {sub === 'list' && (
+        <>
+          {!fullOpen && (
+            <div className="kv">
+              <button className="btn-mini" onClick={() => setFullOpen(true)}>全屏编辑（更大区域）</button>
+            </div>
+          )}
+          <div className="script-manage-inline">
+            <ScriptListManager templates={templates} role={role} onToast={onToast} onChanged={onChanged} />
+          </div>
+        </>
+      )}
+      {sub === 'groups' && !isStaff && <TemplateGroupManager onToast={onToast} onChanged={onChanged} syncOn={syncOn} />}
+      {sub === 'groups' && isStaff && <p className="muted">分组的创建与删除由管理员统一管理；你可以在话术列表里移动自己的话术。</p>}
+      {sub === 'io' && <ScriptImportExport templates={templates} role={role} onToast={onToast} onChanged={onChanged} syncOn={syncOn} />}
+      {fullOpen && createPortal(
+        <div className="script-fullscreen">
+          <div className="script-fullscreen-head">
+            <h2>话术管理</h2>
+            <button className="icon-btn" onClick={() => setFullOpen(false)} aria-label="关闭">✕</button>
+          </div>
+          <div className="script-fullscreen-body">
+            <ScriptListManager templates={templates} role={role} onToast={onToast} onChanged={onChanged} />
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
+  );
+}
+
+/** Import / export card extracted so settings and staff share one surface. */
+function ScriptImportExport({ templates, role, onToast, onChanged, syncOn }: {
+  templates: ScriptRow[];
+  role: 'admin' | 'staff';
+  onToast: (kind: 'ok' | 'err', text: string) => void;
+  onChanged: () => Promise<void> | void;
+  syncOn: boolean;
+}) {
+  const isStaff = role === 'staff';
+  const importFileRef = useRef<HTMLInputElement>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [exportScope, setExportScope] = useState('all');
+  const [syncBusy, setSyncBusy] = useState(false);
+
+  const owners: { owner: string; name: string }[] = [];
+  for (const t of templates) {
+    const owner = t.owner || 'admin';
+    if (!owners.some((o) => o.owner === owner)) owners.push({ owner, name: t.ownerName || '管理员' });
+  }
+
+  /** 管理员开关：员工添加的话术是否自动同步到后台。 */
+  async function toggleSync() {
+    setSyncBusy(true);
+    try {
+      await put('/settings', { staffTemplatesSync: !syncOn });
+      await onChanged();
+      onToast('ok', !syncOn ? '已开启：员工添加的话术会自动同步到后台' : '已关闭：员工将看不到管理员的话术');
+    } catch (e: any) {
+      onToast('err', e.message ?? '操作失败');
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function doExport() {
+    try {
+      const query = !isStaff && exportScope !== 'all' ? `?owner=${encodeURIComponent(exportScope)}` : '';
+      const data = await get<{ items: { title: string }[] }>(`/templates/export${query}`);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `wa-crm-话术-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      onToast('ok', `已导出 ${data.items.length} 条话术`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '导出失败');
+    }
+  }
+
+  async function doImport(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setImportBusy(true);
+    try {
+      const payload = JSON.parse(await file.text());
+      const res = await post<{ imported: number; skipped: number; updated?: number }>('/templates/import', payload);
+      await onChanged();
+      onToast('ok', `导入完成：新增 ${res.imported} 条，跳过重复 ${res.skipped} 条`);
+    } catch (e: any) {
+      onToast('err', e?.message ?? '导入失败（请确认选择的是备份 JSON 文件）');
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  return (
+    <div className="settings-card">
+      <div className="card-head">
+        <div className="card-title"><strong>员工话术同步</strong></div>
+        <button className="btn-mini" disabled={syncBusy} onClick={() => void toggleSync()}>{syncOn ? '开' : '关'}</button>
+      </div>
+      <p className="field-hint">{syncOn ? '开启：员工添加的话术自动同步到后台，且员工可看到管理员的话术。' : '关闭：员工看不到管理员的话术，也无法添加话术。'}</p>
+      <div className="card-head">
+        <div className="card-title"><strong>导出</strong></div>
+        <span className="badge-soft">{templates.length} 条可导出</span>
+      </div>
+      {!isStaff && (
+        <div className="kv">
+          <span>导出范围</span>
+          <select className="input input-inline" value={exportScope} onChange={(e) => setExportScope(e.target.value)}>
+            <option value="all">全部分组</option>
+            {owners.map((o) => (
+              <option key={o.owner} value={o.owner}>{o.name}</option>
+            ))}
+          </select>
+          <button className="btn-mini" onClick={() => void doExport()}>导出 JSON</button>
+        </div>
+      )}
+      {isStaff && (
+        <div className="kv"><button className="btn-mini" onClick={() => void doExport()}>导出我的话术</button></div>
+      )}
+      <div className="card-head">
+        <div className="card-title"><strong>导入</strong></div>
+      </div>
+      <p className="field-hint">
+        {isStaff ? '导入的话术会进入你自己的分组。' : '导入到：在文件内指定归属，或使用上方「分组管理」调整。'}
+      </p>
+      <button className="btn-mini" disabled={importBusy} onClick={() => importFileRef.current?.click()}>
+        {importBusy ? '导入中…' : '选择 JSON 文件导入'}
+      </button>
+      <input ref={importFileRef} type="file" accept=".json,application/json" hidden onChange={(e) => void doImport(e)} />
+    </div>
+  );
+}
 
 function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 'ok' | 'err', text: string) => void; onChanged: () => Promise<void> | void; syncOn: boolean }) {
   const [groups, setGroups] = useState<TemplateGroup[]>([]);
@@ -1802,18 +2126,13 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
         {tab === 'staff' && <StaffManager accounts={accounts} onToast={onToast} />}
 
         {tab === 'templates' && (
-          <>
-            {!isStaff && (
-              <TemplateGroupManager onToast={onToast} onChanged={onRefresh} syncOn={settings.staffTemplatesSync ?? true} />
-            )}
-            <Templates
-              templates={templates}
-              onRefresh={onRefresh}
-              onToast={onToast}
-              role={role}
-              staffTemplatesSync={settings.staffTemplatesSync ?? true}
-            />
-          </>
+          <TemplatesManagerTabs
+            templates={templates}
+            role={role}
+            onToast={onToast}
+            onChanged={onRefresh}
+            syncOn={settings.staffTemplatesSync ?? true}
+          />
         )}
 
         {tab === 'backup' && <BackupManager onToast={onToast} onRefresh={onRefresh} />}

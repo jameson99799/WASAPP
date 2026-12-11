@@ -1524,6 +1524,46 @@ export async function registerRoutes(app) {
         getDb().prepare('DELETE FROM template_groups WHERE name = ?').run(name);
         return { ok: true, deleted: Number(info?.changes ?? 0) };
     });
+    /** Batch operations: move scripts to a group, or delete them. Staff may only
+     * touch their own scripts; admins may touch anything. */
+    app.post('/api/templates/bulk-move', async (req, reply) => {
+        const auth = authOf(req);
+        const body = (req.body ?? {});
+        const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean) : [];
+        const category = String(body.category ?? '').trim();
+        if (ids.length === 0 || !category)
+            return reply.code(400).send({ error: '缺少话术或目标分组' });
+        const placeholders = ids.map(() => '?').join(',');
+        let moved = 0;
+        if (auth.role === 'staff' && auth.staffUserId) {
+            const info = getDb().prepare(`UPDATE templates SET category = ? WHERE id IN (${placeholders}) AND owner = ?`).run(category, ...ids, auth.staffUserId);
+            moved = Number(info?.changes ?? 0);
+        }
+        else {
+            const info = getDb().prepare(`UPDATE templates SET category = ? WHERE id IN (${placeholders})`).run(category, ...ids);
+            moved = Number(info?.changes ?? 0);
+        }
+        if (moved < ids.length)
+            return reply.code(404).send({ error: '部分话术不存在或不属于你', moved });
+        return { ok: true, moved };
+    });
+    app.post('/api/templates/bulk-delete', async (req, reply) => {
+        const auth = authOf(req);
+        const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String).filter(Boolean) : [];
+        if (ids.length === 0)
+            return reply.code(400).send({ error: '缺少话术' });
+        const placeholders = ids.map(() => '?').join(',');
+        let deleted = 0;
+        if (auth.role === 'staff' && auth.staffUserId) {
+            const info = getDb().prepare(`DELETE FROM templates WHERE id IN (${placeholders}) AND owner = ?`).run(...ids, auth.staffUserId);
+            deleted = Number(info?.changes ?? 0);
+        }
+        else {
+            const info = getDb().prepare(`DELETE FROM templates WHERE id IN (${placeholders})`).run(...ids);
+            deleted = Number(info?.changes ?? 0);
+        }
+        return { ok: true, deleted };
+    });
     // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
     app.get('/api/avatar', async (req, reply) => {
         // <img src> cannot send an Authorization header, so this route sits outside
@@ -3152,7 +3192,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.58',
+        version: '0.9.59',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));
