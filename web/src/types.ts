@@ -113,6 +113,9 @@ export interface ChatTemplate {
   category: string;
   lang: string;
   sort: number;
+  /** 'admin' or the staff user id that created it (grouped in the admin view). */
+  owner?: string;
+  ownerName?: string;
 }
 
 export interface SettingsInfo {
@@ -134,6 +137,8 @@ export interface SettingsInfo {
   /** Admin-only gateway defaults every new OpenWA account inherits. */
   gatewayBaseUrl?: string;
   gatewayApiKey?: string;
+  /** Admin switch: staff-added scripts sync into the admin's view. */
+  staffTemplatesSync?: boolean;
 }
 
 export const LANGS: { code: string; label: string; zh: string }[] = [

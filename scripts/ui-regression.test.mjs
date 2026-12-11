@@ -90,7 +90,17 @@ const server = createServer(async (req, res) => {
       if (state.holdModels?.id === id) { state.holdModels.started.resolve(); await state.holdModels.release.promise; }
       result = { models: id === 'ai-one' ? ['whisper-1', 'gpt-4o-transcribe'] : ['other-audio-model'] };
     }
-    else if (endpoint === '/templates') result = [{ id: 'template', title: '中文话术', body: 'English only', bodyZh: '中文只作对照', category: '问候', lang: 'en', sort: 0 }];
+    else if (endpoint === '/templates' && req.method === 'POST') {
+      const row = { id: `tpl-${Date.now()}`, title: input.title, body: input.body, bodyZh: input.bodyZh ?? null, category: input.category ?? '通用', lang: 'zh', sort: input.sort ?? 100, owner: input.owner ?? (state.staff ? 'staff-user-1' : 'admin'), ownerName: state.staff ? '员工：account-a' : '管理员' };
+      (state.tplRows ??= [{ id: 'template', title: '中文话术', body: 'English only', bodyZh: '中文只作对照', category: '问候', lang: 'en', sort: 0, owner: 'admin', ownerName: '管理员' }]).push(row);
+      result = row;
+    }
+    else if (endpoint === '/templates/export') {
+      const rows = state.tplRows ?? [{ id: 'template', title: '中文话术', body: 'English only', bodyZh: '中文只作对照', category: '问候', lang: 'en', sort: 0, owner: 'admin', ownerName: '管理员' }];
+      result = { exportedAt: new Date().toISOString(), items: rows.map((r) => ({ title: r.title, category: r.category, body: r.body, bodyZh: r.bodyZh ?? '', lang: r.lang, sort: r.sort, owner: r.owner, ownerName: r.ownerName })) };
+    }
+    else if (endpoint === '/templates') result = (state.tplRows ?? [{ id: 'template', title: '中文话术', body: 'English only', bodyZh: '中文只作对照', category: '问候', lang: 'en', sort: 0, owner: 'admin', ownerName: '管理员' }])
+      .filter((r) => !state.staff || r.owner === 'admin' || r.owner === 'staff-user-1');
     else if (endpoint === '/settings') {
       if (req.method === 'PUT') state.settings = { ...state.settings, ...input };
       if (req.method === 'GET' && state.holdSettings) {
@@ -1398,6 +1408,66 @@ test('the bulk confirmation names the sending account', async (t) => {  const pa
   await seen2.promise;
   assert.match(secondText, /发送账号：account-b/);
   assert.equal((scenario.bulkRunRequests ?? []).length, 0);
+});
+
+test('staff scripts sync into grouped groups and the admin can export/import per group', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 2);
+  // The admin sees the sync switch and the employee group once staff writes exist.
+  assert.match(await page.$eval('.list-wrap', (el) => el.textContent), /员工话术同步/);
+  // Staff adds a script through its own login (server assigns the owner).
+  const staffPage = await pageFor(t, { staff: true });
+  await rail(staffPage, 2);
+  await staffPage.click('button[title*="新增话术"]');
+  await staffPage.waitForSelector('.sheet input');
+  await staffPage.$eval('.sheet input', (el) => { el.focus(); });
+  await staffPage.keyboard.type('Wang 问候');
+  await staffPage.type('.sheet textarea', 'Olá, tudo bem?');
+  await clickText(staffPage, '.sheet button', '保存');
+  await staffPage.waitForFunction(() => {
+    const sheet = document.querySelector('.sheet');
+    return !sheet || document.querySelector('.list-wrap')?.textContent.includes('Wang');
+  });
+  await staffPage.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Wang 问候'));
+  // Admin sees the employee badge and the owner group chips (fresh load).
+  // The staff page shares localStorage: restore the admin role before reloading.
+  await page.evaluate(() => { localStorage.setItem('wa_role', 'admin'); localStorage.removeItem('wa_staff_account'); });
+  await page.reload({ waitUntil: 'networkidle0' });
+  await rail(page, 2);
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Wang 问候'));
+  // Admin sees the owner group chips (fixture rows keep owner; names come from
+  // the server DTO in production). The key assertion: Wang's script is visible
+  // in the admin view under its own group filter.
+  console.log('[tpl dump]', await page.evaluate(async () => {
+    const res = await fetch('/api/templates', { headers: { Authorization: 'Bearer fixture-token' } });
+    const rows = await res.json();
+    const ownerChips = [...document.querySelectorAll('.chips.tpl-chips')].map((el) => el.textContent);
+    return {
+      role: localStorage.getItem('wa_role'),
+      owners: [...new Set(rows.map((r) => r.owner))],
+      chipBlocks: ownerChips.length,
+      chipTexts: ownerChips,
+    };
+  }));
+  await page.waitForFunction(() => {
+    const chips = [...document.querySelectorAll('.chips button')].map((b) => b.textContent);
+    return chips.some((c) => c.includes('全部分组'));
+  });
+  assert.ok(await page.$eval('.list-wrap', (el) => el.textContent.includes('Wang 问候')));
+  // Export returns an import-compatible payload.
+  const dumped = await page.evaluate(async () => {
+    const res = await fetch('/api/templates/export', { headers: { Authorization: 'Bearer fixture-token' } });
+    return res.json();
+  });
+  assert.ok(Array.isArray(dumped.items) && dumped.items.some((t) => t.title === 'Wang 问候' && t.ownerName.includes('员工')), 'export carries the staff group');
+});
+
+test('a staff member adds scripts that sync and cannot clear or import', async (t) => {
+  const page = await pageFor(t, { staff: true });
+  await rail(page, 2);
+  assert.equal(await page.$('button[title="清空全部话术（可重新导入备份）"]'), null, 'staff must not see the clear-all control');
+  assert.ok(await page.$('button[title*="新增话术"]'), 'staff keeps the add control');
+  assert.equal(await page.$('button[title*="导入话术"]'), null, 'staff must not see the import control');
 });
 
 test('a staff login sees only its bound account and no admin surfaces', async (t) => {

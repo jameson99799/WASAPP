@@ -1,17 +1,20 @@
 ﻿import { useRef, useState } from 'react';
 import { copyToClipboard } from '../clipboard';
-import { del, patch, post } from '../api';
+import { del, get, patch, post, put } from '../api';
 import type { ChatTemplate } from '../types';
 import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCategories, templateHeading } from '../templateSearch';
-import { Field, IconCopy, IconEdit, IconPlus, IconSearch, IconTrash, IconUpload, Sheet } from './ui';
+import { Field, IconCopy, IconDownload, IconEdit, IconPlus, IconSearch, IconTrash, IconUpload, Sheet } from './ui';
 
 interface Props {
   templates: ChatTemplate[];
   onRefresh: () => Promise<void> | void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
+  role: 'admin' | 'staff';
+  staffTemplatesSync: boolean;
 }
 
-export function Templates({ templates, onRefresh, onToast }: Props) {
+export function Templates({ templates, onRefresh, onToast, role, staffTemplatesSync }: Props) {
+  const isStaff = role === 'staff';
   const [editing, setEditing] = useState<ChatTemplate | 'new' | null>(null);
   const [form, setForm] = useState({ title: '', body: '', bodyZh: '', category: '通用' });
   const importFileRef = useRef<HTMLInputElement>(null);
@@ -19,6 +22,50 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
   const [query, setQuery] = useState('');
   const [activeCat, setActiveCat] = useState('all');
   const [clearBusy, setClearBusy] = useState(false);
+  // Admin: which group new imports land in, and which group is being viewed.
+  const [importTarget, setImportTarget] = useState('admin');
+  const [ownerFilter, setOwnerFilter] = useState('all');
+  const [syncBusy, setSyncBusy] = useState(false);
+
+  const owners: { owner: string; name: string }[] = [];
+  for (const t of templates) {
+    const owner = t.owner || 'admin';
+    if (!owners.some((o) => o.owner === owner)) owners.push({ owner, name: t.ownerName || '管理员' });
+  }
+  const ownerVisible = templates.filter((t) => ownerFilter === 'all' || (t.owner || 'admin') === ownerFilter);
+  const ownerCount = (owner: string) => templates.filter((t) => (t.owner || 'admin') === owner).length;
+
+  /** 管理员开关：员工添加的话术是否自动同步到后台。 */
+  async function toggleSync() {
+    setSyncBusy(true);
+    try {
+      await put('/settings', { staffTemplatesSync: !staffTemplatesSync });
+      await onRefresh();
+      onToast('ok', !staffTemplatesSync ? '已开启：员工添加的话术会自动同步到后台' : '已关闭：员工将无法添加话术');
+    } catch (e: any) {
+      onToast('err', e.message ?? '操作失败');
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  /** 按当前分组导出话术（与导入格式兼容，分组字段随文件保存）。 */
+  async function exportTemplates() {
+    try {
+      const query = !isStaff && ownerFilter !== 'all' ? `?owner=${encodeURIComponent(ownerFilter)}` : '';
+      const data = await get<{ items: { title: string }[] }>(`/templates/export${query}`);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      const scope = ownerFilter === 'all' ? 'all' : (owners.find((o) => o.owner === ownerFilter)?.name || ownerFilter).replace(/\s+/g, '_');
+      a.download = `wa-crm-话术-${scope}-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      onToast('ok', `已导出 ${data.items.length} 条话术`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '导出失败');
+    }
+  }
 
   /** 从浏览器扩展的备份 JSON（whatsapp_assistant_backup_*.json）导入话术与标签分组。 */
   async function importBackup(event: React.ChangeEvent<HTMLInputElement>) {
@@ -29,6 +76,8 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
     try {
       const text = await file.text();
       const payload = JSON.parse(text);
+      // Admin chooses the target group; staff imports always land in their own.
+      if (!isStaff) payload.owner = importTarget;
       const res = await post<{ imported: number; skipped: number; updated?: number; total: number }>('/templates/import', payload);
       await onRefresh();
       setQuery('');
@@ -98,8 +147,8 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
     }
   }
 
-  const cats = templateCategories(templates);
-  const filtered = filterTemplates(templates, query, activeCat);
+  const cats = templateCategories(ownerVisible);
+  const filtered = filterTemplates(ownerVisible, query, activeCat);
   const groups = groupTemplates(filtered);
   const searching = query.trim().length > 0;
 
@@ -108,28 +157,42 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
       <header className="list-head">
         <div className="list-title">
           <h1>话术</h1>
-          <span className="brand-sub">{templates.length} 条 · {cats.length} 个分组</span>
+          <span className="brand-sub">{ownerVisible.length} 条 · {cats.length} 个分组</span>
         </div>
-        <button
-          className="icon-btn"
-          onClick={() => importFileRef.current?.click()}
-          disabled={importBusy}
-          title="从浏览器扩展备份 JSON 导入话术与标签分组（只导入话术，忽略其他内容）"
-        >
-          <IconUpload />
-        </button>
-        <button
-          className="icon-btn"
-          onClick={() => void clearAll()}
-          disabled={clearBusy || templates.length === 0}
-          title="清空全部话术（可重新导入备份）"
-        >
-          <IconTrash />
-        </button>
-        <button className="icon-btn" onClick={openNew} title="新增话术">
-          <IconPlus />
-        </button>
+        {isStaff ? (
+          <button className="icon-btn" onClick={openNew} title="新增话术（会同步给管理员）" disabled={!staffTemplatesSync}>
+            <IconPlus />
+          </button>
+        ) : (
+          <div className="card-actions">
+            <button
+              className="icon-btn"
+              onClick={() => importFileRef.current?.click()}
+              disabled={importBusy}
+              title="导入话术（JSON）；导入到下方选择的分组"
+            >
+              <IconUpload />
+            </button>
+            <button className="icon-btn" onClick={() => void exportTemplates()} title="导出当前分组的话术（JSON）" disabled={templates.length === 0}>
+              <IconDownload />
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => void clearAll()}
+              disabled={clearBusy || templates.length === 0}
+              title="清空全部话术（可重新导入备份）"
+            >
+              <IconTrash />
+            </button>
+            <button className="icon-btn" onClick={openNew} title="新增话术">
+              <IconPlus />
+            </button>
+          </div>
+        )}
       </header>
+      {isStaff && !staffTemplatesSync && (
+        <div className="notice">管理员未开启话术同步，暂时只能查看和使用话术；如需添加请联系管理员。</div>
+      )}
       <input
         ref={importFileRef}
         type="file"
@@ -137,6 +200,32 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
         hidden
         onChange={(e) => void importBackup(e)}
       />
+      {!isStaff && templates.length > 0 && (
+        <div className="kv contact-tools">
+          <span>导入到</span>
+          <select className="input input-inline" value={importTarget} onChange={(e) => setImportTarget(e.target.value)} aria-label="导入目标分组">
+            <option value="admin">管理员的话术</option>
+            {owners.filter((o) => o.owner !== 'admin').map((o) => (
+              <option key={o.owner} value={o.owner}>{o.name}</option>
+            ))}
+          </select>
+          <button className="btn-mini" disabled={syncBusy} onClick={() => void toggleSync()}>
+            员工话术同步：{staffTemplatesSync ? '开' : '关'}
+          </button>
+        </div>
+      )}
+      {!isStaff && owners.length > 1 && (
+        <div className="chips tpl-chips">
+          <button className={`chip${ownerFilter === 'all' ? ' on' : ''}`} onClick={() => setOwnerFilter('all')}>
+            全部分组 <span className="chip-count">{templates.length}</span>
+          </button>
+          {owners.map((o) => (
+            <button key={o.owner} className={`chip${ownerFilter === o.owner ? ' on' : ''}`} onClick={() => setOwnerFilter(o.owner)}>
+              {o.name} <span className="chip-count">{ownerCount(o.owner)}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {templates.length > 0 && (
         <>
@@ -188,6 +277,9 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
                 <div className="tpl-card-head">
                   <strong>{index + 1}. {templateHeading(t)}</strong>
                   <div className="tpl-card-actions">
+                    {!isStaff && owners.length > 1 && (
+                      <span className="badge-soft" title="该话术属于此分组">{t.ownerName || '管理员'}</span>
+                    )}
                     <button
                       className="icon-btn"
                       title="复制英文（发送用）"
@@ -198,12 +290,16 @@ export function Templates({ templates, onRefresh, onToast }: Props) {
                     >
                       <IconCopy size={16} />
                     </button>
-                    <button className="icon-btn" title="编辑" onClick={() => openEdit(t)}>
-                      <IconEdit size={16} />
-                    </button>
-                    <button className="icon-btn" title="删除" onClick={() => remove(t)}>
-                      <IconTrash size={16} />
-                    </button>
+                    {(isStaff ? (t.owner || 'admin') !== 'admin' : true) && (
+                      <>
+                        <button className="icon-btn" title="编辑" onClick={() => openEdit(t)}>
+                          <IconEdit size={16} />
+                        </button>
+                        <button className="icon-btn" title="删除" onClick={() => remove(t)}>
+                          <IconTrash size={16} />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
                 {/* 与 WhatsApp 插件一致：英文原文为主（发送用），中文翻译为辅（灰色小字）。

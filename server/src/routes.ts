@@ -283,7 +283,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (entry) loginFails.delete(ip);
     const role = staff ? 'staff' : 'admin';
     const accountId = staff ? (staff.account_id || null) : null;
-    return { token: issueTokenFor(role, accountId, staff?.id ?? null), role, accountId, label: staff?.label ?? '管理员' };
+    return { token: issueTokenFor(role, accountId, staff?.id ?? null), role, accountId, staffUserId: staff?.id ?? null, label: staff?.label ?? '管理员' };
   });
 
   /**
@@ -1341,28 +1341,64 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------- templates ----------
-  app.get('/api/templates', async () => {
-    const rows = getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all() as any[];
+  const templateOwnerName = (owner: string): string => {
+    if (!owner || owner === 'admin') return '管理员';
+    const staff = getDb().prepare('SELECT label FROM staff_users WHERE id = ?').get(owner) as { label?: string } | undefined;
+    return staff?.label ? `员工：${staff.label}` : '员工';
+  };
+  const templateDto = (r: any) => ({
+    id: r.id,
+    title: r.title,
+    body: r.body,
+    bodyZh: r.body_zh ?? null,
+    category: r.category,
+    lang: r.lang,
+    sort: r.sort,
+    owner: r.owner || 'admin',
+    ownerName: templateOwnerName(r.owner || 'admin'),
+  });
+  const staffTemplatesSyncOn = (): boolean => getSetting('staff_templates_sync', '1') === '1';
+
+  app.get('/api/templates', async (req) => {
+    const auth = authOf(req);
+    let rows: any[];
+    if (auth.role === 'staff' && auth.staffUserId) {
+      rows = getDb().prepare("SELECT * FROM templates WHERE owner = 'admin' OR owner = ? ORDER BY sort ASC, title ASC").all(auth.staffUserId) as any[];
+    } else {
+      rows = getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all() as any[];
+    }
     // body_zh → bodyZh：中文对照只用于显示，发送永远用 body（英文原文）
-    return rows.map((r) => ({ ...r, bodyZh: r.body_zh ?? null }));
+    return rows.map(templateDto);
   });
 
   app.post('/api/templates', async (req, reply) => {
-    if (isStaff(req)) return denyStaff(reply);
+    const auth = authOf(req);
     const body = (req.body ?? {}) as any;
     if (!body.title || !body.body) return reply.code(400).send({ error: '标题和内容不能为空' });
+    let owner = 'admin';
+    if (auth.role === 'staff') {
+      if (!auth.staffUserId) return reply.code(403).send({ error: '请先绑定 WhatsApp 账号' });
+      if (!staffTemplatesSyncOn()) return reply.code(403).send({ error: '管理员未开启员工话术同步，请联系管理员' });
+      owner = auth.staffUserId;
+    } else if (typeof body.owner === 'string' && body.owner.trim()) {
+      owner = body.owner.trim();
+    }
     const id = uid('tpl');
     getDb()
-      .prepare('INSERT INTO templates (id, title, body, body_zh, category, lang, sort) VALUES (?,?,?,?,?,?,?)')
-      .run(id, String(body.title), String(body.body), body.bodyZh ? String(body.bodyZh) : null, String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100));
-    return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+      .prepare('INSERT INTO templates (id, title, body, body_zh, category, lang, sort, owner) VALUES (?,?,?,?,?,?,?,?)')
+      .run(id, String(body.title), String(body.body), body.bodyZh ? String(body.bodyZh) : null, String(body.category ?? '通用'), String(body.lang ?? 'zh'), Number(body.sort ?? 100), owner);
+    return templateDto(getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id));
   });
 
   app.patch('/api/templates/:id', async (req, reply) => {
-    if (isStaff(req)) return denyStaff(reply);
+    const auth = authOf(req);
     const { id } = req.params as any;
     const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id) as any;
     if (!row) return reply.code(404).send({ error: '话术不存在' });
+    if (auth.role === 'staff') {
+      // Staff edit only the scripts they created themselves.
+      if (!auth.staffUserId || row.owner !== auth.staffUserId) return reply.code(404).send({ error: '话术不存在' });
+    }
     const body = (req.body ?? {}) as any;
     getDb()
       .prepare('UPDATE templates SET title = ?, body = ?, body_zh = ?, category = ?, lang = ?, sort = ? WHERE id = ?')
@@ -1375,11 +1411,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         body.sort ?? row.sort,
         id,
       );
-    return getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id);
+    return templateDto(getDb().prepare('SELECT * FROM templates WHERE id = ?').get(id));
   });
 
-  app.delete('/api/templates/:id', async (req) => {
-    getDb().prepare('DELETE FROM templates WHERE id = ?').run((req.params as any).id);
+  app.delete('/api/templates/:id', async (req, reply) => {
+    const auth = authOf(req);
+    const row = getDb().prepare('SELECT * FROM templates WHERE id = ?').get(String((req.params as any).id)) as any;
+    if (!row) return reply.code(404).send({ error: '话术不存在' });
+    if (auth.role === 'staff') {
+      if (!auth.staffUserId || row.owner !== auth.staffUserId) return reply.code(404).send({ error: '话术不存在' });
+    }
+    getDb().prepare('DELETE FROM templates WHERE id = ?').run(row.id);
     return { ok: true };
   });
 
@@ -1396,16 +1438,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
    * 去重：分类+内容 相同的跳过（库内已有或本批重复）。
    */
   app.post('/api/templates/import', async (req, reply) => {
-    if (isStaff(req)) return denyStaff(reply);
     const payload = (req.body ?? {}) as any;
-    const items: { title: string; category: string; body: string; bodyZh: string; lang: string; sort: number }[] = [];
-    const push = (title: string, category: string, body: string, bodyZh: string, lang: string, sort: number) => {
+    const items: { title: string; category: string; body: string; bodyZh: string; lang: string; sort: number; owner: string }[] = [];
+    const push = (title: string, category: string, body: string, bodyZh: string, lang: string, sort: number, source?: any) => {
       const t = title.replace(/\s+/g, ' ').trim().slice(0, 40);
       const b = body.replace(/\r/g, '').trim();
       const zh = bodyZh.replace(/\r/g, '').trim();
       const c = category.replace(/\s+/g, ' ').trim().slice(0, 24) || '导入';
       if (!t || (!b && !zh)) return;
-      items.push({ title: t, category: c, body: b || zh, bodyZh: zh, lang, sort });
+      items.push({ title: t, category: c, body: b || zh, bodyZh: zh, lang, sort, owner: String(source?.owner ?? '') });
     };
     if (Array.isArray(payload?.tabs)) {
       let tabIndex = 0;
@@ -1426,22 +1467,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           if (!original && !translated) continue;
           const title = (translated || original).replace(/\s+/g, ' ').trim();
           // 插件习惯：英文原文用于发送（body），中文翻译只用于对照显示（bodyZh）
-          push(title, category, original, translated, original && translated ? 'en' : 'zh', sort);
+          push(title, category, original, translated, original && translated ? 'en' : 'zh', sort, m);
           sort += 1;
         }
       }
     } else if (Array.isArray(payload?.items)) {
       payload.items.forEach((it: any, index: number) => {
-        push(String(it?.title ?? ''), String(it?.category ?? '导入'), String(it?.body ?? ''), String(it?.bodyZh ?? it?.translation ?? ''), String(it?.lang ?? 'zh'), Number(it?.sort ?? 100 + index));
+        push(String(it?.title ?? ''), String(it?.category ?? '导入'), String(it?.body ?? ''), String(it?.bodyZh ?? it?.translation ?? ''), String(it?.lang ?? 'zh'), Number(it?.sort ?? 100 + index), it);
       });
     }
     if (items.length === 0) return reply.code(400).send({ error: '备份里没有可导入的话术内容' });
 
     const db = getDb();
+    // Owner targeting: staff import always lands in their own group; the admin
+    // picks a target group (owner: 'keep' honors the per-item owner from an
+    // exported backup so round-trips preserve the grouping).
+    const selfOwner = authOf(req).role === 'staff' ? authOf(req).staffUserId : null;
+    let targetOwner: string | null = selfOwner;
+    if (!targetOwner && payload.owner !== undefined) {
+      targetOwner = String(payload.owner ?? '').trim() || 'admin';
+    }
     const existingRows = db.prepare('SELECT id, title, body, category, body_zh FROM templates').all() as any[];
     const existing = new Set<string>(existingRows.map((r) => `${r.title}|${r.body}|${r.category}`));
     const seen = new Set<string>();
-    const insert = db.prepare('INSERT INTO templates (id, title, body, body_zh, category, lang, sort) VALUES (?,?,?,?,?,?,?)');
+    const insert = db.prepare('INSERT INTO templates (id, title, body, body_zh, category, lang, sort, owner) VALUES (?,?,?,?,?,?,?,?)');
     const fillZh = db.prepare('UPDATE templates SET body_zh = ? WHERE id = ? AND (body_zh IS NULL OR body_zh = ?)');
     let imported = 0;
     let skipped = 0;
@@ -1459,11 +1508,40 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         continue;
       }
       seen.add(key);
-      insert.run(uid('tpl'), item.title, item.body, item.bodyZh || null, item.category, item.lang, item.sort);
+      const itemOwner = targetOwner === 'keep' ? (item.owner || 'admin') : (targetOwner ?? 'admin');
+      insert.run(uid('tpl'), item.title, item.body, item.bodyZh || null, item.category, item.lang, item.sort, itemOwner);
       existing.add(key);
       imported += 1;
     }
     return { imported, skipped, updated, total: items.length };
+  });
+
+  /** Export scripts as an import-compatible JSON; admin may scope by owner. */
+  app.get('/api/templates/export', async (req, reply) => {
+    const auth = authOf(req);
+    let rows: any[];
+    if (auth.role === 'staff' && auth.staffUserId) {
+      rows = getDb().prepare('SELECT * FROM templates WHERE owner = ? ORDER BY sort ASC, title ASC').all(auth.staffUserId) as any[];
+    } else {
+      const owner = String((req.query as any).owner ?? '').trim();
+      rows = owner
+        ? getDb().prepare('SELECT * FROM templates WHERE owner = ? ORDER BY sort ASC, title ASC').all(owner) as any[]
+        : getDb().prepare('SELECT * FROM templates ORDER BY sort ASC, title ASC').all() as any[];
+    }
+    reply.header('Content-Disposition', `attachment; filename="wa-crm-templates-${new Date().toISOString().slice(0, 10)}.json"`);
+    return {
+      exportedAt: new Date().toISOString(),
+      items: rows.map((r) => ({
+        title: r.title,
+        category: r.category,
+        body: r.body,
+        bodyZh: r.body_zh ?? '',
+        lang: r.lang ?? 'zh',
+        sort: r.sort ?? 100,
+        owner: r.owner || 'admin',
+        ownerName: templateOwnerName(r.owner || 'admin'),
+      })),
+    };
   });
 
   // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
@@ -1588,10 +1666,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       publicBaseUrl: config.publicBaseUrl,
       gatewayBaseUrl: getSetting('gateway_base_url', ''),
       gatewayApiKey: getSetting('gateway_api_key', ''),
+      staffTemplatesSync: getSetting('staff_templates_sync', '1') === '1',
     };
     if (staffScope) {
       // Staff clients never see the admin's access key or server wiring.
-      const { accessKey: _a, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, gatewayBaseUrl: _f, gatewayApiKey: _g, ...rest } = payload;
+      const { accessKey: _a, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, gatewayBaseUrl: _f, gatewayApiKey: _g, staffTemplatesSync: _h, ...rest } = payload;
       return rest;
     }
     return payload;
@@ -1605,8 +1684,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   ]);
 
   app.put('/api/settings', async (req, reply) => {
-    const own = staffAccountId(req);
-    if (own) {
+    const staffScope = isStaff(req);
+    if (staffScope) {
       const body = (req.body ?? {}) as any;
       // Staff may tune their own reading preferences only; admin fields
       // (accessKey, serverAddress, ASR wiring, default language) are refused.
@@ -1681,6 +1760,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       if (value) db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('gateway_api_key', value);
       else db.prepare('DELETE FROM settings WHERE key = ?').run('gateway_api_key');
     }
+    if (body.staffTemplatesSync !== undefined) {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)')
+        .run('staff_templates_sync', body.staffTemplatesSync ? '1' : '0');
+    }
     if (typeof body.serverAddress === 'string') {
       const address = body.serverAddress.trim().replace(/\/+$/, '');
       if (address && !/^https?:\/\/[^\s]+$/i.test(address)) {
@@ -1692,7 +1775,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         db.prepare('DELETE FROM settings WHERE key = ?').run('server_address');
       }
     }
-    return settingsPayload();
+    return settingsPayload(staffScope ? 'staff' : null);
   });
 
   app.get('/api/accounts/:id/webhook-url', async (req, reply) => {
@@ -3024,7 +3107,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.55',
+    version: '0.9.56',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

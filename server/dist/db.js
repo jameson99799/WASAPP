@@ -234,6 +234,9 @@ function migrate(db) {
     // auth_sessions predates the revoked flag; older installs get the column here.
     add('auth_sessions', 'revoked', 'INTEGER NOT NULL DEFAULT 0');
     add('auth_sessions', 'staff_user_id', 'TEXT');
+    // Templates carry an owner: 'admin' or the staff id that created them, so
+    // staff-written scripts sync into the admin's view grouped per employee.
+    add('templates', 'owner', "TEXT NOT NULL DEFAULT 'admin'");
     // Archived accounts (admin "backup"): data stays until the backup is purged.
     add('accounts', 'archived', 'INTEGER NOT NULL DEFAULT 0');
     add('accounts', 'archived_at', 'INTEGER');

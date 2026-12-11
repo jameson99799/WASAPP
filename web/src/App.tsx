@@ -1109,7 +1109,7 @@ export default function App() {
               }}
             />
           ) : tab === 'templates' ? (
-            <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} />
+            <Templates templates={templates} onRefresh={refreshAll} onToast={showToast} role={role} staffTemplatesSync={settings.staffTemplatesSync ?? true} />
           ) : tab === 'contacts' ? (
             <Contacts
               accounts={accounts}

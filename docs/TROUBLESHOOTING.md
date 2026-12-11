@@ -595,6 +595,10 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     诊断命令：`curl -s https://<域名>/api/version`（必须 ≥0.9.55）；`sudo journalctl -u wasapp-api -n 200 --no-pager | grep accounts` 看 `/api/accounts/:id/connect` 的状态码；`curl -s -H "X-API-Key: $(sudo cat /home/ubuntu/WASAPP/OpenWA/data/.api-key)" http://127.0.0.1:12785/api/sessions` 确认网关活着。
     验证：浏览器回归（QR 两项）通过；APK 0.9.55 / code 104。
 
+88. **话术按员工分组同步与按分组导入/导出**（0.9.56）：`templates` 加 `owner` 列（'admin' 或创建它的 staff id；旧数据迁移默认 admin）。员工添加话术 `POST /api/templates` 自动落到自己的分组（受管理员开关 `staff_templates_sync` 门控，关闭时员工写 403、读不受限）；员工只能编辑/删除自己的话术（别人的返回 404 防探测），管理员话术对员工只读共享；`GET /api/templates` 对员工返回 `owner in (admin, self)` 并带 `ownerName`（staff_users label）。管理员话术页：owner 筛选 chips（全部分组/管理员/员工：某人）、条目归属徽章、「员工话术同步」开关、「导入到」目标选择、按分组导出。`GET /api/templates/export`（staff 自动限定自己的分组；admin 可带 `?owner=`）返回与导入兼容的 items（含 owner/ownerName）；`POST /api/templates/import` 员工强制落入自己分组，admin 可指定 `owner` 或传 `owner:'keep'` 按导出文件里的归属还原分组。登录响应新增 `staffUserId`。
+    红线：**员工不能翻管理员配置**（PUT /settings 的白名单判定必须用 `isStaff(req)` 而不是 `staffAccountId(req)`——未绑定员工的 scope 是空串，用后者会绕过白名单直写 admin 字段，templates-regression 抓过一次）；测试里两个 page 共享同一 localStorage，staffPage 登录写入的 `wa_role` 会污染随后 reload 的 admin page——跨页测试必须先 evaluate 重置角色。
+    验证：134 项服务端回归（新增 templates-regression 5 项：分组同步、编辑/删除隔离、同步开关门控、按组导入与 keep 还原、员工导出只含自己）+ 74 项浏览器回归（管理员开关与员工徽章、员工添加同步、员工无导入/清空控件）全部通过；APK 0.9.56 / code 105。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
