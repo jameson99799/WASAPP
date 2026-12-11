@@ -41,6 +41,9 @@ interface FeatureData {
   profile?: { name: string; status: string };
 }
 const FEATURE_TTL = 60_000;
+/** Statuses are 24h stories: a longer cache with silent revalidation keeps the
+ * tab instant and keeps gateway read traffic low. */
+const STATUS_TTL_MS = 5 * 60_000;
 const featureCache = new Map<string, { at: number; data: FeatureData }>();
 
 /** WhatsApp-ish label palette (index matches OpenWA's 0–19 colour code). */
@@ -283,18 +286,25 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
     const requestId = ++loadRequestRef.current;
     const { force = false, background = false } = opts;
     const key = cacheKey;
+    // Statuses change slowly (stories live for 24h) and the gateway rate-limits
+    // reads, so the status tab keeps a 5-minute cache and refreshes silently:
+    // stale content stays visible, no spinner, no extra gateway traffic.
+    const ttl = tab === 'status' ? STATUS_TTL_MS : FEATURE_TTL;
+    let silentRefresh = false;
     if (!force) {
       const cached = featureCache.get(key);
       if (cached) {
         applyData(tab, cached.data);
-        if (Date.now() - cached.at < FEATURE_TTL) {
+        if (Date.now() - cached.at < ttl) {
           setLoading(false);
           return;
         }
+        // Cache is stale but present: keep showing it while we revalidate.
+        silentRefresh = tab === 'status';
       }
     }
-    if (!background) setLoading(true);
-    if (tab === 'status') setStatusError('');
+    if (!background && !silentRefresh) setLoading(true);
+    if (tab === 'status' && !silentRefresh) setStatusError('');
     try {
       const data: FeatureData = {};
       if (tab === 'status') {
@@ -346,7 +356,12 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
       applyData(tab, data);
     } catch (e: any) {
       if (requestId === loadRequestRef.current) {
-        if (tab === 'status') setStatusError(e.message || '动态读取失败，请稍后重试');
+        if (tab === 'status') {
+          // A silent refresh keeps the previous list on screen; only the first
+          // load of this tab surfaces the error card with a retry button.
+          if (silentRefresh) return;
+          setStatusError(e.message || '动态读取失败，请稍后重试');
+        }
         else onToast('err', e.message);
       }
     } finally {

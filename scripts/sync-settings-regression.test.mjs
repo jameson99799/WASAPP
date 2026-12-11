@@ -13,6 +13,9 @@ mkdirSync(tempRoot, { recursive: true });
 process.env.DATA_DIR = mkdtempSync(path.join(tempRoot, 'wa-sync-settings-'));
 process.env.SEED_DEMO = '0';
 process.env.OPENWA_READ_INTERVAL_MS = '0';
+// These tests rewrite state.statuses between assertions on the same account:
+// they exercise the live gateway read path, so the 90s status cache must stay off.
+process.env.STATUS_CACHE_MS = '0';
 const service = await import('../server/dist/service.js');
 const { listChats, openWaProvider, readSessionStatus } = await import('../server/dist/providers/openwa.js');
 const { getDb } = await import('../server/dist/db.js');

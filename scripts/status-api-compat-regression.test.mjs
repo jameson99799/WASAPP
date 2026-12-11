@@ -12,6 +12,7 @@ mkdirSync(temp, { recursive: true });
 process.env.DATA_DIR = mkdtempSync(path.join(temp, 'wa-status-shape-'));
 process.env.SEED_DEMO = '0';
 // Keep the production default read interval (750ms) so queueing is realistic.
+process.env.STATUS_CACHE_MS = '0';
 process.env.ACCESS_KEY = 'shape-local-key';
 process.env.TOKEN_SECRET = 'shape-local-secret';
 process.env.WEBHOOK_SECRET = 'shape-local-webhook-secret';
@@ -173,4 +174,27 @@ test('a 429 cooldown still blocks the interactive lane', async () => {
   console.log('after 429, interactive retry took ms:', ms);
   assert.ok(Array.isArray(list) && list.length > 0);
   assert.ok(ms >= 900, 'the interactive lane must honor the shared 429 cooldown');
+});
+
+test('the 90s server cache serves repeated reads from one gateway hit', async () => {
+  process.env.STATUS_CACHE_MS = '90000';
+  const statusHits = () => gatewayHits.filter((h) => h.path === '/sessions/sess-1/status').length;
+  const before = statusHits();
+  const first = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}`, headers });
+  console.log('cache-test first:', first.statusCode, first.body.slice(0, 160));
+  assert.equal(first.statusCode, 200);
+  const mid = statusHits();
+  const second = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}`, headers });
+  assert.equal(second.statusCode, 200);
+  assert.deepEqual(second.json(), first.json());
+  const after = statusHits();
+  console.log('cache-test hits before/mid/after:', before, mid, after);
+  assert.equal(after, mid, 'the second read must come from the cache');
+  assert.ok(after > before, 'the first read reached the gateway');
+  // Publishing invalidates the cache so the poster sees their change at once.
+  await app.inject({ method: 'POST', url: '/api/status/text', payload: { accountId: account.id, text: 'Fresh story' }, headers });
+  const third = await app.inject({ method: 'GET', url: `/api/status?accountId=${account.id}`, headers });
+  assert.equal(third.statusCode, 200);
+  assert.equal(statusHits(), after + 1, 'publishing must drop the cached list');
+  process.env.STATUS_CACHE_MS = '0';
 });

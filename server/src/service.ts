@@ -2385,7 +2385,34 @@ function extractStatusSender(raw: unknown, depth = 0, senderObject = false): str
 }
 
 /** Fetch content once; resolve optional sender metadata locally for this account. */
+/**
+ * Server-side cache for the status list. The gateway now rate-limits read
+ * traffic, and every open of the Features page used to hit it directly;
+ * caching per account for a short window means several devices (admin +
+ * staff), tabs and reloads share one gateway read. Publishing or deleting a
+ * status drops the entry so the poster sees their change immediately.
+ */
+const statusListCache = new Map<string, { at: number; items: any[] }>();
+const STATUS_CACHE_LIMIT = 24;
+
+function statusCacheTtlMs(): number {
+  const configured = Number(process.env.STATUS_CACHE_MS);
+  return Number.isFinite(configured) && configured >= 0 ? configured : 90_000;
+}
+
+function invalidateStatusCache(accountId: string): void {
+  statusListCache.delete(accountId);
+}
+
+/** Test hook: drop every cached status list. */
+export function resetStatusListCache(): void {
+  statusListCache.clear();
+}
+
 export async function getStatuses(accountId: string) {
+  const ttl = statusCacheTtlMs();
+  const cached = statusListCache.get(accountId);
+  if (cached && ttl > 0 && Date.now() - cached.at < ttl) return cached.items;
   const account = accountRow(accountId);
   if (!account) return [];
   const pa = toProviderAccount(account);
@@ -2436,6 +2463,14 @@ export async function getStatuses(accountId: string) {
     .filter((s: any) => s.id);
   // Content must not wait for dozens of rate-limited sender lookups. Names and
   // photos come from this account's directory, which sync already refreshes.
+  if (ttl > 0) {
+    statusListCache.set(accountId, { at: Date.now(), items });
+    while (statusListCache.size > STATUS_CACHE_LIMIT) {
+      const oldest = statusListCache.keys().next().value;
+      if (oldest === undefined) break;
+      statusListCache.delete(oldest);
+    }
+  }
   return items;
 }
 
@@ -2445,7 +2480,9 @@ export async function sendStatusText(accountId: string, text: string) {
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
   if (!provider.sendStatusText) throw new Error('该账号不支持发送动态');
-  return provider.sendStatusText(pa, text);
+  const result = await provider.sendStatusText(pa, text);
+  invalidateStatusCache(accountId);
+  return result;
 }
 
 export async function sendStatusMedia(
@@ -2458,7 +2495,9 @@ export async function sendStatusMedia(
   const pa = toProviderAccount(account);
   const provider = await providerFor(pa);
   if (!provider.sendStatusMedia) throw new Error('该账号不支持发送动态媒体');
-  return provider.sendStatusMedia(pa, kind, media);
+  const result = await provider.sendStatusMedia(pa, kind, media);
+  invalidateStatusCache(accountId);
+  return result;
 }
 
 export async function getStatusMedia(accountId: string, statusId: string) {
@@ -2995,6 +3034,7 @@ export async function deleteStatus(accountId: string, statusId: string) {
   const provider = await providerFor(pa);
   if (!provider.deleteStatus) throw new Error('该账号不支持删除动态');
   await provider.deleteStatus(pa, statusId);
+  invalidateStatusCache(accountId);
   return { ok: true };
 }
 

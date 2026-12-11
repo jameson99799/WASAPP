@@ -572,6 +572,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：新增端点必须走 `scopedAccountId`/`scopedConversation`/`messageAccountId` 三件套；staff 语义改动后必须重跑 `scripts/staff-access-regression.test.mjs` + 全量回归。
     验证：118 项服务端回归（新增员工 6 项：登录角色、员工 CRUD 与密钥唯一性、数据隔离、管理员面 403、WS 过滤、删除员工即时失效）+ 70 项浏览器回归（员工登录只见绑定账号、无 AI/员工入口；管理员可创建员工）全部通过；APK 0.9.50 / code 99。
 
+84. **动态读取的频率治理（三层缓存）**（0.9.52）：OpenWA 网关对读取流量有 `RATE_LIMIT_*` 限流，而动态页此前是"前端 60s 缓存 + 每次过期直连网关"，多设备/多员工/频繁切页很快堆高读取量。现在三层：
+    - **前端 5 分钟缓存 + 静默刷新**（`STATUS_TTL_MS`）：5 分钟内打开动态页零请求；过期后先渲染旧内容、后台刷新，失败不打扰（保留旧内容），只有首次加载失败才出错误卡。
+    - **服务端 90 秒共享缓存**（`service.ts` 的 `statusListCache`，`STATUS_CACHE_MS` 可调，设 0 关闭）：同一账号的管理员/员工/多设备/多标签共享一次网关读取；发布（`/api/status/text`、`/status/media`）与删除动态立即失效该账号缓存。
+    - **快车道不变**：缓存未命中时的读取仍走 fast lane，不排在同步队列后面。
+    红线：**缓存 key 是 accountId**，不要按"当前用户"缓存（员工与管理员看同一账号必须共享同一份）；发布/删除动态后必须 `invalidateStatusCache`；`sync-settings-regression` 与 `status-api-compat-regression` 顶部设 `STATUS_CACHE_MS=0`，因为它们在同一账号上反复改 `state.statuses` 断言实时结果。
+    验证：119 项服务端回归（新增：90s 内两次读取只打一次网关、发布后缓存失效）+ 70 项浏览器回归通过；APK 0.9.52 / code 101。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
