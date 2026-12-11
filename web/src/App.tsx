@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { del, get, getToken, patch, post, setToken, wsUrl } from './api';
+import { del, get, getApiBase, getToken, patch, post, setToken, wsUrl } from './api';
 import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
 import { Login } from './components/Login';
 import { ConversationList } from './components/ConversationList';
@@ -131,6 +131,36 @@ export default function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 原生保活服务通知（App 进程被杀后由系统重建的服务发出）的点击直达：
+  // 冷启动与每次回到前台都取一次待打开的会话。
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || !token) return;
+    let cancelled = false;
+    const take = async () => {
+      try {
+        const plugin = (Capacitor as any).Plugins?.KeepAlive;
+        if (!plugin?.takePendingOpen) return;
+        const res = await plugin.takePendingOpen();
+        const conversationId = String(res?.conversationId ?? '');
+        if (cancelled || !conversationId) return;
+        const known = conversationsRef.current.find((c) => c.id === conversationId);
+        const conv = known ?? (await get<Conversation>(`/conversations/${conversationId}`));
+        await openConversation(conv);
+      } catch {
+        /* ignore */
+      }
+    };
+    void take();
+    const listener = CapApp.addListener('appStateChange', (state: any) => {
+      if (state?.isActive) void take();
+    });
+    return () => {
+      cancelled = true;
+      void (listener as any)?.remove?.().catch?.(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
@@ -800,7 +830,8 @@ export default function App() {
       if (!Capacitor.isNativePlatform()) return;
       const plugin = (Capacitor as any).Plugins?.KeepAlive;
       if (!plugin) return;
-      if (on) await plugin.start().catch(() => {});
+      // 把服务器地址和令牌交给原生：进程被杀、服务被系统重建、手机重启后都要用它重连。
+      if (on) await plugin.start({ serverUrl: getApiBase(), token: getToken() }).catch(() => {});
       else await plugin.stop().catch(() => {});
     } catch {
       /* ignore */

@@ -99,7 +99,7 @@ try {
     assert.ok(res.ok, JSON.stringify(result));
     return result;
   };
-  assert.equal((await json('/version')).version, '0.9.40');
+  assert.equal((await json('/version')).version, '0.9.41');
   const first = await json(`/messages/${text.id}/translate`, { method: 'POST', body: '{}' });
   const count = aiCalls;
   assert.equal((await json(`/messages/${text.id}/translate`, { method: 'POST', body: '{}' })).translation, first.translation);
@@ -172,7 +172,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.sheet')?.textContent.includes('Private member'));
   await page.screenshot({ path: path.join(output, 'mobile-group.png') });
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ ok: true, version: '0.9.40', firstDetailsMs, aiCalls, defaultReadIntervalMs: 750,
+  console.log(JSON.stringify({ ok: true, version: '0.9.41', firstDetailsMs, aiCalls, defaultReadIntervalMs: 750,
     checks: ['HTTP authentication', 'text cache bypass', 'voice transcription and translation', 'signed attachment metadata repair', 'ZIP download type and viewer', 'file remains a document after chat switch', 'translations hidden on reentry', 'immediate known group member', 'background roster', 'desktop/mobile translations and file card', 'mobile group details', 'no overflow or browser errors'], screenshots: output }, null, 2));
 } catch (e) {
   const pages = await browser?.pages();
