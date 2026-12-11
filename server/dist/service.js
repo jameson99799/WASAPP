@@ -83,7 +83,11 @@ export function updateAccountConfig(id, config, status) {
     getDb()
         .prepare('UPDATE accounts SET config_json = ?, status = COALESCE(?, status) WHERE id = ?')
         .run(JSON.stringify(merged), status ?? null, id);
-    return accountRow(id);
+    const updated = accountRow(id);
+    if (status && status !== row.status) {
+        broadcast({ type: 'account.updated', accountId: id, status, account: { id, name: row.name, provider: row.provider, status } });
+    }
+    return updated;
 }
 /**
  * Archiving replaces deletion: the admin keeps the whole chat history
@@ -271,6 +275,28 @@ export function accountQr(id) {
             updateAccountConfig(id, {}, result.status);
         return result;
     })();
+}
+/**
+ * Self-heal stale connection states: a staff phone that scanned the QR right
+ * before closing the app (or used a pairing code) can leave accounts.status
+ * parked at "qr/等待扫码" even though the gateway session is live. Every
+ * workspace list read probes one openwa account per 30s (throttled) and the
+ * broadcast updates every open client — admin and staff see the real state
+ * without pressing 连接.
+ */
+const statusHealAt = new Map();
+const STATUS_HEAL_INTERVAL_MS = 30_000;
+export function healStaleAccountStatuses(rows) {
+    const now = Date.now();
+    for (const a of rows) {
+        if (a.provider !== 'openwa')
+            continue;
+        const last = statusHealAt.get(a.id) ?? 0;
+        if (now - last < STATUS_HEAL_INTERVAL_MS)
+            continue;
+        statusHealAt.set(a.id, now);
+        void refreshAccountStatus(a.id).catch(() => { });
+    }
 }
 export function refreshAccountStatus(id) {
     const row = accountRow(id);

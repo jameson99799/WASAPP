@@ -14,6 +14,7 @@ import {
   clearConversationMessages,
   connectAccount,
   conversationDto,
+  healStaleAccountStatuses,
   createAccount,
   createConversationForContact,
   createGroupConversation,
@@ -454,7 +455,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- accounts ----------
   app.get('/api/accounts', async (req) => {
-    if (!isStaff(req)) return listAccounts();
+    if (!isStaff(req)) {
+      const rows = listAccounts();
+      // Self-heal stale QR states (staff scanned right before closing the app):
+      // throttled probes update the DB and broadcast to every open client.
+      healStaleAccountStatuses(rows);
+      return rows;
+    }
     const own = staffAccountId(req);
     return own ? listAccounts().filter((a) => a.id === own) : [];
   });
@@ -3229,7 +3236,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.59',
+    version: '0.9.60',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

@@ -64,8 +64,7 @@ export function maskConfig(provider: string, config: Record<string, any>) {
 
 export function listAccounts() {
   const rows = getDb().prepare('SELECT * FROM accounts WHERE COALESCE(archived, 0) = 0 ORDER BY created_at ASC').all() as unknown as AccountRow[];
-  return rows.map((row) => {
-    const pa = toProviderAccount(row);
+  return rows.map((row) => {    const pa = toProviderAccount(row);
     return {
       id: row.id,
       name: row.name,
@@ -93,7 +92,11 @@ export function updateAccountConfig(id: string, config: Record<string, any>, sta
   getDb()
     .prepare('UPDATE accounts SET config_json = ?, status = COALESCE(?, status) WHERE id = ?')
     .run(JSON.stringify(merged), status ?? null, id);
-  return accountRow(id);
+  const updated = accountRow(id);
+  if (status && status !== row.status) {
+    broadcast({ type: 'account.updated', accountId: id, status, account: { id, name: row.name, provider: row.provider, status } });
+  }
+  return updated;
 }
 
 /**
@@ -272,6 +275,28 @@ export function accountQr(id: string) {
     else updateAccountConfig(id, {}, result.status);
     return result;
   })();
+}
+
+/**
+ * Self-heal stale connection states: a staff phone that scanned the QR right
+ * before closing the app (or used a pairing code) can leave accounts.status
+ * parked at "qr/等待扫码" even though the gateway session is live. Every
+ * workspace list read probes one openwa account per 30s (throttled) and the
+ * broadcast updates every open client — admin and staff see the real state
+ * without pressing 连接.
+ */
+const statusHealAt = new Map<string, number>();
+const STATUS_HEAL_INTERVAL_MS = 30_000;
+
+export function healStaleAccountStatuses(rows: { id: string; provider: string }[]): void {
+  const now = Date.now();
+  for (const a of rows) {
+    if (a.provider !== 'openwa') continue;
+    const last = statusHealAt.get(a.id) ?? 0;
+    if (now - last < STATUS_HEAL_INTERVAL_MS) continue;
+    statusHealAt.set(a.id, now);
+    void refreshAccountStatus(a.id).catch(() => {});
+  }
 }
 
 export function refreshAccountStatus(id: string) {
