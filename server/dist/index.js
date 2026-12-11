@@ -89,7 +89,7 @@ app.addHook('preHandler', async (req, reply) => {
     const url = req.raw.url ?? '';
     if (!url.startsWith('/api/'))
         return;
-    if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/') || url.startsWith('/api/avatar') || url.startsWith('/api/public-config'))
+    if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/') || url.startsWith('/api/avatar') || url.startsWith('/api/public-config') || url.startsWith('/api/version'))
         return;
     const auth = req.headers.authorization ?? '';
     let token = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
