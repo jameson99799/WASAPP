@@ -599,6 +599,10 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**员工不能翻管理员配置**（PUT /settings 的白名单判定必须用 `isStaff(req)` 而不是 `staffAccountId(req)`——未绑定员工的 scope 是空串，用后者会绕过白名单直写 admin 字段，templates-regression 抓过一次）；测试里两个 page 共享同一 localStorage，staffPage 登录写入的 `wa_role` 会污染随后 reload 的 admin page——跨页测试必须先 evaluate 重置角色。
     验证：134 项服务端回归（新增 templates-regression 5 项：分组同步、编辑/删除隔离、同步开关门控、按组导入与 keep 还原、员工导出只含自己）+ 74 项浏览器回归（管理员开关与员工徽章、员工添加同步、员工无导入/清空控件）全部通过；APK 0.9.56 / code 105。
 
+89. **员工账号状态停在"等待扫码"+ 话术管理入口**（0.9.57）：员工扫码成功那一刻如果 QR 轮询已停止（或走配对码路径），网关侧已 connected 但 `accounts.status` 没写回，管理员登录看到旧的"等待扫码"，点一次「连接」才恢复。修复：登录后 App 对每个非在线的 openwa 账号发一次 `POST /accounts/:id/status`（`statusProbeDone` 每次登录一轮，不轮询），服务端 `refreshAccountStatus` 写库并广播 account.updated，列表自动变成真实状态。话术管理也按用户要求进了设置：Settings 新增「话术管理」标签（管理员/员工都有），复用 Templates 组件（分组/导入导出/同步开关都在），与左侧话术页入口并存。
+    红线：**状态探测每登录只跑一轮**（`statusProbeDone`），不要做成轮询；探测只对 `provider==='openwa'` 且状态非在线的账号发。QR 轮询 tick 里服务端已在写库（accountQr → updateAccountConfig），不要在前端重复写。
+    验证：134 项服务端 + 76 项浏览器回归（新增：登录自动探测两个非在线账号、设置话术管理标签管理员/员工可见）全部通过；APK 0.9.57 / code 106。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

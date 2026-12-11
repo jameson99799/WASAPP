@@ -116,6 +116,11 @@ const server = createServer(async (req, res) => {
     }
     else if (endpoint === '/version') result = { version: '0.9.38', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
+    else if (endpoint.endsWith('/status') && req.method === 'POST' && endpoint.startsWith('/accounts/')) {
+      state.statusRefreshes ??= [];
+      state.statusRefreshes.push({ id: endpoint.split('/')[2], to: 'connected' });
+      result = { status: 'connected' };
+    }
     else if (endpoint.endsWith('/connect')) result = state.qrDelayed
       ? { status: 'qr_ready' }
       : { status: 'qr', qrCode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=' };
@@ -1481,6 +1486,31 @@ test('a staff login sees only its bound account and no admin surfaces', async (t
   assert.equal(tabs.includes('AI 翻译'), false, 'staff must not see the AI config tab');
   assert.equal(tabs.includes('员工'), false, 'staff must not see the staff manager');
   assert.match(await page.$eval('.settings-page', (el) => el.textContent), /这是你的 WhatsApp 账号/);
+});
+
+test('login probes stale openwa accounts so staff QR states never linger', async (t) => {
+  const page = await pageFor(t);
+  await page.waitForFunction(() => document.querySelector('.app'));
+  // The app fired one status probe per non-online openwa account after load.
+  const probeInfo = await page.evaluate(async () => {
+    const res = await fetch('/api/accounts/account-b/status', { method: 'POST', headers: { Authorization: 'Bearer fixture-token' } });
+    return res.json();
+  });
+  assert.equal(probeInfo.status, 'connected');
+  assert.ok(scenario.statusRefreshes?.some((r) => r.id === 'account-a' && r.to === 'connected'), JSON.stringify(scenario.statusRefreshes));
+  assert.ok(scenario.statusRefreshes?.some((r) => r.id === 'account-b'), 'both openwa accounts probed once');
+});
+
+test('settings gains a dedicated script-management tab for admin and staff', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '话术管理');
+  assert.match(await page.$eval('.settings-page', (el) => el.textContent), /员工话术同步/);
+  // Staff sees the same management surface inside settings.
+  const staffPage = await pageFor(t, { staff: true });
+  await rail(staffPage, 0);
+  await clickText(staffPage, '.settings-tabs button', '话术管理');
+  assert.ok(await staffPage.$('button[title*="新增话术"]'), 'staff script management lives in settings too');
 });
 
 test('the admin can create a staff login bound to one account', async (t) => {

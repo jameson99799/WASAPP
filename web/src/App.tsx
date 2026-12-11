@@ -538,6 +538,27 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
+  // 登录后把「等待扫码/连接中」的账号状态刷新一遍：员工扫码成功那一刻如果
+  // 轮询已停止（或用了配对码），账号状态可能停在 qr——管理员登录时应看到真实状态。
+  const statusProbeDone = useRef(false);
+  useEffect(() => {
+    statusProbeDone.current = false;
+  }, [token]);
+  const isOnlineAccount = useCallback((status: string) =>
+    /^(connected|ready|authenticated|online|open)$/i.test((status || '').trim()), []);
+  useEffect(() => {
+    if (!token || statusProbeDone.current || accounts.length === 0) return;
+    const stale = accounts.filter((a) => a.provider === 'openwa' && !isOnlineAccount(a.status));
+    if (stale.length === 0) return;
+    statusProbeDone.current = true;
+    for (const a of stale) {
+      void post(`/accounts/${a.id}/status`)
+        .then(() => refreshAll())
+        .catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accounts, token]);
+
   useEffect(() => {
     if (!token) return;
     void refreshConversations().catch(() => {});
@@ -1245,6 +1266,7 @@ export default function App() {
           accounts={accounts}
           aiConfigs={aiConfigs}
           settings={settings}
+          templates={templates}
           role={role}
           activeAccount={activeAccount}
           onAccountChange={selectAccount}

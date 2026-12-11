@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { del, get, getApiBase, patch, post, put } from '../api';import type { Account, AiConfig, Conversation, SettingsInfo } from '../types';
+import { del, get, getApiBase, patch, post, put } from '../api';
+import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';
 import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
@@ -7,11 +8,13 @@ import {
   Avatar, Field, IconBook, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
   IconRefresh, IconTrash, Sheet,
 } from './ui';
+import { Templates } from './Templates';
 
 interface Props {
   accounts: Account[];
   aiConfigs: AiConfig[];
   settings: SettingsInfo;
+  templates: ChatTemplate[];
   role: 'admin' | 'staff';
   activeAccount: string;
   onAccountChange: (id: string) => void;
@@ -287,9 +290,9 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   );
 }
 
-export function Settings({ accounts, aiConfigs, settings, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings, templates, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
-  const [tab, setTab] = useState<'ai' | 'accounts' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
+  const [tab, setTab] = useState<'ai' | 'accounts' | 'templates' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
 
   // AI configs
   const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
@@ -1011,6 +1014,9 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
         <button className={tab === 'accounts' ? 'on' : ''} onClick={() => setTab('accounts')}>
           <IconGlobe size={16} /> {isStaff ? '我的账号' : '账号'}
         </button>
+        <button className={tab === 'templates' ? 'on' : ''} onClick={() => setTab('templates')}>
+          <IconBook size={16} /> 话术管理
+        </button>
         <button className={tab === 'sync' ? 'on' : ''} onClick={() => setTab('sync')}>
           <IconRefresh size={16} /> 同步
         </button>
@@ -1627,6 +1633,16 @@ export function Settings({ accounts, aiConfigs, settings, role, activeAccount, o
         )}
 
         {tab === 'staff' && <StaffManager accounts={accounts} onToast={onToast} />}
+
+        {tab === 'templates' && (
+          <Templates
+            templates={templates}
+            onRefresh={onRefresh}
+            onToast={onToast}
+            role={role}
+            staffTemplatesSync={settings.staffTemplatesSync ?? true}
+          />
+        )}
 
         {tab === 'backup' && <BackupManager onToast={onToast} onRefresh={onRefresh} />}
       </div>
