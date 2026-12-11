@@ -163,27 +163,36 @@ public class KeepAliveService extends Service {
             JSONObject message = evt.optJSONObject("message");
             if (conversationId.isEmpty() || message == null) return;
             if ("out".equals(message.optString("direction"))) return;
-            String id = message.optString("id", "");
+            String id = strOrNull(message, "id");
             long createdAt = message.optLong("createdAt", 0);
             if (createdAt > 0 && createdAt < connectedAt) return;
-            synchronized (recentIds) {
-                if (recentIds.contains(id)) return;
-                recentIds.addFirst(id);
-                while (recentIds.size() > 64) recentIds.removeLast();
+            if (id != null) {
+                synchronized (recentIds) {
+                    if (recentIds.contains(id)) return;
+                    recentIds.addFirst(id);
+                    while (recentIds.size() > 64) recentIds.removeLast();
+                }
             }
-            String text = message.optString("translation", "");
-            if (text.isEmpty()) text = message.optString("text", "");
-            text = text.replace("[\u0000-\u001f]", "").replaceAll("\\s+", " ").trim();
+            // JSON null 会被 optString 读成字面量 "null"，必须显式排除。
+            String text = strOrNull(message, "translation");
+            if (text == null || text.isEmpty()) text = strOrNull(message, "text");
+            text = text == null ? "" : text.replaceAll("[\\x00-\\x1f]", "").replaceAll("\\s+", " ").trim();
             if (text.isEmpty()) text = "收到新消息";
             if (message.optBoolean("isGroup")) {
-                String sender = message.optString("senderName", "");
-                if (!sender.isEmpty() && !"群成员".equals(sender)) text = sender + "：" + text;
+                String sender = strOrNull(message, "senderName");
+                if (sender != null && !sender.isEmpty() && !"群成员".equals(sender)) text = sender + "：" + text;
             }
             String title = nameCache.get(conversationId);
             postNotification(conversationId, title == null || title.isEmpty() ? "WA 客服台" : title, text);
         } catch (Exception ignored) {
             /* 非消息帧（hello 等）直接忽略 */
         }
+    }
+
+    /** 只接受 JSON 字符串：JSON null / 数字 / 对象一律视为缺失。 */
+    private static String strOrNull(JSONObject object, String key) {
+        Object value = object.opt(key);
+        return value instanceof String ? (String) value : null;
     }
 
     /** 拉一次会话列表建立 id→名称缓存；此后收到新会话名字暂时用兜底标题。 */
@@ -228,6 +237,8 @@ public class KeepAliveService extends Service {
         PendingIntent pending = PendingIntent.getActivity(
             this, id, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new NotificationCompat.Builder(this, MESSAGE_CHANNEL_ID)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setSmallIcon(R.drawable.ic_stat_wa)
             .setContentTitle(title)
             .setContentText(body)
@@ -246,8 +257,15 @@ public class KeepAliveService extends Service {
         service.setDescription("保持 WhatsApp 客服台在线，及时收到新消息");
         service.setShowBadge(false);
         nm.createNotificationChannel(service);
+        // 消息渠道必须是 HIGH（悬浮横幅）。渠道级别创建后系统不允许程序再改：
+        // 旧版本曾以 DEFAULT 先建过，这里自检并删除重建，已装设备自动修复。
+        NotificationChannel existing = nm.getNotificationChannel(MESSAGE_CHANNEL_ID);
+        if (existing != null && existing.getImportance() >= NotificationManager.IMPORTANCE_HIGH) {
+            return;
+        }
+        nm.deleteNotificationChannel(MESSAGE_CHANNEL_ID);
         NotificationChannel messages = new NotificationChannel(
-            MESSAGE_CHANNEL_ID, "新消息", NotificationManager.IMPORTANCE_DEFAULT);
+            MESSAGE_CHANNEL_ID, "新消息", NotificationManager.IMPORTANCE_HIGH);
         messages.setDescription("收到 WhatsApp 新消息时提醒");
         nm.createNotificationChannel(messages);
     }

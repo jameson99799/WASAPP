@@ -99,7 +99,7 @@ try {
     assert.ok(res.ok, JSON.stringify(result));
     return result;
   };
-  assert.equal((await json('/version')).version, '0.9.41');
+  assert.equal((await json('/version')).version, '0.9.42');
   const first = await json(`/messages/${text.id}/translate`, { method: 'POST', body: '{}' });
   const count = aiCalls;
   assert.equal((await json(`/messages/${text.id}/translate`, { method: 'POST', body: '{}' })).translation, first.translation);
@@ -161,9 +161,11 @@ try {
   await page.click('.conv');
   await page.waitForSelector('.chat-head');
   await page.waitForSelector(`[data-mid="${zip.id}"] .file-card`);
-  await page.click(`[data-mid="${text.id}"] .msg-trans`);
+  // 模拟切换会重载页面；等群发送者行渲染完再点击，避免测量与点击之间布局位移。
+  await page.waitForFunction((mid) => !!document.querySelector(`[data-mid="${mid}"] .sender-line`), {}, text.id);
+  await page.$eval(`[data-mid="${text.id}"] .msg-trans`, (el) => el.click());
   await page.waitForSelector(`[data-mid="${text.id}"] .bubble-trans`);
-  await page.click(`[data-mid="${voice.id}"] .msg-trans`);
+  await page.$eval(`[data-mid="${voice.id}"] .msg-trans`, (el) => el.click());
   await page.waitForSelector(`[data-mid="${voice.id}"] .bubble-trans`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.screenshot({ path: path.join(output, 'mobile-chat.png') });
@@ -172,7 +174,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.sheet')?.textContent.includes('Private member'));
   await page.screenshot({ path: path.join(output, 'mobile-group.png') });
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ ok: true, version: '0.9.41', firstDetailsMs, aiCalls, defaultReadIntervalMs: 750,
+  console.log(JSON.stringify({ ok: true, version: '0.9.42', firstDetailsMs, aiCalls, defaultReadIntervalMs: 750,
     checks: ['HTTP authentication', 'text cache bypass', 'voice transcription and translation', 'signed attachment metadata repair', 'ZIP download type and viewer', 'file remains a document after chat switch', 'translations hidden on reentry', 'immediate known group member', 'background roster', 'desktop/mobile translations and file card', 'mobile group details', 'no overflow or browser errors'], screenshots: output }, null, 2));
 } catch (e) {
   const pages = await browser?.pages();
