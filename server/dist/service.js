@@ -2250,13 +2250,17 @@ export async function getStatuses(accountId) {
         const contact = senderJid ? (privacy
             ? privacyContact.get(accountId, digits, senderJid, senderJid, senderJid)
             : phoneContact.get(accountId, digits, senderJid, `${digits}@s.whatsapp.net`, digits, `${digits}@lid`)) : undefined;
+        // The store-backed gateway also hands us the poster's real WhatsApp name;
+        // use it whenever the local directory has no row for this account.
+        const remote = s?.contact ?? {};
+        const remoteName = String(remote?.name ?? remote?.pushName ?? '').trim();
         return {
             id: rawId || `${from}-${s?.t ?? ''}`,
             kind,
             text,
             timestamp: toMillis(s?.t) ?? toMillis(s?.timestamp) ?? toMillis(s?._data?.t) ?? 0,
             from: from || '',
-            contactName: contact?.name || (isOwn ? '我' : digits) || '联系人',
+            contactName: contact?.name || remoteName || (isOwn ? '我' : digits) || '联系人',
             contactAvatar: contact?.avatar ?? null,
             isOwn,
         };

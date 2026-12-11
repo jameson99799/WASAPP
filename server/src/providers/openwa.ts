@@ -99,9 +99,20 @@ async function putJson(account: ProviderAccount, path: string, body: unknown, ti
 /** Transient HTTP statuses OpenWA documents as retryable. */
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 
-// All sessions on a gateway share its read allowance. Keep at most one read
-// in flight so a 429 establishes the cooldown before another read starts.
-const gatewayReads = new Map<string, { tail: Promise<unknown>; nextAt: number; blockedUntil: number }>();
+// All sessions on a gateway share its read allowance (interval + 429 cooldown).
+// Two lanes keep that allowance identical for every read while removing one
+// failure mode: a long history sync queues hundreds of pages, and anything the
+// user is actively waiting for (status, channels, catalog, search, QR polling)
+// used to be parked behind all of them — the "正在读取动态…" spinner that never
+// finished during a sync. Interactive reads use the fast lane; both lanes still
+// share `nextAt` and `blockedUntil`, so at most one read is in flight, the
+// configured interval is honored and a 429 cooldown blocks everything as before.
+const gatewayReads = new Map<string, {
+  syncTail: Promise<unknown>;
+  fastTail: Promise<unknown>;
+  nextAt: number;
+  blockedUntil: number;
+}>();
 
 function retryDelay(res: Response, fallback: number): number {
   const value = res.headers.get('retry-after');
@@ -121,15 +132,18 @@ function gatewayError(status: number, path: string, retryAfterSeconds?: number):
   return Object.assign(new Error(message), { code, status, retryAfterSeconds });
 }
 
-function scheduledRead(account: ProviderAccount, path: string, timeoutMs: number, attempt: number) {
+type ReadLane = 'sync' | 'fast';
+
+function scheduledRead(account: ProviderAccount, path: string, timeoutMs: number, attempt: number, lane: ReadLane = 'sync') {
   const key = new URL(base(account)).origin;
   let state = gatewayReads.get(key);
   if (!state) {
-    state = { tail: Promise.resolve(), nextAt: 0, blockedUntil: 0 };
+    state = { syncTail: Promise.resolve(), fastTail: Promise.resolve(), nextAt: 0, blockedUntil: 0 };
     gatewayReads.set(key, state);
   }
   const queue = state;
-  const run = queue.tail.catch(() => {}).then(async () => {
+  const previous = lane === 'fast' ? queue.fastTail : queue.syncTail;
+  const run = previous.catch(() => {}).then(async () => {
     const wait = Math.max(queue.nextAt, queue.blockedUntil) - Date.now();
     if (wait > 0) await sleep(wait);
     const configured = Number(process.env.OPENWA_READ_INTERVAL_MS ?? 750);
@@ -141,7 +155,8 @@ function scheduledRead(account: ProviderAccount, path: string, timeoutMs: number
     const data = await readJson(res);
     return { res, data, delay };
   });
-  queue.tail = run.catch(() => {});
+  if (lane === 'fast') queue.fastTail = run.catch(() => {});
+  else queue.syncTail = run.catch(() => {});
   return run;
 }
 
@@ -151,14 +166,14 @@ function scheduledRead(account: ProviderAccount, path: string, timeoutMs: number
  * "engine not ready yet" while a session is still starting, so a sync that
  * begins right after a reconnect no longer fails outright.
  */
-async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000, retries = 5): Promise<any> {
+async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000, retries = 5, lane: ReadLane = 'sync'): Promise<any> {
   let lastError: any = null;
   const maxConflictRetries = Math.min(retries, 2);
   let conflictAttempts = 0;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let result: Awaited<ReturnType<typeof scheduledRead>>;
     try {
-      result = await scheduledRead(account, path, timeoutMs, attempt);
+      result = await scheduledRead(account, path, timeoutMs, attempt, lane);
     } catch (e) {
       lastError = e;
       if (attempt < retries) await sleep(400 * (attempt + 1));
@@ -182,7 +197,7 @@ async function apiGet(account: ProviderAccount, path: string, timeoutMs = 30_000
 
 /** Reads the session's current status from OpenWA. */
 export async function readSessionStatus(account: ProviderAccount, sessionId: string): Promise<string> {
-  const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0);
+  const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'fast');
   if (!res.ok) return res.status === 404 ? 'disconnected' : 'error';
   return String(data.status ?? data.state ?? 'unknown');
 }
@@ -218,7 +233,7 @@ export async function registerWebhook(
     // only message.received, so the event list must be updated in place.
     let existingId = '';
     try {
-      const { res: listRes, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/webhooks`, 15_000, 0);
+      const { res: listRes, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/webhooks`, 15_000, 0, 'fast');
       if (listRes.ok) {
         const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.webhooks) ? data.webhooks : [];
         // Compare origin+path only: our URL carries the (rotating) secret in the
@@ -561,7 +576,7 @@ export const openWaProvider: WhatsAppProvider = {
     // and no scan sheet.
     const qrPath = `/sessions/${encodeURIComponent(sessionId)}/qr`;
     for (let attempt = 0; attempt < 6; attempt += 1) {
-      const { res, data } = await scheduledRead(account, qrPath, 20_000, 0);
+      const { res, data } = await scheduledRead(account, qrPath, 20_000, 0, 'fast');
       const qrCode = typeof data?.qrCode === 'string' ? data.qrCode : '';
       if (res.ok && qrCode) {
         return { status: String(data.status ?? status ?? 'qr_ready'), qrCode, sessionId };
@@ -888,7 +903,7 @@ export const openWaProvider: WhatsAppProvider = {
   async getGroupInvite(account: ProviderAccount, groupId: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    return apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}/invite-code`, 20_000, 1);
+    return apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}/invite-code`, 20_000, 1, 'fast');
   },
 
   async getGroupSettings(account: ProviderAccount, groupId: string) {
@@ -1035,7 +1050,7 @@ export const openWaProvider: WhatsAppProvider = {
   async listLabels(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/labels`, 15_000, 1);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/labels`, 15_000, 1, 'fast');
     return Array.isArray(data) ? data : [];
   },
 
@@ -1065,7 +1080,7 @@ export const openWaProvider: WhatsAppProvider = {
   async getStatuses(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status`, 30_000, 1);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status`, 30_000, 1, 'fast');
     return Array.isArray(data?.statuses) ? data.statuses : Array.isArray(data) ? data : [];
   },
 
@@ -1184,13 +1199,14 @@ export const openWaProvider: WhatsAppProvider = {
       `/sessions/${encodeURIComponent(sessionId)}/contacts/check/${encodeURIComponent(number.replace(/\D/g, ''))}`,
       20_000,
       1,
+      'fast',
     );
   },
 
   async getChannels(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/channels`, 30_000, 1);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/channels`, 30_000, 1, 'fast');
     return Array.isArray(data) ? data : Array.isArray(data?.channels) ? data.channels : [];
   },
 
@@ -1227,6 +1243,7 @@ export const openWaProvider: WhatsAppProvider = {
       `/sessions/${encodeURIComponent(sessionId)}/channels/${encodeURIComponent(channelId)}/messages?limit=50`,
       30_000,
       1,
+      'fast',
     );
     return Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [];
   },
@@ -1250,7 +1267,7 @@ export const openWaProvider: WhatsAppProvider = {
       : [`/sessions/${enc}/catalog`];
     for (const url of candidates) {
       try {
-        const data = await apiGet(account, url, 30_000, 1);
+        const data = await apiGet(account, url, 30_000, 1, 'fast');
         if (data && typeof data === 'object') return data;
         errors.push(`${url}: 空响应`);
       } catch (e: any) {
@@ -1276,7 +1293,7 @@ export const openWaProvider: WhatsAppProvider = {
         ];
     for (const url of candidates) {
       try {
-        const data = await apiGet(account, url, 30_000, 1);
+        const data = await apiGet(account, url, 30_000, 1, 'fast');
         // OpenWA 可能返回 {products:[]} / {catalog:{products:[]}} / 数组
         const list = Array.isArray(data?.products)
           ? data.products
@@ -1477,7 +1494,7 @@ export const openWaProvider: WhatsAppProvider = {
   async getBlockedContacts(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/blocked`, 20_000, 1);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/blocked`, 20_000, 1, 'fast');
     return Array.isArray(data) ? data : [];
   },
 
@@ -1548,6 +1565,7 @@ export const openWaProvider: WhatsAppProvider = {
       `/sessions/${encodeURIComponent(sessionId)}/groups/join-info?code=${encodeURIComponent(code)}`,
       20_000,
       1,
+      'fast',
     );
   },
 
@@ -1629,6 +1647,7 @@ export const openWaProvider: WhatsAppProvider = {
       `/sessions/${encodeURIComponent(sessionId)}/labels/${encodeURIComponent(labelId)}/chats`,
       20_000,
       1,
+      'fast',
     );
     return Array.isArray(data) ? data : [];
   },
@@ -1636,7 +1655,7 @@ export const openWaProvider: WhatsAppProvider = {
   async listProviderTemplates(account: ProviderAccount) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return [];
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/templates`, 20_000, 1);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/templates`, 20_000, 1, 'fast');
     return Array.isArray(data) ? data : Array.isArray(data?.templates) ? data.templates : [];
   },
 
@@ -1656,7 +1675,7 @@ export const openWaProvider: WhatsAppProvider = {
   async getStatus(account: ProviderAccount, statusId: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) return null;
-    return apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status/${encodeURIComponent(statusId)}`, 20_000, 1);
+    return apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/status/${encodeURIComponent(statusId)}`, 20_000, 1, 'fast');
   },
 
   async setPresence(account: ProviderAccount, available: boolean) {
@@ -1697,7 +1716,7 @@ export const openWaProvider: WhatsAppProvider = {
       sessionId,
       limit: String(Math.min(Math.max(limit, 1), 100)),
     });
-    const data = await apiGet(account, `/search?${qs}`, 25_000, 1);
+    const data = await apiGet(account, `/search?${qs}`, 25_000, 1, 'fast');
     const hits = Array.isArray(data?.hits) ? data.hits : Array.isArray(data) ? data : [];
     // Map OpenWA's SearchHit onto the stored-message shape the UI reads.
     return hits.map((hit: any) => ({
