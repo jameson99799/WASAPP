@@ -467,6 +467,50 @@ test('message.new identifies its account and contact for background notification
   }
 });
 
+test('quoted replies keep their reference and preview (inbound and outbound)', async () => {
+  const f = fixture();
+  const original = service.ingest(
+    f.account.id,
+    { waChatId: f.jid, waMessageId: 'quoted-original', text: 'Original question', type: 'text', timestamp: 1700000000000 },
+    { silent: true, translate: false },
+  );
+  const parsed = openWaProvider.parseWebhook({}, {
+    event: 'message.received',
+    data: {
+      id: 'quoted-reply-1', chatId: f.jid, body: 'Answer to you', type: 'text',
+      quotedMessage: { id: 'quoted-original', body: 'Original question' },
+    },
+  });
+  assert.equal(parsed.replyToWaId, 'quoted-original');
+  const inbound = service.ingest(f.account.id, parsed, { silent: true, translate: false });
+  const stored = service.listMessages(f.conv.id).find((m) => m.id === inbound.id);
+  assert.equal(stored.replyTo.waMessageId, 'quoted-original');
+  assert.match(stored.replyTo.text, /Original question/);
+  const sent = await service.sendMessage(f.account.id, f.conv.id, 'Our answer', { replyToWaId: original.waMessageId });
+  assert.equal(sent.replyTo.waMessageId, original.waMessageId);
+  assert.match(sent.replyTo.text, /Original question/);
+});
+
+test('message.new carries the mute state so any device can suppress its notification', async () => {
+  const f = fixture();
+  const events = [];
+  const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+  addClient(client);
+  try {
+    await service.setConversationFlags(f.conv.id, { muted: true });
+    const message = service.ingest(
+      f.account.id,
+      { waChatId: f.jid, timestamp: 1700000000000, waMessageId: `muted-${++serial}`, text: 'Muted ping', type: 'text' },
+      { translate: false },
+    );
+    const event = events.find((item) => item.type === 'message.new' && item.message?.id === message.id);
+    assert.ok(event, 'message.new was broadcast');
+    assert.equal(event.muted, true);
+  } finally {
+    client.readyState = 3;
+  }
+});
+
 test('the send broadcast carries clientRef so the web app can reconcile the optimistic bubble', async () => {
   const f = fixture();
   const events = [];

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { parseInlineMedia, parseMessageContent } from '../message-content.js';
+import { parseInlineMedia, parseMessageContent, parseQuotedMessage } from '../message-content.js';
 function base(account) {
     return String(account.config.baseUrl || 'http://localhost:2785/api').replace(/\/+$/, '');
 }
@@ -1688,6 +1688,8 @@ export const openWaProvider = {
         // The gateway inlines the media bytes (up to its inline cap) into the
         // webhook; carry them through so ingest can cache them immediately.
         const inlineMedia = parseInlineMedia(data) ?? parseInlineMedia(message);
+        // Quoted reply reference (WhatsApp "reply to").
+        const quoted = parseQuotedMessage(data) ?? parseQuotedMessage(message);
         const rawChat = message?.chatId ??
             message?.key?.remoteJid ??
             data?.chatId ??
@@ -1714,6 +1716,8 @@ export const openWaProvider = {
             mediaBase64: inlineMedia?.data,
             mediaMime: inlineMedia?.mimetype ?? mimetype,
             mediaName: inlineMedia?.filename ?? filename,
+            replyToWaId: quoted?.waMessageId,
+            replyToText: quoted?.text,
             fromMe: Boolean(message?.fromMe ?? message?.key?.fromMe ?? data?.fromMe ?? data?.key?.fromMe ?? false),
             timestamp: toMillis(message?.timestamp ?? data?.timestamp),
             isGroup,

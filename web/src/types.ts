@@ -61,7 +61,15 @@ export interface Message {
   senderId: string | null;
   senderPhone: string | null;
   mentions: string[];
+  signedCount?: number;
   reaction: string | null;
+  /** Quoted message this one replies to (WhatsApp "reply to"). */
+  replyTo?: {
+    waMessageId: string;
+    text: string;
+    senderName: string | null;
+    direction: 'in' | 'out' | null;
+  } | null;
   filename?: string | null;
   mimetype?: string | null;
   transcript: string | null;

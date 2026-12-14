@@ -1120,9 +1120,21 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     if (!sentText || !sendGuard(sentText)) return;
     const reply = replyTo;
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    // Show the same quoted block WhatsApp Web shows while the send is pending.
+    const quoted = reply
+      ? (() => {
+          const source = messages.find((m) => m.id === reply.id);
+          return {
+            waMessageId: reply.waMessageId,
+            text: reply.text,
+            senderName: source?.senderName ?? null,
+            direction: (source?.direction ?? null) as 'in' | 'out' | null,
+          };
+        })()
+      : null;
     // Optimistic: the bubble appears instantly; the gateway round trip (~1s)
     // swaps it for the real row instead of delaying the feedback.
-    onSent(buildOptimistic(tempId, sentText));
+    onSent(buildOptimistic(tempId, sentText, quoted ? { replyTo: quoted } : undefined));
     scrollToLatest();
     setText('');
     setPreview(null);
@@ -1224,7 +1236,18 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const reply = replyTo;
     const target = draftTarget();
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    onSent(buildOptimistic(tempId, sentText, { translation: original, translatedLang: target }));
+    const quoted = reply
+      ? (() => {
+          const source = messages.find((m) => m.id === reply.id);
+          return {
+            waMessageId: reply.waMessageId,
+            text: reply.text,
+            senderName: source?.senderName ?? null,
+            direction: (source?.direction ?? null) as 'in' | 'out' | null,
+          };
+        })()
+      : null;
+    onSent(buildOptimistic(tempId, sentText, { translation: original, translatedLang: target, ...(quoted ? { replyTo: quoted } : {}) }));
     scrollToLatest();
     setText('');
     setPreview(null);
@@ -1926,6 +1949,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           shownTranslations={shownTranslations}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
+          onJumpToMessage={(waMessageId) => {
+            const target = messages.find((m) => m.waMessageId === waMessageId || m.id === waMessageId);
+            if (target) jumpToMessage(target.id);
+          }}
         />
         {showJump && (
           <button

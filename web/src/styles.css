@@ -857,6 +857,33 @@ ul { margin: 0; padding: 0; list-style: none; }
 .bubble-text { white-space: pre-wrap; }
 .bubble-text a { color: #027eb5; text-decoration: none; }
 .bubble-text a:hover { text-decoration: underline; }
+/* Quoted reply block: mirrors the WhatsApp Web quote (author + one-line text). */
+.bubble-quote {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  margin: 0 0 4px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 3px solid var(--wa-green-dark);
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.05);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.msg-row.out .bubble-quote { background: rgba(0, 0, 0, 0.07); }
+.bubble-quote-author { font-size: 12px; font-weight: 600; color: var(--wa-green-dark); }
+.bubble-quote-text {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--wa-text-2);
+}
 @media (prefers-color-scheme: dark) { .bubble-text a { color: #53bdeb; } }
 .wrap-code {
   display: block;

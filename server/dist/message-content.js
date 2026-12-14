@@ -62,6 +62,50 @@ export function parseMessageContent(input) {
     return { text, type, filename: filename || undefined, mimetype: mimetype || undefined };
 }
 /**
+ * Quoted ("reply to") message reference carried by an inbound delivery.
+ *
+ * OpenWA exposes it as `data.quotedMessage = { id, body }` on the message
+ * event; Baileys/wwjs payloads also nest it under `contextInfo` with
+ * `stanzaId` + `quotedMessage`. Both shapes are accepted so replies render in
+ * the workspace exactly like they do in WhatsApp Web.
+ */
+export function parseQuotedMessage(input) {
+    const objects = [];
+    const visit = (value, depth) => {
+        if (!value || typeof value !== 'object' || depth > 6 || objects.includes(value))
+            return;
+        objects.push(value);
+        for (const key of ['message', 'msg', 'quotedMessage', 'contextInfo', 'metadata', 'extendedTextMessage', 'imageMessage', 'videoMessage', 'documentWithCaptionMessage', 'ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2']) {
+            const child = value[key];
+            if (typeof child === 'string') {
+                if (key === 'metadata') {
+                    try {
+                        visit(JSON.parse(child), depth + 1);
+                    }
+                    catch { /* optional metadata */ }
+                }
+                continue;
+            }
+            visit(child, depth + 1);
+        }
+    };
+    visit(input, 0);
+    for (const obj of objects) {
+        const quoted = obj?.quotedMessage && typeof obj.quotedMessage === 'object' ? obj.quotedMessage : null;
+        if (!quoted)
+            continue;
+        const id = String(obj?.stanzaId ?? obj?.quotedMessageId ?? quoted?.id ?? quoted?.waMessageId ?? quoted?.key?.id ?? quoted?.messageId ?? '').trim();
+        const text = String(quoted?.body ?? quoted?.text ?? quoted?.conversation ?? quoted?.caption ?? quoted?.extendedTextMessage?.text ?? '').trim();
+        if (id)
+            return { waMessageId: id, text };
+        // Some payloads carry only the stanza id on contextInfo with a nested body.
+        const stanza = String(obj?.stanzaId ?? '').trim();
+        if (stanza)
+            return { waMessageId: stanza, text };
+    }
+    return null;
+}
+/**
  * Inline media bytes the gateway attaches to a webhook / stored-message payload.
  *
  * OpenWA inlines a media message as `media: { mimetype, filename?, data, sizeBytes }`

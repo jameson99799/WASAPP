@@ -65,6 +65,10 @@ export interface MessageRow {
   starred: number;
   pinned?: number;
   forwarded?: number;
+  /** WhatsApp id of the message this row quotes (reply), if any. */
+  reply_to_wa_id?: string | null;
+  /** Quoted preview text captured at send/ingest time. */
+  reply_to_text?: string | null;
   wa_chat_id: string | null;
   status: string;
   created_at: number;
@@ -114,6 +118,9 @@ export interface IncomingEvent {
   mediaBase64?: string;
   mediaMime?: string;
   mediaName?: string;
+  /** Message this one quotes (WhatsApp "reply to"), when the delivery names it. */
+  replyToWaId?: string;
+  replyToText?: string;
   /** OpenWA reports message.revoked for deletes; also flagged on stored rows. */
   revoked?: boolean;
   /** WhatsApp marks forwarded copies with isForwarded / forwardingScore. */

@@ -172,6 +172,8 @@ interface Props {
   unreadAnchorId?: string | null;
   /** Message to flash after "jump to message" from search / pinned banner. */
   highlightId?: string | null;
+  /** Clicking a quoted block jumps to the referenced message (by waMessageId). */
+  onJumpToMessage: (waMessageId: string) => void;
 }
 
 const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -209,6 +211,7 @@ interface RowProps {
   onSaveContact: Props['onSaveContact'];
   shownTranslations: Set<string>;
   onVoiceTranslate: Props['onVoiceTranslate'];
+  onJumpToMessage: Props['onJumpToMessage'];
 }
 
 /**
@@ -242,6 +245,7 @@ const MessageRow = memo(function MessageRow({
   onSaveContact,
   shownTranslations,
   onVoiceTranslate,
+  onJumpToMessage,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -292,6 +296,19 @@ const MessageRow = memo(function MessageRow({
             <div className="forwarded-tag">
               <span aria-hidden="true">↪</span> 已转发
             </div>
+          )}
+          {m.replyTo && (
+            <button
+              type="button"
+              className="bubble-quote"
+              onClick={() => onJumpToMessage(m.replyTo!.waMessageId)}
+              title="点击跳转到被引用的消息"
+            >
+              <span className="bubble-quote-author">
+                {m.replyTo.direction === 'out' ? '你' : (m.replyTo.senderName || '对方')}
+              </span>
+              <span className="bubble-quote-text">{m.replyTo.text || '消息已删除'}</span>
+            </button>
           )}
           {m.type !== 'text' && MEDIA_TYPES.has(m.type) && m.waMessageId && (
             <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
@@ -427,6 +444,7 @@ function MessageListImpl({
   onVoiceTranslate,
   unreadAnchorId,
   highlightId,
+  onJumpToMessage,
 }: Props) {
   return (
     <>
@@ -477,6 +495,7 @@ function MessageListImpl({
             onSaveContact={onSaveContact}
             shownTranslations={shownTranslations}
             onVoiceTranslate={onVoiceTranslate}
+            onJumpToMessage={onJumpToMessage}
             />
           </Fragment>
         );

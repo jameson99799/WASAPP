@@ -1885,6 +1885,19 @@ test('toggling mute flips the switch before the server answers', async (t) => {
   await page.waitForNetworkIdle();
 });
 
+test('a quoted reply renders its reference inside the bubble', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push({
+    ...message('chat-a', 'Our reply', 'reply-1'),
+    direction: 'out',
+    createdAt: 4000,
+    replyTo: { waMessageId: 'chat-a-message', text: 'History A', senderName: null, direction: 'in' },
+  });
+  await openChat(page, 'A');
+  await page.waitForSelector('.bubble-quote');
+  assert.match(await page.$eval('.bubble-quote', (el) => el.textContent), /History A/);
+});
+
 test('a reload paints the cached inbox before the live list arrives', async (t) => {
   const page = await pageFor(t);
   await page.waitForFunction(() => document.querySelectorAll('.conv').length >= 2);

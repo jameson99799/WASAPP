@@ -4,7 +4,7 @@ import { transcribeAudio, translateText } from './translation.js';
 import { broadcast, setConversationAccountResolver } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
-import { parseMessageContent } from './message-content.js';
+import { parseMessageContent, parseQuotedMessage } from './message-content.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 export function getSetting(key, fallback = '') {
@@ -804,9 +804,33 @@ export function messageDto(row) {
         starred: Boolean(row.starred),
         pinned: Boolean(row.pinned),
         forwarded: Boolean(row.forwarded),
+        replyTo: replyPreview(row),
         status: row.status,
         createdAt: row.created_at,
     };
+}
+/** The message a row quotes, resolved locally when possible. */
+function replyPreview(row) {
+    const waId = row.reply_to_wa_id;
+    if (!waId)
+        return null;
+    let text = String(row.reply_to_text ?? '');
+    let senderName = null;
+    let direction = null;
+    try {
+        const quoted = getDb()
+            .prepare('SELECT text, translation, sender_name, direction FROM messages WHERE conversation_id = ? AND wa_message_id = ? ORDER BY created_at DESC LIMIT 1')
+            .get(row.conversation_id, waId);
+        if (quoted) {
+            text = String(quoted.translation || quoted.text || text);
+            senderName = quoted.sender_name ?? null;
+            direction = quoted.direction ?? null;
+        }
+    }
+    catch {
+        /* the stored reference is enough for a preview */
+    }
+    return { waMessageId: waId, text: text.slice(0, 200), senderName, direction };
 }
 export function listMessages(conversationId, limit = 2000) {
     const db = getDb();
@@ -817,7 +841,7 @@ export function listMessages(conversationId, limit = 2000) {
         .prepare(`SELECT * FROM (SELECT id, conversation_id, wa_message_id, direction, type, text,
         translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json,
         reaction, filename, mimetype, transcript, transcript_translation, starred, pinned,
-        forwarded, status, created_at
+        forwarded, reply_to_wa_id, reply_to_text, status, created_at
         FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC`)
         .all(conversationId, safeLimit);
     const conv = db.prepare('SELECT account_id, is_group FROM conversations WHERE id = ?').get(conversationId);
@@ -1099,7 +1123,7 @@ export function ingest(accountId, event, opts = {}) {
     // Inbound rows are not ack-tracked: "delivered" is an outbound receipt state
     // and made the chat paint a delivery tick under the customer's own message.
     const initialStatus = direction === 'out' ? 'sent' : 'received';
-    db.prepare('INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype, forwarded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, conv.id, accountId, event.waMessageId ?? null, chatId, direction, eventType, event.text, null, null, event.senderName ?? null, event.senderId ?? null, event.senderPhone ?? null, event.mentions && event.mentions.length > 0 ? JSON.stringify(event.mentions) : null, initialStatus, at, null, event.filename ?? null, event.mimetype ?? null, event.forwarded ? 1 : 0);
+    db.prepare('INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype, forwarded, reply_to_wa_id, reply_to_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, conv.id, accountId, event.waMessageId ?? null, chatId, direction, eventType, event.text, null, null, event.senderName ?? null, event.senderId ?? null, event.senderPhone ?? null, event.mentions && event.mentions.length > 0 ? JSON.stringify(event.mentions) : null, initialStatus, at, null, event.filename ?? null, event.mimetype ?? null, event.forwarded ? 1 : 0, event.replyToWaId ?? null, event.replyToText ?? null);
     if (direction === 'in') {
         db.prepare('UPDATE conversations SET unread = unread + 1, last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
     }
@@ -1133,6 +1157,7 @@ export function ingest(accountId, event, opts = {}) {
             conversationId: conv.id,
             accountId: conv.account_id,
             contactName: conversationSnapshot?.contact?.name ?? null,
+            muted: Boolean(conversationSnapshot?.muted),
             message: messageDto(row),
         });
         broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
@@ -1187,6 +1212,7 @@ function toMillis(value) {
     return n < 1e12 ? n * 1000 : n;
 }
 function storedMessageEvent(m, waChatId, isGroup) {
+    const quoted = parseQuotedMessage(m);
     return {
         ...parseMessageContent(m), waChatId, isGroup,
         fromMe: Boolean(m?.fromMe ?? m?.direction === 'outgoing'),
@@ -1198,6 +1224,8 @@ function storedMessageEvent(m, waChatId, isGroup) {
         mentions: Array.isArray(m?.mentionedIds) ? m.mentionedIds.map(String) : undefined,
         revoked: Boolean(m?.revoked ?? m?.isRevoked),
         forwarded: Boolean(m?.isForwarded ?? Number(m?.forwardingScore ?? 0) > 0),
+        replyToWaId: quoted?.waMessageId,
+        replyToText: quoted?.text,
     };
 }
 function messageTimeMs(m) {
@@ -1854,6 +1882,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         conversationId: conv.id,
         accountId: conv.account_id,
         contactName: conversationSnapshot?.contact?.name ?? null,
+        muted: Boolean(conversationSnapshot?.muted),
         clientRef: file.clientId ?? null,
         message: messageDto(row),
     });
@@ -5142,7 +5171,23 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
     // that webhook may land before this INSERT. Inserting blind then hit
     // UNIQUE(account_id, wa_message_id) and answered 500 for a message that had
     // already gone out — which made the operator hit "send" again.
-    db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)').run(id, conv.id, accountId, sent.id ?? null, 'out', 'text', sentText, original, translatedLang, 'sent', at);
+    // Remember which message this one quotes so the workspace renders the same
+    // quote block WhatsApp Web shows (the row may not be the echo row, so the
+    // preview text is stored alongside the id).
+    const quotedWaId = String(opts.replyToWaId ?? '').trim();
+    let quotedText = '';
+    if (quotedWaId) {
+        try {
+            const quoted = db
+                .prepare('SELECT text, translation FROM messages WHERE conversation_id = ? AND wa_message_id = ? ORDER BY created_at DESC LIMIT 1')
+                .get(conv.id, quotedWaId);
+            quotedText = String(quoted?.translation || quoted?.text || '').slice(0, 200);
+        }
+        catch {
+            /* preview is best effort */
+        }
+    }
+    db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw, reply_to_wa_id, reply_to_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)').run(id, conv.id, accountId, sent.id ?? null, 'out', 'text', sentText, original, translatedLang, 'sent', at, quotedWaId || null, quotedText || null);
     const stored = sent.id ? findMessageRow(accountId, sent.id) : undefined;
     const row = (stored
         ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
@@ -5155,6 +5200,7 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
         conversationId: conv.id,
         accountId: conv.account_id,
         contactName: conversationSnapshot?.contact?.name ?? null,
+        muted: Boolean(conversationSnapshot?.muted),
         clientRef: opts.clientId ?? null,
         message: messageDto(finalRow),
     });

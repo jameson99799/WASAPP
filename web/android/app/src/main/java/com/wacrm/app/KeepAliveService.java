@@ -24,6 +24,7 @@ import java.net.URLEncoder;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 
 import okhttp3.OkHttpClient;
@@ -163,8 +164,19 @@ public class KeepAliveService extends Service {
     private void handleFrame(String raw) {
         try {
             JSONObject evt = new JSONObject(raw);
-            if (!"message.new".equals(evt.optString("type"))) return;
+            String type = evt.optString("type", "");
+            // Keep the mute list in sync with the server: muting on the PC (or
+            // any other device) must silence this phone's native notification
+            // even while the WebView is suspended.
+            if ("conversation.updated".equals(type)) {
+                syncMute(evt.optJSONObject("conversation"));
+                return;
+            }
+            if (!"message.new".equals(type)) return;
             if (webAlive) return;
+            // The frame itself carries the mute state, so a stale local list
+            // cannot produce a notification for a muted chat.
+            if (evt.optBoolean("muted", false)) return;
             String conversationId = evt.optString("conversationId", "");
             if (isMuted(conversationId)) return;
             JSONObject message = evt.optJSONObject("message");
@@ -205,6 +217,25 @@ public class KeepAliveService extends Service {
             if (conversationId.equals(id.trim())) return true;
         }
         return false;
+    }
+
+    /** Applies one conversation's mute flag from a realtime frame. */
+    private void syncMute(JSONObject conversation) {
+        if (conversation == null) return;
+        String id = conversation.optString("id", "");
+        if (id.isEmpty()) return;
+        boolean muted = conversation.optBoolean("muted", false);
+        SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = prefs.getString(KEY_MUTED, "");
+        LinkedHashSet<String> ids = new LinkedHashSet<>();
+        if (raw != null && !raw.isEmpty()) {
+            for (String part : raw.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) ids.add(trimmed);
+            }
+        }
+        boolean changed = muted ? ids.add(id) : ids.remove(id);
+        if (changed) prefs.edit().putString(KEY_MUTED, String.join(",", ids)).apply();
     }
 
     /** 只接受 JSON 字符串：JSON null / 数字 / 对象一律视为缺失。 */

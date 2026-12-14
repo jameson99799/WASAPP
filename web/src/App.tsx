@@ -888,9 +888,20 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
             });
           }
-          if (evt.type === 'message.new' && (document.hidden || !document.hasFocus()) && msg.direction !== 'out') {
+          if (evt.type === 'message.new' && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
-            if (conv?.muted) {
+            // The frame carries the mute state, so a conversation muted from
+            // another device is respected even before the list refresh lands.
+            const muted = Boolean((evt as any).muted ?? conv?.muted);
+            if (muted) {
+              debouncedRefreshList();
+              return;
+            }
+            const msgAccount = String(evt.accountId ?? conv?.accountId ?? '');
+            // A message on another account is invisible in the current
+            // workspace, so notify even when the window is focused.
+            const otherAccount = Boolean(msgAccount) && msgAccount !== accountRef.current;
+            if (!document.hidden && document.hasFocus() && !otherAccount) {
               debouncedRefreshList();
               return;
             }

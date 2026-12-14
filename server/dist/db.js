@@ -274,6 +274,9 @@ function migrate(db) {
     add('messages', 'mentions_json', 'TEXT');
     add('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
     add('messages', 'forwarded', 'INTEGER NOT NULL DEFAULT 0');
+    // v0.9.72: quoted replies (WhatsApp "reply to"), both inbound and outbound.
+    add('messages', 'reply_to_wa_id', 'TEXT');
+    add('messages', 'reply_to_text', 'TEXT');
     // v0.9.23: 群发明细补记实际随机的间隔秒数
     add('bulk_record_items', 'wait', 'INTEGER NOT NULL DEFAULT 0');
     // v0.9.27: 话术双语文案（对齐 WhatsApp 插件：英文发送 + 中文对照显示）
