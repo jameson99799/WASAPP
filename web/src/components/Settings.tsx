@@ -878,6 +878,11 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
       const lines: [string, string][] = [
         ['数据库状态', `${statusLabel(d.account.status)}（${d.account.status}）`],
         ['网关实时状态', gw ? (gw.reachable ? String(gw.liveStatus ?? '（会话存在，无状态字段）') : `不可达：${gw.error || gw.httpStatus}`) : '尚未创建会话'],
+        ['网关手机号', gw?.phone ? String(gw.phone) : '未绑定（或网关未返回）'],
+        ['引擎已加载', gw?.engineLoaded === null || gw?.engineLoaded === undefined ? '—' : (gw.engineLoaded ? '是' : '否')],
+        ['最近活跃', gw?.lastActive ? new Date(gw.lastActive).toLocaleString() : '—'],
+        ['网关错误', gw?.lastError ? String(gw.lastError) : '无'],
+        ['WhatsApp 限制', gw?.restriction ? `${gw.restriction.kind ?? ''} ${gw.restriction.code ?? ''}`.trim() : '无'],
         ['会话 ID', d.account.sessionId || '未创建'],
         ['网关地址', d.account.baseUrl || '未填写'],
         ['API Key', d.account.apiKeyPresent ? '已配置' : '缺失'],

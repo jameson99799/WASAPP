@@ -377,6 +377,9 @@ export function healStaleAccountStatuses(rows: { id: string; provider: string }[
 const recoveryAt = new Map<string, number>();
 const RECOVERY_INTERVAL_MS = 120_000;
 const ONLINE_STATES = new Set(['connected', 'ready', 'authenticated', 'online', 'open']);
+// A session that is already coming up must be left alone: starting it again
+// resets the engine and the account never finishes connecting.
+const CONNECTING_STATES = new Set(['initializing', 'authenticating']);
 
 export async function recoverOfflineAccount(id: string): Promise<void> {
   const row = accountRow(id);
@@ -391,6 +394,12 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
   const status = String(live.session?.status ?? '').trim().toLowerCase();
   if (!status) return;
   if (ONLINE_STATES.has(status)) {
+    updateAccountConfig(id, {}, status, startedAt);
+    return;
+  }
+  if (CONNECTING_STATES.has(status)) {
+    // The engine is starting on its own; record it and let the next tick see
+    // the result instead of restarting it.
     updateAccountConfig(id, {}, status, startedAt);
     return;
   }
@@ -419,19 +428,24 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
   } catch {
     /* the follow-up probe reports the real state */
   }
-  // Give the engine a few seconds to come up instead of showing "connecting"
-  // until the next minute tick.
+  // Give the engine enough time to come up (Baileys start can take ~20-30 s)
+  // instead of showing "connecting" until the next tick.
   let afterStatus = '';
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
     const after = await inspectSession(pa, sessionId);
     afterStatus = String(after.session?.status ?? '').trim().toLowerCase();
-    if (!after.ok || ONLINE_STATES.has(afterStatus)) break;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    if (!after.ok) break;
+    if (ONLINE_STATES.has(afterStatus)) {
+      // Publish the moment it is ready instead of waiting for the loop to end.
+      updateAccountConfig(id, {}, afterStatus, Date.now());
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000));
   }
   if (afterStatus) updateAccountConfig(id, {}, afterStatus, Date.now());
 }
 
-export function startAccountStatusMonitor(intervalMs = 60_000): void {
+export function startAccountStatusMonitor(intervalMs = 20_000): void {
   const tick = () => {
     try {
       const rows = getDb()
@@ -518,6 +532,11 @@ export async function accountDiagnostics(id: string) {
       httpStatus: live.status,
       liveStatus: live.session?.status ?? null,
       error: live.error ?? '',
+      phone: live.session?.phone ?? null,
+      engineLoaded: typeof live.session?.engineLoaded === 'boolean' ? live.session.engineLoaded : null,
+      lastActive: live.session?.lastActive ?? null,
+      lastError: live.session?.lastError ?? null,
+      restriction: live.session?.restriction ?? null,
     };
     try {
       const hooks = await listSessionWebhooks(pa, sessionId);

@@ -225,6 +225,17 @@ test('an offline session with a linked phone is restarted automatically', async 
   assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'initializing');
 });
 
+test('a session that is already initializing is not restarted', async () => {
+  const account = openwaAccount('initializing', 'sess-init');
+  const state = sessions.get('sess-init');
+  state.status = 'initializing';
+  state.phone = '15550001234';
+  service.updateAccountConfig(account.id, {}, 'ready', Date.now() - 1000);
+  await service.recoverOfflineAccount(account.id);
+  assert.equal(state.hits.filter((hit) => hit.action === 'start-count').length, 0, 'a starting engine must be left alone');
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'initializing');
+});
+
 test('a session that was never linked is left for the operator to scan', async () => {
   const account = openwaAccount('needs-scan', 'sess-scan');
   const state = sessions.get('sess-scan');
