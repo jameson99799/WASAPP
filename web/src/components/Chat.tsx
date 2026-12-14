@@ -1380,7 +1380,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       prev && prev.message.id === message.id ? { ...prev, loading: true, error: '' } : prev,
     );
     try {
-      const blob = await fetchMediaBlob(message.id);
+      // A click may need the gateway store / CDN recovery; allow two minutes
+      // so a slow document is not reported as missing after 45 s.
+      const blob = await fetchMediaBlob(message.id, { timeoutMs: 120_000 });
       const type = /^(audio|image|video)\//i.test(blob.type) ? blob.type : fallbackType;
       setMediaView((prev) =>
         prev && prev.message.id === message.id

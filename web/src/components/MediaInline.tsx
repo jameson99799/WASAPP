@@ -142,7 +142,10 @@ function extOf(name: string | null | undefined): string {
   return match ? match[1].toLowerCase() : '';
 }
 
-export async function fetchMediaBlob(messageId: string, options: { signal?: AbortSignal } = {}): Promise<MediaBlob> {
+export async function fetchMediaBlob(
+  messageId: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<MediaBlob> {
   options.signal?.throwIfAborted();
   const cached = cache.get(messageId);
   if (cached) return cached as { url: string; type: string; blob: Blob };
@@ -165,7 +168,9 @@ export async function fetchMediaBlob(messageId: string, options: { signal?: Abor
       const res = await fetch(`${apiBase}/api/messages/${messageId}/media`, {
         headers: { Authorization: `Bearer ${token}` },
         // The timeout covers the response body as well as its headers.
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]),
+        // An explicit click may wait for a CDN recovery (30 s + queue); the
+        // automatic thumbnail load keeps the short timeout.
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(options.timeoutMs ?? 45_000)]),
       });
       if (!res.ok) {
         let detail = '媒体不可用';
