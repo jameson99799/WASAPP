@@ -36,6 +36,31 @@ async function refreshKeepAliveRunning(): Promise<void> {
   }
 }
 
+/** Chronological order; unsent (pending) bubbles always stay at the bottom.
+ *  Client and server clocks are not guaranteed to agree, but an unsent message
+ *  was composed last, so it must never jump above a confirmed one. */
+function sortMessages(list: Message[]): Message[] {
+  return list.sort((a, b) => {
+    const ap = a.status === 'pending' ? 1 : 0;
+    const bp = b.status === 'pending' ? 1 : 0;
+    if (ap !== bp) return ap - bp;
+    return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+  });
+}
+
+/** Adds one confirmed message at its chronological position (pending stay last). */
+function insertMessageSorted(list: Message[], message: Message): Message[] {
+  if (list.some((m) => m.id === message.id)) {
+    return list.map((m) => (m.id === message.id ? message : m));
+  }
+  if (message.status === 'pending') return [...list, message];
+  let index = list.findIndex((m) => m.status === 'pending' || m.createdAt > message.createdAt);
+  if (index < 0) index = list.length;
+  const next = list.slice();
+  next.splice(index, 0, message);
+  return next;
+}
+
 function sameConversation(a: Conversation, b: Conversation): boolean {
   if (a.id === b.id) return true;
   if (a.accountId !== b.accountId || a.isGroup !== b.isGroup) return false;
@@ -519,7 +544,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
       }
       for (const id of baseline.keys()) if (!currentIds.has(id)) fresh.delete(id);
-      return Array.from(fresh.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      return sortMessages(Array.from(fresh.values()));
     });
     if (activeRef.current?.id === id) setMessageLoad({ id, loading: false, error: '' });
   }
@@ -610,10 +635,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             }
           }
           if (!changed) return prev;
-          const merged = Array.from(map.values()).sort(
-            (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
-          );
-          return merged;
+          return sortMessages(Array.from(map.values()));
         });
         setMessageLoad({ id: activeConv.id, loading: false, error: '' });
       } catch {
@@ -795,7 +817,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
                   return next;
                 }
               }
-              return prev.some((m) => m.id === msg.id) ? prev : [...prev, scopedMessage];
+              return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
             });
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
@@ -1016,14 +1038,26 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     updateConversationMessages(message.conversationId, (prev) => prev.map((m) => (m.id === message.id ? message : m)));
   }
 
-  /** Optimistic send reconciliation: swap the pending bubble for the server row. */
+  /**
+   * Optimistic send reconciliation: swap the pending bubble for the server row
+   * IN PLACE. Removing the temp and appending the confirmed row put it after
+   * every message sent later while it was still in flight (A,B,C then D looked
+   * like A,B,D,C until the next refresh sorted the list again).
+   */
   function onReplaceMessage(tempId: string, message: Message) {
     updateConversationMessages(message.conversationId, (prev) => {
-      const withoutTemp = prev.filter((m) => m.id !== tempId);
-      const next = withoutTemp.some((m) => m.id === message.id)
-        ? withoutTemp.map((m) => (m.id === message.id ? message : m))
-        : [...withoutTemp, message];
-      return next;
+      const index = prev.findIndex((m) => m.id === tempId);
+      if (index >= 0) {
+        const next = prev.slice();
+        next[index] = message;
+        const duplicate = next.findIndex((m, i) => m.id === message.id && i !== index);
+        if (duplicate >= 0) next.splice(duplicate, 1);
+        return next;
+      }
+      if (prev.some((m) => m.id === message.id)) {
+        return prev.map((m) => (m.id === message.id ? message : m));
+      }
+      return insertMessageSorted(prev, message);
     });
   }
 

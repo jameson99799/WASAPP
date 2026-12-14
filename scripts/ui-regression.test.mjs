@@ -272,9 +272,12 @@ const server = createServer(async (req, res) => {
       } else if (req.method === 'POST') {
         state.holdSend.started.resolve();
         await state.holdSend.release.promise;
+        const perText = state.holdSend.holds?.[input.text];
+        if (perText) await perText.promise;
         if (state.holdSend.fail) { status = 502; result = { error: 'Fixture send failed' }; }
         else {
-          result = { ...message(id, input.text, 'sent-a'), direction: 'out' };
+          const sendId = state.uniqueSendIds ? `sent-${(state.sendSeq = (state.sendSeq ?? 0) + 1)}` : 'sent-a';
+          result = { ...message(id, input.text, sendId), direction: 'out' };
           state.messages[id].push(result);
         }
       } else {
@@ -1794,6 +1797,41 @@ test('a steady stream of conversation updates is rate-limited to very few list f
   }
   await new Promise((resolve) => setTimeout(resolve, 800));
   assert.ok(listFetches <= 4, `expected at most 4 list fetches, saw ${listFetches}`);
+});
+
+test('a confirmed send never jumps above a later pending one (A,B,C,D order)', async (t) => {
+  const page = await pageFor(t);
+  scenario.uniqueSendIds = true;
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false };
+  scenario.holdSend.release.resolve();
+  await openChat(page, 'A');
+  for (const text of ['Order A', 'Order B']) {
+    await page.type('.composer textarea', text);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction((value) => document.querySelector('.messages')?.textContent.includes(value), {}, text);
+  }
+  // C and D are both in flight; C answers first while D is still pending.
+  const cGate = deferred();
+  const dGate = deferred();
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false, holds: { 'Order C': cGate, 'Order D': dGate } };
+  scenario.holdSend.release.resolve();
+  t.after(() => { cGate.resolve(); dGate.resolve(); });
+  for (const text of ['Order C', 'Order D']) {
+    await page.type('.composer textarea', text);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction((value) => document.querySelector('.messages')?.textContent.includes(value), {}, text);
+  }
+  const cResponse = page.waitForResponse((r) => r.url().endsWith('/messages') && r.request().method() === 'POST' && String(r.request().postData() ?? '').includes('Order C'));
+  cGate.resolve();
+  await cResponse;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const readOrder = () => page.evaluate(() => [...document.querySelectorAll('.messages [data-mid]')]
+    .map((el) => ['Order A', 'Order B', 'Order C', 'Order D'].find((text) => el.textContent.includes(text)))
+    .filter(Boolean));
+  assert.deepEqual(await readOrder(), ['Order A', 'Order B', 'Order C', 'Order D']);
+  dGate.resolve();
+  await page.waitForNetworkIdle();
+  assert.deepEqual(await readOrder(), ['Order A', 'Order B', 'Order C', 'Order D']);
 });
 
 test('a reload paints the cached inbox before the live list arrives', async (t) => {
