@@ -1796,6 +1796,40 @@ test('a steady stream of conversation updates is rate-limited to very few list f
   assert.ok(listFetches <= 4, `expected at most 4 list fetches, saw ${listFetches}`);
 });
 
+test('a reload paints the cached inbox before the live list arrives', async (t) => {
+  const page = await pageFor(t);
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length >= 2);
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdList = hold;
+  t.after(() => hold.release.resolve());
+  const reload = page.reload({ waitUntil: 'domcontentloaded' });
+  await hold.started.promise;
+  // The server has not answered yet; the snapshot must have painted the inbox.
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length >= 2, { timeout: 5000 });
+  const names = await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent));
+  assert.ok(names.includes('Customer A'), JSON.stringify(names));
+  hold.release.resolve();
+  scenario.holdList = null;
+  await reload;
+});
+
+test('a reload shows the cached chat tail while the message page is loading', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  // The message snapshot is written 1.2s after the open refresh.
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  const read = { started: deferred(), release: deferred(), messages: [] };
+  scenario.messageReads = [read];
+  t.after(() => read.release.resolve());
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.conv');
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await read.started.promise;
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'), { timeout: 5000 });
+  read.release.resolve();
+  scenario.messageReads = [];
+});
+
 test('muted conversations never raise notifications', async (t) => {
   const page = await pageFor(t, { muteChatA: true, forceHidden: true });
   await page.waitForFunction(() => document.querySelector('.conv.muted-chat'), 'muted chip style applied');

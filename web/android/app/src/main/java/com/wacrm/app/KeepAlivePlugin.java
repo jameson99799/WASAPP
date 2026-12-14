@@ -74,6 +74,15 @@ public class KeepAlivePlugin extends Plugin {
         call.resolve(result);
     }
 
+    /** Whether the foreground service is alive; the WebView defers background
+     *  notifications to it (avoiding duplicates). */
+    @PluginMethod
+    public void isRunning(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("running", KeepAliveService.running);
+        call.resolve(result);
+    }
+
     /** MainActivity 把通知点击携带的会话 id 交给 WebView 取用。 */
     public static void captureOpen(String conversationId) {
         if (conversationId != null && !conversationId.isEmpty()) pendingOpen = conversationId;

@@ -23,6 +23,22 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onStart() {
+        super.onStart();
+        // Foreground: the WebView owns the live socket and the notifications.
+        KeepAliveService.setWebAlive(true);
+    }
+
+    @Override
+    public void onStop() {
+        // Backgrounded (not necessarily killed): the WebView's socket may be
+        // suspended by the system, so the foreground service takes over. It
+        // reconnects its own WebSocket and raises native notifications.
+        KeepAliveService.setWebAlive(false);
+        super.onStop();
+    }
+
+    @Override
     public void onDestroy() {
         // WebView 没了：划掉后台或系统回收活动页，服务接管并重连自己的 WebSocket。
         KeepAliveService.setWebAlive(false);

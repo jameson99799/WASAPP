@@ -14,10 +14,27 @@ import { Features } from './components/Features';
 import { Contacts } from './components/Contacts';
 import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
+import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
 import { humanizeMessageText } from './messageText';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
+
+/** The Android foreground service owns notifications while the app is hidden. */
+let keepAliveRunning = false;
+
+async function refreshKeepAliveRunning(): Promise<void> {
+  try {
+    const { Capacitor } = await import('@capacitor/core');
+    if (!Capacitor.isNativePlatform()) { keepAliveRunning = false; return; }
+    const plugin = (Capacitor as any).Plugins?.KeepAlive;
+    if (!plugin?.isRunning) { keepAliveRunning = false; return; }
+    const result = await plugin.isRunning();
+    keepAliveRunning = Boolean(result?.running);
+  } catch {
+    keepAliveRunning = false;
+  }
+}
 
 function sameConversation(a: Conversation, b: Conversation): boolean {
   if (a.id === b.id) return true;
@@ -65,8 +82,14 @@ const DEFAULT_SETTINGS: SettingsInfo = {
 
 export default function App() {
   const [token, setTokenState] = useState<string>(getToken());
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [conversations, setConversations] = useState<Conversation[]>([]);
+  // Paint the last known inbox immediately (stale-while-revalidate): on a
+  // slow mobile link the live payload can take several seconds.
+  const bootSnapshot = useMemo(
+    () => loadWorkspaceSnapshot(localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? ''),
+    [],
+  );
+  const [accounts, setAccounts] = useState<Account[]>(bootSnapshot?.accounts ?? []);
+  const [conversations, setConversations] = useState<Conversation[]>(bootSnapshot?.conversations ?? []);
   const [activeAccount, setActiveAccount] = useState(() => localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '');
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -228,6 +251,8 @@ export default function App() {
   const workspaceRefreshRef = useRef(0);
   const deletedConversationIds = useRef(new Set<string>());
   const listRefreshTimer = useRef<number | null>(null);
+  const messageSnapshotTimer = useRef<number | null>(null);
+  const listSnapshotAt = useRef(0);
   const accountRef = useRef('');
   const accountsRef = useRef<Account[]>([]);
   const toastTimer = useRef<number | null>(null);
@@ -329,15 +354,31 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   return true;
 }
 
+  const listFetchRef = useRef<{ filter: string; promise: Promise<Conversation[]> } | null>(null);
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
-    const requestId = ++listRequestRef.current;
-    const tokenAtStart = getToken();
     // Never request the whole database: an empty filter would merge accounts.
     if (!filter) {
-      if (requestId === listRequestRef.current) setConversations([]);
+      listRequestRef.current++;
+      setConversations([]);
       return [];
     }
+    // Boot fires this twice (workspace refresh + the account effect) and a sync
+    // burst can queue more. Join the request already on the wire instead of
+    // downloading the same list again on a slow link.
+    const inflight = listFetchRef.current;
+    if (inflight && inflight.filter === filter) return inflight.promise;
+    const promise = loadConversationList(filter);
+    listFetchRef.current = { filter, promise };
+    void promise.finally(() => {
+      if (listFetchRef.current?.promise === promise) listFetchRef.current = null;
+    }).catch(() => {});
+    return promise;
+  }, []);
+
+  const loadConversationList = useCallback(async (filter: string): Promise<Conversation[]> => {
+    const requestId = ++listRequestRef.current;
+    const tokenAtStart = getToken();
     const list = await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(filter)}`);
     // Discard stale responses: with WS events, polling and manual refreshes all
     // calling in, an older response must never overwrite a newer list.
@@ -345,7 +386,14 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     const nextList = list.filter((c) => !deletedConversationIds.current.has(c.id));
     // A sync storm fires this several times a second; a payload that changes
     // nothing must not re-render every row (hundreds on a busy account).
+    const changed = !sameConversationList(conversationsRef.current, nextList);
     setConversations((prev) => (sameConversationList(prev, nextList) ? prev : nextList));
+    // Persisting the boot snapshot is a synchronous localStorage write; only do
+    // it when something actually changed (or every 10s for timestamp freshness).
+    if (changed || Date.now() - listSnapshotAt.current > 10_000) {
+      listSnapshotAt.current = Date.now();
+      saveWorkspaceSnapshot(filter, accountsRef.current, nextList);
+    }
     const current = activeRef.current;
     if (current) {
       const exact = list.find((c) => c.id === current.id);
@@ -518,6 +566,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (current() && requestId === listRequestRef.current && next === accountRef.current) {
       const nextConvs = convs.filter((c) => !deletedConversationIds.current.has(c.id));
       setConversations((prev) => (sameConversationList(prev, nextConvs) ? prev : nextConvs));
+      listSnapshotAt.current = Date.now();
+      saveWorkspaceSnapshot(next, accountsRef.current, nextConvs);
     }
     const results = await extras;
     if (current()) {
@@ -584,6 +634,13 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   useEffect(() => {
     accountsRef.current = accounts;
   }, [accounts]);
+
+  useEffect(() => {
+    const onVisibility = () => void refreshKeepAliveRunning();
+    document.addEventListener('visibilitychange', onVisibility);
+    void refreshKeepAliveRunning();
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
 
   useEffect(() => {
     const onUnauthorized = () => {
@@ -873,7 +930,16 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     activeRef.current = conv;
     setActiveConv(conv);
     setTab('chats');
-    const cached = messagesCache.current.get(conv.id);
+    let cached = messagesCache.current.get(conv.id);
+    if (!cached) {
+      // A restart empties the in-memory cache; the persisted tail of the last
+      // opened chats makes the chat visible while the refresh is in flight.
+      const saved = loadMessageSnapshot(conv.id);
+      if (saved && saved.messages.length > 0) {
+        cached = saved.messages;
+        messagesCache.current.set(conv.id, cached);
+      }
+    }
     messagesRef.current = cached ?? [];
     setMessages(cached ?? []);
     setMessageLoad({ id: conv.id, loading: true, error: '' });
@@ -929,7 +995,16 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (visible) {
       messagesRef.current = next;
       setMessages(next);
+      scheduleMessageSnapshot(id, next);
     }
+  }
+
+  function scheduleMessageSnapshot(id: string, list: Message[]) {
+    if (messageSnapshotTimer.current) window.clearTimeout(messageSnapshotTimer.current);
+    messageSnapshotTimer.current = window.setTimeout(() => {
+      messageSnapshotTimer.current = null;
+      saveMessageSnapshot(id, list);
+    }, 1200);
   }
 
   function onSent(message: Message) {
@@ -1027,6 +1102,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   }
 
   function notify(title: string, body: string, opts?: { seed?: string; conversationId?: string }) {
+    // With the foreground service alive, the native side raises the background
+    // notification from the same WS frame. Posting here too would duplicate it.
+    if (keepAliveRunning && document.hidden && opts?.conversationId) return;
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification(title, { body, icon: '/icon.svg' });
@@ -1101,6 +1179,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       if (!plugin) return;
       // 把服务器地址和令牌交给原生：进程被杀、服务被系统重建、手机重启后都要用它重连。
       if (on) await plugin.start({ serverUrl: getApiBase(), token: getToken() }).catch(() => {});
+      if (on) await refreshKeepAliveRunning();
       else await plugin.stop().catch(() => {});
     } catch {
       /* ignore */
@@ -1135,6 +1214,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     setSearchResults([]);
     messagesCache.current.clear();
     clearMediaCache();
+    clearSnapshots();
     setSettingsOpen(false);
     setTab('chats');
   }

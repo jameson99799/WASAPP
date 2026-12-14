@@ -64,6 +64,23 @@ app.addHook('onSend', async (request, reply, payload) => {
     reply.header('content-length', gz.length);
     return gz;
 });
+// 慢请求日志：线上"某一步很慢"的排查从这一行开始（journalctl -u wasapp-api | grep slow）。
+// 只记 API 路径和耗时，不含查询串/正文，避免泄露访问密钥或会话内容。
+app.addHook('onResponse', async (request, reply) => {
+    try {
+        const url = String(request.raw.url ?? '');
+        if (!url.startsWith('/api/'))
+            return;
+        const elapsed = Number(reply.elapsedTime ?? 0);
+        if (elapsed < 1500)
+            return;
+        const path = url.split('?')[0];
+        app.log.warn(`[slow] ${request.method} ${path} ${Math.round(elapsed)}ms status=${reply.statusCode}`);
+    }
+    catch {
+        /* logging must never break a response */
+    }
+});
 await app.register(websocket);
 await app.register(multipart, {
     limits: { fileSize: 26 * 1024 * 1024, files: 40 },

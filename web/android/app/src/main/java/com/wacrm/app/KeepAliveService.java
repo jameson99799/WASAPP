@@ -51,6 +51,8 @@ public class KeepAliveService extends Service {
 
     /** WebView 是否活着（MainActivity 生命周期维护）；活着时通知由 WebView 负责。 */
     private static volatile boolean webAlive = false;
+    /** 服务是否在运行：WebView 用它决定后台通知由谁发。 */
+    public static volatile boolean running = false;
     /** 当前运行的实例：静态 setWebAlive 要把变化传给运行中的服务。 */
     private static volatile KeepAliveService instance;
 
@@ -68,6 +70,7 @@ public class KeepAliveService extends Service {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        running = true;
         createChannels();
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -151,7 +154,9 @@ public class KeepAliveService extends Service {
 
     private void scheduleReconnect() {
         if (webAlive || handler == null) return;
-        backoffMs = backoffMs == 0 ? 2000 : Math.min(backoffMs * 2, 60_000);
+        // 15s cap instead of 60s: a network blip must not cost a minute of
+        // notifications. Backoff still protects the server from flapping.
+        backoffMs = backoffMs == 0 ? 2000 : Math.min(backoffMs * 2, 15_000);
         handler.postDelayed(this::connect, backoffMs);
     }
 
@@ -307,6 +312,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         instance = null;
+        running = false;
         if (handler != null) handler.getLooper().quitSafely();
         handler = null;
         closeCurrent();
