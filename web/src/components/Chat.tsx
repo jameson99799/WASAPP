@@ -934,11 +934,21 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   async function applyFlag(input: { muted?: boolean; archived?: boolean; unread?: boolean }) {
     setHeaderMenu(false);
+    // Optimistic: the switch must flip instantly, then the server confirms.
+    const previous = conversation;
+    const optimistic = {
+      ...conversation,
+      ...(input.muted !== undefined ? { muted: input.muted } : {}),
+      ...(input.archived !== undefined ? { archived: input.archived } : {}),
+      ...(input.unread !== undefined ? { unread: input.unread ? 1 : 0 } : {}),
+    } as typeof conversation;
+    await onConversationUpdated(optimistic);
+    onToast('ok', input.unread ? '已标为未读' : input.muted !== undefined ? (input.muted ? '已静音' : '已取消静音') : input.archived ? '已归档' : '已取消归档');
     try {
       const updated = await patch<Conversation>(`/conversations/${conversation.id}`, input);
       await onConversationUpdated(updated);
-      onToast('ok', input.unread ? '已标为未读' : input.muted !== undefined ? (input.muted ? '已静音' : '已取消静音') : input.archived ? '已归档' : '已取消归档');
     } catch (e: any) {
+      await onConversationUpdated(previous);
       onToast('err', e.message);
     }
   }

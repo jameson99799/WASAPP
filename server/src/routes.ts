@@ -2066,6 +2066,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const known = ['created', 'initializing', 'qr_ready', 'authenticating', 'ready', 'connected',
         'disconnected', 'action_required', 'failed', 'online', 'open', 'authenticated'];
       if (!known.includes(status)) return { ok: true, ignored: true };
+      // A transient `qr_ready` for an account that is currently online is the
+      // gateway restarting its engine, not a lost pairing. Verify against the
+      // gateway before downgrading the chip to "等待扫码".
+      const stored = String(accountRow(accountId)?.status ?? '').trim().toLowerCase();
+      const online = ['connected', 'ready', 'authenticated', 'online', 'open'].includes(stored);
+      if (status === 'qr_ready' && online) {
+        void refreshAccountStatus(accountId).catch(() => {});
+        return { ok: true, verified: true };
+      }
       // Goes through the same writer as probes/connect so a late probe cannot
       // undo this newer observation, and the transition is logged/broadcast.
       updateAccountConfig(accountId, {}, status, Date.now());
@@ -3305,7 +3314,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.70',
+    version: '0.9.71',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

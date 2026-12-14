@@ -410,13 +410,18 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
   const storedOnline = ONLINE_STATES.has(String(row.status ?? '').trim().toLowerCase());
   const wasLinked = Boolean(linkedPhone) || Boolean(live.session?.connectedAt) || storedOnline;
   if (!wasLinked) {
+    // Nothing to recover from: this account really waits for a scan.
     updateAccountConfig(id, {}, status, startedAt);
     return;
   }
+  // While a linked session sits at qr_ready the gateway usually still has the
+  // credentials; a start brings it back. Starting it too often is what made the
+  // chip flap between 在线/等待扫码, so retry at most every 15 minutes. Other
+  // offline states get a quicker 2-minute cadence.
+  const recoveryWindow = status === 'qr_ready' ? 15 * 60_000 : RECOVERY_INTERVAL_MS;
   const last = recoveryAt.get(id) ?? 0;
-  if (Date.now() - last < RECOVERY_INTERVAL_MS) {
-    // Still inside the backoff window: show "connecting" rather than a QR the
-    // operator does not actually need.
+  if (Date.now() - last < recoveryWindow) {
+    // Never paint "等待扫码" for a session that is linked: show "connecting".
     updateAccountConfig(id, {}, 'initializing', startedAt);
     return;
   }
@@ -442,6 +447,9 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
     }
     await new Promise((resolve) => setTimeout(resolve, 3000));
   }
+  // A linked session must never be displayed as "等待扫码"; if it did not come
+  // back it is a connection problem, not a pairing problem.
+  if (afterStatus === 'qr_ready') afterStatus = 'initializing';
   if (afterStatus) updateAccountConfig(id, {}, afterStatus, Date.now());
 }
 

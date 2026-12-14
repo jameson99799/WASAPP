@@ -73,7 +73,9 @@ function sameConversation(a: Conversation, b: Conversation): boolean {
 
 /** Persisted workspace account: every list and write action is scoped to it. */
 const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
-
+/** First paint window. Rendering 200 bubbles was slow on a phone; older
+ * messages load on scroll-up, so 80 keeps opening a chat near-instant. */
+const MESSAGE_PAGE_LIMIT = 80;
 /** Role of the current login: 'admin' sees everything, 'staff' is bound to one
  * WhatsApp account the admin assigned (server enforces; UI follows). */
 export type LoginRole = 'admin' | 'staff';
@@ -227,6 +229,27 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 电脑端桌面通知的点击直达（浏览器 Notification 的 onclick 派发该事件）。
+  useEffect(() => {
+    if (!token) return;
+    const onOpen = (event: Event) => {
+      const conversationId = String((event as CustomEvent).detail?.conversationId ?? '');
+      if (!conversationId) return;
+      void (async () => {
+        try {
+          const known = conversationsRef.current.find((c) => c.id === conversationId);
+          const conv = known ?? (await get<Conversation>(`/conversations/${conversationId}`));
+          await openConversation(conv);
+        } catch {
+          showToast('err', '会话不存在或已删除');
+        }
+      })();
+    };
+    window.addEventListener('wa-open-conversation', onOpen);
+    return () => window.removeEventListener('wa-open-conversation', onOpen);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
   // 原生保活服务通知（App 进程被杀后由系统重建的服务发出）的点击直达：
   // 冷启动与每次回到前台都取一次待打开的会话。
   useEffect(() => {
@@ -379,6 +402,21 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   return true;
 }
 
+  /** Applies a conversation DTO locally so toggles feel instant. */
+  function applyConversationUpdate(updated: Conversation) {
+    setConversations((prev) => {
+      const next = prev.map((c) => (c.id === updated.id ? updated : c));
+      return sameConversationList(prev, next) ? prev : next;
+    });
+    if (conversationsRef.current.some((c) => c.id === updated.id)) {
+      conversationsRef.current = conversationsRef.current.map((c) => (c.id === updated.id ? updated : c));
+    }
+    if (activeRef.current?.id === updated.id) {
+      activeRef.current = updated;
+      setActiveConv(updated);
+    }
+  }
+
   const listFetchRef = useRef<{ filter: string; promise: Promise<Conversation[]> } | null>(null);
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
@@ -498,7 +536,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (activeRef.current?.id === id) setMessageLoad({ id, loading: true, error: '' });
     let list: Message[];
     try {
-      list = await get<Message[]>(`/conversations/${id}/messages?limit=200`, { cache: 'no-store', signal: controller.signal });
+      list = await get<Message[]>(`/conversations/${id}/messages?limit=${MESSAGE_PAGE_LIMIT}`, { cache: 'no-store', signal: controller.signal });
       if (!Array.isArray(list)) throw new Error('消息数据无效，请重试');
     } catch (e: any) {
       if (messageRequests.current.get(id) === requests && request === requests.issued && request > requests.applied && activeRef.current?.id === id && getToken() === tokenAtStart) {
@@ -516,7 +554,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     updateConversationMessages(id, (current) => {
       const fresh = new Map(list.map((m) => [m.id, m]));
       const currentIds = new Set(current.map((m) => m.id));
-      const olderThanWindow = list.length >= 200 ? list[0].createdAt : -Infinity;
+      const olderThanWindow = list.length >= MESSAGE_PAGE_LIMIT ? list[0].createdAt : -Infinity;
       // A response is a snapshot taken before later WS edits, new messages or
       // optimistic sends. Preserve those changes when applying that snapshot.
       // A fetch snapshot may already contain the real row of a send whose
@@ -995,18 +1033,21 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     messagesRef.current = cached ?? [];
     setMessages(cached ?? []);
     setMessageLoad({ id: conv.id, loading: true, error: '' });
+    // The unread badge must clear the moment the chat opens, not after the
+    // message page downloads (that used to be several seconds on a phone link).
+    if (conv.unread > 0) {
+      applyConversationUpdate({ ...conv, unread: 0 });
+      void post(`/conversations/${conv.id}/read`).catch(() => {});
+    }
     try {
-      // 200 recent messages is the first paint window; older pages load on
-      // scroll-up ("load earlier"). 800 used to drag a megabyte-plus payload
-      // over mobile links and delayed the chat 10-20s.
+      // 80 recent messages is the first paint window; older pages load on
+      // scroll-up ("load earlier"). 200 bubbles were slow to render on a phone
+      // and the payload was not the bottleneck.
       await refreshConversationMessages(conv.id);
       if (requestId !== openRequestRef.current) return;
     } catch (e: any) {
       if (requestId === openRequestRef.current) showToast('err', e.message);
     }
-    if (requestId !== openRequestRef.current || tokenAtStart !== getToken()) return;
-    void post(`/conversations/${conv.id}/read`).catch(() => {});
-    if (conv.unread > 0) void refreshConversations().catch(() => {});
   }
 
   async function openSearchHit(hit: SearchHit) {
@@ -1171,7 +1212,16 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (keepAliveRunning && document.hidden && opts?.conversationId) return;
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        new Notification(title, { body, icon: '/icon.svg' });
+        const notification = new Notification(title, { body, icon: '/icon.svg' });
+        // Clicking the desktop toast must land on the conversation, like the
+        // native Android notification does.
+        notification.onclick = () => {
+          window.focus();
+          if (opts?.conversationId) {
+            window.dispatchEvent(new CustomEvent('wa-open-conversation', { detail: { conversationId: opts.conversationId } }));
+          }
+          notification.close();
+        };
       } else if (document.hidden) {
         showToast('ok', `${title}：${body}`);
       }
@@ -1493,8 +1543,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               onMessageUpdated={onMessageUpdated}
               onRefreshMessages={() => refreshActiveMessages(activeConv.id)}
               onConversationUpdated={async (updated) => {
-                if (activeRef.current?.id === updated.id) setActiveConv(updated);
-                await refreshConversations();
+                applyConversationUpdate(updated);
               }}
               onConversationDeleted={async () => {
                 discardConversation(activeConv.id);

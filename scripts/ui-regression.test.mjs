@@ -281,7 +281,7 @@ const server = createServer(async (req, res) => {
           state.messages[id].push(result);
         }
       } else {
-        if (state.messageReads?.length && url.searchParams.get('limit') === '200') {
+        if (state.messageReads?.length && url.searchParams.get('limit') === '80') {
           const read = state.messageReads.shift();
           read.started.resolve();
           await read.release.promise;
@@ -315,7 +315,7 @@ const server = createServer(async (req, res) => {
           res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
           return;
         }
-        if (state.holdMessages?.conversationId === id && url.searchParams.get('limit') === '200') {
+        if (state.holdMessages?.conversationId === id && url.searchParams.get('limit') === '80') {
           state.holdMessages.started.resolve();
           await state.holdMessages.release.promise;
         }
@@ -1760,7 +1760,7 @@ test('a snapshot that already contains the echoed send never shows two bubbles',
   // Re-open the chat: the open refresh must claim the pending bubble with the
   // fresh row instead of rendering both.
   await openChat(page, 'B');
-  const refreshP = page.waitForResponse((r) => r.url().includes('/chat-a/messages?limit=200'));
+  const refreshP = page.waitForResponse((r) => r.url().includes('/chat-a/messages?limit=80'));
   await clickText(page, '.conv .conv-name-text', 'Customer A');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
   await refreshP;
@@ -1832,6 +1832,57 @@ test('a confirmed send never jumps above a later pending one (A,B,C,D order)', a
   dGate.resolve();
   await page.waitForNetworkIdle();
   assert.deepEqual(await readOrder(), ['Order A', 'Order B', 'Order C', 'Order D']);
+});
+
+test('opening a chat clears its unread badge before the message page arrives', async (t) => {
+  const page = await pageFor(t);
+  scenario.extraConversation = {
+    ...structuredClone(conversations[0]),
+    id: 'chat-unread',
+    contact: { ...conversations[0].contact, id: 'contact-unread', name: 'Unread Customer' },
+    unread: 5,
+  };
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Unread Customer'));
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Unread Customer'));
+    return Boolean(row?.querySelector('.badge'));
+  });
+  // Hold the message page: the badge must still clear immediately.
+  const read = { started: deferred(), release: deferred(), messages: [] };
+  scenario.messageReads = [read];
+  t.after(() => read.release.resolve());
+  await clickText(page, '.conv .conv-name-text', 'Unread Customer');
+  await read.started.promise;
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Unread Customer'));
+    return Boolean(row) && !row.querySelector('.badge');
+  }, { timeout: 2000 });
+  read.release.resolve();
+  scenario.messageReads = [];
+});
+
+test('toggling mute flips the switch before the server answers', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.evaluate(() => {
+    const native = window.fetch.bind(window);
+    let release;
+    window.__releaseMute = () => release?.();
+    const gate = new Promise((resolve) => { release = resolve; });
+    window.fetch = async (input, init) => {
+      const method = String(init?.method ?? 'GET').toUpperCase();
+      if (method === 'PATCH' && String(input).includes('/conversations/')) await gate;
+      return native(input, init);
+    };
+  });
+  await page.click('.chat-identity');
+  await page.waitForSelector('.sheet .switch');
+  assert.equal(await page.$eval('.sheet .switch', (el) => el.classList.contains('on')), false);
+  await page.click('.sheet .switch');
+  await page.waitForFunction(() => document.querySelector('.sheet .switch')?.classList.contains('on'), { timeout: 1500 });
+  await page.evaluate(() => window.__releaseMute());
+  await page.waitForNetworkIdle();
 });
 
 test('a reload paints the cached inbox before the live list arrives', async (t) => {

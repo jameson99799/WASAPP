@@ -564,6 +564,27 @@ function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', t
   };
   useEffect(() => { void load(); }, []);
 
+  async function downloadBackup() {
+    setBusy(true);
+    try {
+      const data = await get<any>('/export');
+      const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `wa-crm-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      onToast('ok', '备份已开始下载');
+    } catch (e: any) {
+      onToast('err', e.message ?? '导出失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function toggleConvs(id: string) {
     if (openId === id) { setOpenId(''); setConvs([]); return; }
     try {
@@ -619,11 +640,32 @@ function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', t
       <div className="section-head">
         <h4>已归档账号备份</h4>
       </div>
+      <div className="settings-card">
+        <div className="card-head">
+          <div className="card-title"><strong>完整数据备份（JSON）</strong></div>
+          <div className="card-actions">
+            <button className="btn-mini" disabled={busy} onClick={() => void downloadBackup()}>
+              {busy ? '导出中…' : '下载备份文件'}
+            </button>
+          </div>
+        </div>
+        <p className="field-hint">
+          导出账号、联系人、会话、消息、话术、AI 配置与设置（文件里含访问密钥，请勿外传）。
+          这是手动存档；下方的「已归档账号」是删除账号时自动留下的可恢复备份。
+        </p>
+      </div>
       <p className="field-hint">
         删除账号只是归档：全部聊天记录和已缓存文件都保留在这里，随时查看；员工删除的只是自己的访问入口，不影响这里的备份。
         点「恢复」可以让账号回到工作区（重新扫码登录）。「清除备份」才是彻底删除。
       </p>
-      {rows.length === 0 && <p className="muted">暂无归档备份</p>}
+      {rows.length === 0 && (
+        <div className="settings-card">
+          <p className="field-hint">
+            这里目前没有归档账号。去「账号」页对某个 WhatsApp 点删除，它就会被归档到这里（会话、消息和已缓存文件都会保留），
+            之后可以在这里查看记录、恢复账号或彻底清除。
+          </p>
+        </div>
+      )}
       {rows.map((row) => (
         <div key={row.id} className="settings-card">
           <div className="card-head">
