@@ -1152,9 +1152,14 @@ test('a new avatar URL is loaded after the previous avatar failed', async (t) =>
   assert.ok(scenario.avatarRequests > 0, 'the expired URL must actually fail first');
   scenario.avatars['chat-a'] = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=';
   for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
-  await page.waitForNetworkIdle();
+  // The list refresh is rate-limited (one per ~1.5s), so the new picture can
+  // arrive a beat later — wait for it instead of assuming the next idle frame.
+  await page.waitForFunction(() => document.querySelector('.conv .avatar')?.tagName === 'IMG', { timeout: 6000 });
+  await page.waitForFunction(() => {
+    const img = document.querySelector('.conv img.avatar');
+    return Boolean(img && img.complete && img.naturalWidth > 0);
+  }, { timeout: 6000 });
   assert.equal(await page.$eval('.conv .avatar', (el) => el.tagName), 'IMG');
-  assert.equal(await page.$eval('.conv img.avatar', (el) => el.complete && el.naturalWidth > 0), true);
 });
 
 test('holding a mobile conversation for three seconds opens confirmation without opening the chat', async (t) => {
@@ -1769,6 +1774,26 @@ test('a snapshot that already contains the echoed send never shows two bubbles',
     const bubbles = [...document.querySelectorAll('.messages [data-mid]')].filter((el) => el.textContent.includes('Claim test'));
     return bubbles.length;
   }), 1);
+});
+
+test('a steady stream of conversation updates is rate-limited to very few list fetches', async (t) => {
+  const page = await pageFor(t);
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length >= 2);
+  let listFetches = 0;
+  page.on('request', (request) => {
+    try {
+      if (new URL(request.url()).pathname === '/api/conversations') listFetches += 1;
+    } catch { /* not a URL */ }
+  });
+  // One `conversation.updated` per synced chat arrives about this often during a
+  // full sync. Without the sustained-rate cap every event fetched the whole
+  // list again, which is what starved the phone link on the old build.
+  for (let i = 0; i < 6; i += 1) {
+    for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated', conversation: conversations[0] }));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.ok(listFetches <= 4, `expected at most 4 list fetches, saw ${listFetches}`);
 });
 
 test('muted conversations never raise notifications', async (t) => {

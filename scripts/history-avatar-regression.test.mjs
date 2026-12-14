@@ -291,3 +291,29 @@ test('stale contact metadata does not replace an existing avatar when fresh look
   await service.syncAccountHistory(account.id);
   assert.equal(service.conversationDto(conv.id).contact.avatar, picture);
 });
+
+test('/api/avatar caches by image identity, so a rotated signed URL never redownloads', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstream = 0;
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x46, 0x49, 0x58, 0x54, 0x55, 0x52, 0x45]);
+  globalThis.fetch = async (url) => {
+    assert.match(String(url), /^https:\/\/pps\.whatsapp\.net\//);
+    upstream += 1;
+    return new Response(jpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  };
+  try {
+    const url = 'https://pps.whatsapp.net/v/t61/pic.jpg?oe=111&oh=aaa';
+    const first = await app.inject({ method: 'GET', url: `/api/avatar?url=${encodeURIComponent(url)}&token=${encodeURIComponent(adminToken)}` });
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.rawPayload.length, jpeg.length);
+    // The same picture, re-signed by the gateway (new oh/oe): the disk cache
+    // must answer without a second upstream download.
+    const rotated = 'https://pps.whatsapp.net/v/t61/pic.jpg?oe=222&oh=bbb';
+    const second = await app.inject({ method: 'GET', url: `/api/avatar?url=${encodeURIComponent(rotated)}&token=${encodeURIComponent(adminToken)}` });
+    assert.equal(second.statusCode, 200);
+    assert.deepEqual(second.rawPayload, jpeg);
+    assert.equal(upstream, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

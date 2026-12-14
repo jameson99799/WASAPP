@@ -302,6 +302,33 @@ export default function App() {
     showToast('ok', '会话记录已删除');
   }
 
+/** True when a refresh would not change the visible list (identity-preserving). */
+function sameConversationList(a: Conversation[], b: Conversation[]) {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id || x.unread !== y.unread || x.pinned !== y.pinned || x.muted !== y.muted ||
+      x.archived !== y.archived || x.isGroup !== y.isGroup || x.lastMessageAt !== y.lastMessageAt ||
+      x.syncStatus !== y.syncStatus || x.syncFetched !== y.syncFetched || x.syncTotal !== y.syncTotal ||
+      x.draftLang !== y.draftLang || x.targetLang !== y.targetLang ||
+      x.contact?.name !== y.contact?.name || x.contact?.avatar !== y.contact?.avatar ||
+      x.contact?.note !== y.contact?.note || x.contact?.pushName !== y.contact?.pushName ||
+      x.contact?.about !== y.contact?.about || x.contact?.verifiedName !== y.contact?.verifiedName ||
+      x.contact?.isBusiness !== y.contact?.isBusiness || x.contact?.isMyContact !== y.contact?.isMyContact ||
+      x.contact?.lid !== y.contact?.lid || x.contact?.username !== y.contact?.username ||
+      x.lastMessage?.text !== y.lastMessage?.text || x.lastMessage?.translation !== y.lastMessage?.translation ||
+      x.lastMessage?.direction !== y.lastMessage?.direction || x.lastMessage?.createdAt !== y.lastMessage?.createdAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
     const requestId = ++listRequestRef.current;
@@ -315,7 +342,10 @@ export default function App() {
     // Discard stale responses: with WS events, polling and manual refreshes all
     // calling in, an older response must never overwrite a newer list.
     if (requestId !== listRequestRef.current || getToken() !== tokenAtStart || filter !== accountRef.current) return list;
-    setConversations(list.filter((c) => !deletedConversationIds.current.has(c.id)));
+    const nextList = list.filter((c) => !deletedConversationIds.current.has(c.id));
+    // A sync storm fires this several times a second; a payload that changes
+    // nothing must not re-render every row (hundreds on a busy account).
+    setConversations((prev) => (sameConversationList(prev, nextList) ? prev : nextList));
     const current = activeRef.current;
     if (current) {
       const exact = list.find((c) => c.id === current.id);
@@ -368,13 +398,19 @@ export default function App() {
   }, []);
 
   /** WS bursts (typing storms, sync progress) must not fire a full list reload
-   * per event — trailing-debounce them into one request per 400ms window. */
+   * per event — trailing-debounce them AND cap the sustained rate. A full sync
+   * emits one event per chat; without the cap the list endpoint stays in
+   * flight and competes with the chat the operator is reading on a phone. */
+  const lastListRefreshAt = useRef(0);
   const debouncedRefreshList = useCallback(() => {
     if (listRefreshTimer.current) window.clearTimeout(listRefreshTimer.current);
+    const since = Date.now() - lastListRefreshAt.current;
+    const wait = Math.max(400, 1500 - since);
     listRefreshTimer.current = window.setTimeout(() => {
       listRefreshTimer.current = null;
+      lastListRefreshAt.current = Date.now();
       void refreshConversations().catch(() => {});
-    }, 400);
+    }, wait);
   }, [refreshConversations]);
 
   async function refreshConversationMessages(id: string) {
@@ -480,7 +516,8 @@ export default function App() {
       ? await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(next)}`)
       : [];
     if (current() && requestId === listRequestRef.current && next === accountRef.current) {
-      setConversations(convs.filter((c) => !deletedConversationIds.current.has(c.id)));
+      const nextConvs = convs.filter((c) => !deletedConversationIds.current.has(c.id));
+      setConversations((prev) => (sameConversationList(prev, nextConvs) ? prev : nextConvs));
     }
     const results = await extras;
     if (current()) {

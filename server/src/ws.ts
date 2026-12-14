@@ -70,6 +70,9 @@ export function addClient(socket: Client, meta: { staffAccountId?: string; authC
 
 function revalidate(client: Client): boolean {
   if (!client.authContext) return true;
+  // One (or two, for staff) indexed SQLite lookups per event; the instant
+  // revocation guarantee is worth it (a rebound/revoked socket must not see
+  // even one more event), and the lookup is microseconds.
   try {
     const context = client.authContext();
     if (context) {

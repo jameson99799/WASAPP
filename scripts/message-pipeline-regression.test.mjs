@@ -195,6 +195,37 @@ test('webhook parsing preserves message whitespace and infers missing media type
   assert.equal(voice.text, '[语音]');
 });
 
+test('inline webhook media is cached at ingest and served without a gateway call', async () => {
+  const f = fixture();
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(56, 0x2a),
+  ]);
+  const parsed = openWaProvider.parseWebhook({}, {
+    event: 'message.received',
+    data: {
+      id: 'inline-image-1', chatId: f.jid, type: 'image', body: 'photo',
+      media: { mimetype: 'image/png', filename: 'photo.png', data: png.toString('base64') },
+    },
+  });
+  assert.equal(parsed.type, 'image');
+  assert.equal(parsed.mediaBase64, png.toString('base64'));
+  const message = service.ingest(f.account.id, parsed, { silent: true, translate: false });
+  const media = await service.getMessageMedia(message.id);
+  assert.equal(media.status, 200);
+  assert.equal(media.detail, 'cache');
+  assert.deepEqual(Buffer.from(media.bytes), png);
+  // A URL pointer inside media.data is not media bytes.
+  const urlParsed = openWaProvider.parseWebhook({}, {
+    event: 'message.received',
+    data: {
+      id: 'url-image-1', chatId: f.jid, type: 'image', body: 'photo',
+      media: { mimetype: 'image/jpeg', data: 'https://mmg.whatsapp.net/v/t62/abc.jpg?oe=1' },
+    },
+  });
+  assert.equal(urlParsed.mediaBase64, undefined);
+});
+
 test('recent history retains empty-body files and repairs metadata on existing placeholder rows', async () => {
   const f = fixture({ messages: [{ id: 'file-existing', type: 'file', body: '[文件]', fileName: 'photo.zip', mimetype: 'audio/ogg' },
     { id: 'empty-document', type: 'document', fileName: 'invoice.pdf', mimetype: 'application/pdf' }] });

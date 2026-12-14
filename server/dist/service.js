@@ -635,6 +635,38 @@ export function listMessages(conversationId, limit = 2000) {
     return result;
 }
 const autoSyncing = new Set();
+/**
+ * Background media warm-up. A live inbound media message is prefetched once
+ * (two at a time) right after ingest, while its WhatsApp media URL is still
+ * fresh — the chat then opens with the bytes already on disk. It never runs the
+ * slow `recoverOpenwaMedia` CDN download; that stays user-initiated.
+ */
+const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'voice', 'ptt', 'sticker', 'document', 'file', 'gif']);
+const mediaWarmQueue = [];
+const mediaWarmQueued = new Set();
+let mediaWarmActive = 0;
+const MEDIA_WARM_CONCURRENCY = 2;
+function pumpMediaWarm() {
+    while (mediaWarmActive < MEDIA_WARM_CONCURRENCY && mediaWarmQueue.length > 0) {
+        const job = mediaWarmQueue.shift();
+        mediaWarmQueued.delete(job.messageId);
+        mediaWarmActive += 1;
+        void getMessageMedia(job.messageId, { recover: false })
+            .catch(() => { })
+            .finally(() => {
+            mediaWarmActive -= 1;
+            pumpMediaWarm();
+        });
+    }
+}
+function scheduleMediaWarm(messageId) {
+    if (mediaWarmQueued.has(messageId))
+        return;
+    mediaWarmQueued.add(messageId);
+    mediaWarmQueue.push({ messageId });
+    // Yield first so the webhook response is not delayed by the warm request.
+    setTimeout(pumpMediaWarm, 50);
+}
 /** For a brand-new chat, pull its history and contact info in the background. */
 function scheduleAutoSync(conversationId) {
     if (autoSyncing.has(conversationId))
@@ -822,6 +854,25 @@ export function ingest(accountId, event, opts = {}) {
         db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
     }
     const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+    // The gateway inlines inbound media into the webhook (up to its inline cap).
+    // Caching those bytes now makes the first view instant; larger or omitted
+    // blobs are warmed through the gateway in the background instead.
+    if (MEDIA_TYPES.has(eventType)) {
+        if (event.mediaBase64) {
+            try {
+                const bytes = Buffer.from(String(event.mediaBase64).replace(/\s+/g, ''), 'base64');
+                if (bytes.length > 0 && bytes.length <= 8 * 1024 * 1024) {
+                    storeCachedMedia(id, bytes, event.mediaMime || event.mimetype || 'application/octet-stream');
+                }
+            }
+            catch {
+                /* cache is best effort */
+            }
+        }
+        else if (!opts.silent && accountRow(accountId)?.provider === 'openwa') {
+            scheduleMediaWarm(id);
+        }
+    }
     if (!opts.silent) {
         const conversationSnapshot = conversationDto(conv.id);
         broadcast({
@@ -1526,21 +1577,18 @@ export async function sendMediaMessage(accountId, conversationId, file) {
     // serve it later. Key it by the row that actually exists, so a webhook-first
     // row still finds the cached bytes.
     try {
-        const cacheDir = path.join(config.dataDir, 'media-cache');
-        if (!existsSync(cacheDir))
-            mkdirSync(cacheDir, { recursive: true });
-        const cacheKey = row.id.replace(/[^A-Za-z0-9_-]/g, '_');
-        writeFileSync(path.join(cacheDir, `${cacheKey}.bin`), file.buffer);
-        writeFileSync(path.join(cacheDir, `${cacheKey}.json`), JSON.stringify({ contentType: file.mimetype || 'application/octet-stream', at: Date.now() }));
+        storeCachedMedia(row.id, file.buffer, file.mimetype || 'application/octet-stream');
         if (row.id !== id) {
             // The optimistic row id may have been referenced by the client briefly.
+            const stale = mediaCachePaths(id);
             try {
-                unlinkSync(path.join(cacheDir, `${id.replace(/[^A-Za-z0-9_-]/g, '_')}.bin`));
-                unlinkSync(path.join(cacheDir, `${id.replace(/[^A-Za-z0-9_-]/g, '_')}.json`));
+                unlinkSync(stale.bin);
             }
-            catch {
-                /* nothing cached under the temporary id */
+            catch { /* nothing cached under the temporary id */ }
+            try {
+                unlinkSync(stale.meta);
             }
+            catch { /* nothing cached under the temporary id */ }
         }
     }
     catch {
@@ -1648,7 +1696,25 @@ function withMediaSlot(gateway, task) {
     });
 }
 /** Returns stored media bytes for a message (proxied from OpenWA, with a local disk cache). */
-export async function getMessageMedia(messageId) {
+function mediaCachePaths(messageId) {
+    const dir = path.join(config.dataDir, 'media-cache');
+    if (!existsSync(dir))
+        mkdirSync(dir, { recursive: true });
+    const key = messageId.replace(/[^A-Za-z0-9_-]/g, '_');
+    return { dir, bin: path.join(dir, `${key}.bin`), meta: path.join(dir, `${key}.json`) };
+}
+/** Persists media bytes for a message id so the reader never re-downloads them. */
+export function storeCachedMedia(messageId, bytes, contentType) {
+    try {
+        const paths = mediaCachePaths(messageId);
+        writeFileSync(paths.bin, bytes);
+        writeFileSync(paths.meta, JSON.stringify({ contentType: sniffContentType(bytes, contentType), at: Date.now() }));
+    }
+    catch {
+        /* cache is best effort */
+    }
+}
+export async function getMessageMedia(messageId, opts = {}) {
     const db = getDb();
     const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
     if (!m)
@@ -1660,12 +1726,9 @@ export async function getMessageMedia(messageId) {
     const account = accountRow(m.account_id);
     if (!account)
         throw new Error('账号不存在');
-    const cacheDir = path.join(config.dataDir, 'media-cache');
-    if (!existsSync(cacheDir))
-        mkdirSync(cacheDir, { recursive: true });
-    const cacheKey = messageId.replace(/[^A-Za-z0-9_-]/g, '_');
-    const cacheBin = path.join(cacheDir, `${cacheKey}.bin`);
-    const cacheMeta = path.join(cacheDir, `${cacheKey}.json`);
+    const mediaPaths = mediaCachePaths(messageId);
+    const cacheBin = mediaPaths.bin;
+    const cacheMeta = mediaPaths.meta;
     if (existsSync(cacheBin) && existsSync(cacheMeta)) {
         try {
             const meta = JSON.parse(readFileSync(cacheMeta, 'utf8'));
@@ -1685,7 +1748,30 @@ export async function getMessageMedia(messageId) {
         return unavailable;
     if (!m.wa_message_id)
         throw new Error('这条消息缺少 WhatsApp ID');
-    const pending = mediaInFlight.get(messageId);
+    // Warm (background prefetch) and full requests must not share a promise: a
+    // warm miss is expected, and the user's later click may still recover bytes
+    // from the gateway's stored message that the warm path deliberately skipped.
+    // Warm (background prefetch) and full requests must not both hit the gateway.
+    // A background warm-up yields to a user's request; a user request may reuse a
+    // warm transfer, then fall through to the full path (including CDN recovery)
+    // when the warm attempt came back empty.
+    const inflightKey = `${messageId}:${opts.recover === false ? 'warm' : 'full'}`;
+    if (opts.recover === false) {
+        if (mediaInFlight.has(`${messageId}:full`))
+            return unavailable;
+        const pendingWarm = mediaInFlight.get(inflightKey);
+        if (pendingWarm)
+            return pendingWarm;
+    }
+    else {
+        const warm = mediaInFlight.get(`${messageId}:warm`);
+        if (warm) {
+            const warmResult = await warm;
+            if (warmResult.status === 200)
+                return warmResult;
+        }
+    }
+    const pending = mediaInFlight.get(inflightKey);
     if (pending)
         return pending;
     const stillReadable = () => Boolean(db.prepare(`SELECT 1 FROM messages m JOIN accounts a ON a.id = m.account_id
@@ -1746,7 +1832,9 @@ export async function getMessageMedia(messageId) {
                 return last;
         }
         // History media may have no stored bytes, but Baileys kept the raw message (URL + mediaKey).
-        if (account.provider === 'openwa') {
+        // `recover: false` (background prefetch) never starts this download: it can
+        // take tens of seconds and must stay a strictly user-initiated cost.
+        if (account.provider === 'openwa' && opts.recover !== false) {
             const recovered = await recoverOpenwaMedia(String(pa.config.sessionId ?? ''), [waMessageId, m.wa_message_id], m.created_at);
             if (!stillReadable())
                 return unavailable;
@@ -1770,10 +1858,10 @@ export async function getMessageMedia(messageId) {
         return last ?? unavailable;
     };
     const run = load().finally(() => {
-        if (mediaInFlight.get(messageId) === run)
-            mediaInFlight.delete(messageId);
+        if (mediaInFlight.get(inflightKey) === run)
+            mediaInFlight.delete(inflightKey);
     });
-    mediaInFlight.set(messageId, run);
+    mediaInFlight.set(inflightKey, run);
     return run;
 }
 /** Deletes one message (locally and on WhatsApp). */
@@ -1937,17 +2025,15 @@ export async function getContactAvatar(accountId, jid) {
         /* best effort */
     }
     const { getProfilePictures, getContactById } = await import('./providers/openwa.js');
-    // Ask one id form at a time: a single unknown JID can make some OpenWA
-    // versions reject the whole batch, which would hide a valid avatar.
+    // Contact cards are rendered inside the chat: this lookup must stay a couple
+    // of round trips, not one request per spelling. Ask for every candidate in a
+    // single batch, then one explicit current-picture call before metadata.
     const candidates = contactPictureIds(id.includes('@') ? id : `${digits}@c.us`);
+    const pictures = await getProfilePictures(pa, sessionId, candidates).catch(() => ({}));
     for (const candidate of candidates) {
-        const batch = [candidate];
-        const pictures = await getProfilePictures(pa, sessionId, batch).catch(() => ({}));
-        for (const candidate of batch) {
-            const url = pictures[candidate];
-            if (url)
-                return url;
-        }
+        const url = pictures[candidate];
+        if (url)
+            return url;
     }
     const currentPicture = await fetchContactPicture(pa, sessionId, candidates);
     if (currentPicture)

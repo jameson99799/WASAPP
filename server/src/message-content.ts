@@ -41,3 +41,52 @@ export function parseMessageContent(input: any): { text: string; type: string; f
   if (!text && type !== 'text') text = ({ image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', ptt: '[语音]', document: '[文件]', sticker: '[贴纸]' } as Record<string, string>)[type] || `[${type}]`;
   return { text, type, filename: filename || undefined, mimetype: mimetype || undefined };
 }
+
+/**
+ * Inline media bytes the gateway attaches to a webhook / stored-message payload.
+ *
+ * OpenWA inlines a media message as `media: { mimetype, filename?, data, sizeBytes }`
+ * (base64 `data`); a blob above its inline cap arrives as
+ * `media: { mimetype, filename?, omitted: true, sizeBytes }` with no bytes.
+ * Caching these at ingest makes opening the chat instant instead of paying a
+ * gateway/CDN round trip on the first view — the same `media.data` field the
+ * docs describe for `message.received`/`message.sent`.
+ */
+export function parseInlineMedia(input: any): { data: string; mimetype?: string; filename?: string } | null {
+  const objects: any[] = [];
+  const visit = (value: any, depth: number) => {
+    if (!value || typeof value !== 'object' || depth > 6 || objects.includes(value)) return;
+    objects.push(value);
+    for (const key of ['media', 'message', 'msg', 'mediaData', 'metadata']) {
+      const child = value[key];
+      if (typeof child === 'string') {
+        // metadata rows keep the media block as a JSON string
+        if (key === 'metadata') {
+          try { visit(JSON.parse(child), depth + 1); } catch { /* optional metadata */ }
+        }
+        continue;
+      }
+      visit(child, depth + 1);
+    }
+  };
+  visit(input, 0);
+  for (const obj of objects) {
+    if (obj.omitted) continue;
+    const raw = obj.data ?? obj.base64 ?? obj.dataUrl;
+    if (typeof raw !== 'string' || raw.length < 32) continue;
+    // A URL-based send stores its pointer in `media.data` — that is not media
+    // bytes and must never be decoded as base64.
+    if (/^(https?:)?\/\//i.test(raw.trim())) continue;
+    // Require a media-ish marker so an unrelated `data` field never becomes media.
+    const mimetype = String(obj.mimetype ?? obj.mimeType ?? '').trim();
+    if (!mimetype && typeof obj.sizeBytes !== 'number') continue;
+    const base64 = raw.startsWith('data:') ? raw.slice(raw.indexOf(',') + 1) : raw;
+    if (!/^[A-Za-z0-9+/=\s]+$/.test(base64.slice(0, 64))) continue;
+    return {
+      data: base64,
+      mimetype: mimetype || undefined,
+      filename: String(obj.filename ?? obj.fileName ?? '').trim() || undefined,
+    };
+  }
+  return null;
+}

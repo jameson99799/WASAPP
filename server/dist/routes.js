@@ -1584,6 +1584,11 @@ export async function registerRoutes(app) {
         return { ok: true, deleted };
     });
     // ---------- avatar proxy (public, strict WhatsApp hosts, disk cached) ----------
+    // Concurrent requests for the same picture (rotated signed URL, several
+    // bubbles showing the same contact) share one upstream fetch. Identity is
+    // host + path: WhatsApp CDN links rotate their query signature while the
+    // image stays the same.
+    const avatarInFlight = new Map();
     app.get('/api/avatar', async (req, reply) => {
         // <img src> cannot send an Authorization header, so this route sits outside
         // the Bearer guard and takes the token as a query parameter instead. Without
@@ -1614,7 +1619,12 @@ export async function registerRoutes(app) {
         const dir = path.join(config.dataDir, 'avatar-cache');
         if (!existsSync(dir))
             mkdirSync(dir, { recursive: true });
-        const key = createHash('sha256').update(raw).digest('hex');
+        // Signed WhatsApp CDN links rotate `oh`/`oe`/`_nc_*` on every sync while the
+        // picture is unchanged. Keying the disk cache by the full URL therefore
+        // missed on every rotation and forced a fresh upstream download for every
+        // avatar at app start — hundreds of slow requests that starved the phone's
+        // connection pool. Host + path identifies the actual image.
+        const key = createHash('sha256').update(`${target.hostname}${target.pathname}`).digest('hex');
         const bin = path.join(dir, `${key}.bin`);
         const meta = path.join(dir, `${key}.json`);
         if (existsSync(bin) && existsSync(meta)) {
@@ -1626,7 +1636,7 @@ export async function registerRoutes(app) {
                 /* refetch */
             }
         }
-        try {
+        const fetchAvatar = async () => {
             // Follow at most a few redirects, re-validating every hop: `fetch` would
             // otherwise happily follow a 302 into an internal address (SSRF).
             let current = target;
@@ -1639,12 +1649,14 @@ export async function registerRoutes(app) {
                     hopHost === 'graph.facebook.com' ||
                     hopHost === 'lookaside.fbsbx.com';
                 if (!/^https?:$/i.test(current.protocol) || !hopAllowed) {
-                    return reply.code(403).send({ error: 'host not allowed' });
+                    throw Object.assign(new Error('host not allowed'), { forbidden: true });
                 }
                 res = await fetch(current, {
                     headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*,*/*' },
                     redirect: 'manual',
-                    signal: AbortSignal.timeout(20_000),
+                    // Short budget: an avatar must never hold one of the phone's six
+                    // connections for the old 20-second timeout.
+                    signal: AbortSignal.timeout(8_000),
                 });
                 const location = res.headers.get('location');
                 if (res.status >= 300 && res.status < 400 && location) {
@@ -1652,21 +1664,17 @@ export async function registerRoutes(app) {
                         current = new URL(location, current);
                     }
                     catch {
-                        return reply.code(404).send({ error: 'avatar unavailable' });
+                        throw new Error('avatar unavailable');
                     }
                     continue;
                 }
                 break;
             }
-            if (!res)
-                return reply.code(404).send({ error: 'avatar unavailable' });
-            if (!res.ok)
-                return reply.code(404).send({ error: 'avatar unavailable' });
-            if (res.status >= 300 && res.status < 400)
-                return reply.code(404).send({ error: 'avatar unavailable' });
+            if (!res || !res.ok || (res.status >= 300 && res.status < 400))
+                throw new Error('avatar unavailable');
             const bytes = Buffer.from(await res.arrayBuffer());
             if (bytes.length > 6 * 1024 * 1024)
-                return reply.code(413).send({ error: 'avatar too large' });
+                throw new Error('avatar too large');
             const contentType = res.headers.get('content-type') || 'image/jpeg';
             try {
                 writeFileSync(bin, bytes);
@@ -1675,10 +1683,22 @@ export async function registerRoutes(app) {
             catch {
                 /* cache is best effort */
             }
+            return { bytes, contentType };
+        };
+        try {
+            let pending = avatarInFlight.get(key);
+            if (!pending) {
+                pending = fetchAvatar().finally(() => {
+                    if (avatarInFlight.get(key) === pending)
+                        avatarInFlight.delete(key);
+                });
+                avatarInFlight.set(key, pending);
+            }
+            const { bytes, contentType } = await pending;
             return reply.type(contentType).header('Cache-Control', 'public, max-age=604800').send(bytes);
         }
-        catch {
-            return reply.code(404).send({ error: 'avatar unavailable' });
+        catch (e) {
+            return reply.code(e?.forbidden ? 403 : 404).send({ error: 'avatar unavailable' });
         }
     });
     // ---------- settings ----------
@@ -3229,7 +3249,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.63',
+        version: '0.9.64',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

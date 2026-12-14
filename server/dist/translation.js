@@ -193,22 +193,50 @@ const AI_MAX_CONCURRENCY = Number.isFinite(configuredConcurrency) && configuredC
     : 4;
 let aiActive = 0;
 const aiWaiting = [];
+// Interactive requests may use one permit above the ceiling while every in-flight
+// request is background work. A single-message translation or a draft stream
+// therefore never waits behind a full batch of automatic translations.
+let aiForegroundActive = 0;
+const isForeground = (options) => options.priority !== 'background';
 async function acquireAiSlot(options) {
     if (aiActive < AI_MAX_CONCURRENCY) {
         aiActive += 1;
+        if (isForeground(options))
+            aiForegroundActive += 1;
+        return;
+    }
+    if (isForeground(options) && aiForegroundActive === 0) {
+        // Overflow permit: no interactive work is in flight, so an operator action
+        // cannot be stuck behind minutes of background auto-translation.
+        aiActive += 1;
+        aiForegroundActive += 1;
         return;
     }
     await new Promise((resolve) => aiWaiting.push({ resolve, options }));
 }
-function releaseAiSlot() {
-    // Reserve the released permit for its waiter before resolving the promise.
-    // Decrementing first lets a new arrival steal it before that waiter resumes.
-    const interactive = aiWaiting.findIndex((waiter) => waiter.options.priority !== 'background');
-    const next = aiWaiting.splice(interactive < 0 ? 0 : interactive, 1)[0];
-    if (next)
+function releaseAiSlot(options) {
+    if (isForeground(options))
+        aiForegroundActive = Math.max(0, aiForegroundActive - 1);
+    // Transfer the freed permit before decrementing so a new arrival cannot steal
+    // it from the waiter that was already queued (the original race).
+    const after = aiActive - 1;
+    const foregroundIndex = aiWaiting.findIndex((waiter) => isForeground(waiter.options));
+    if (foregroundIndex >= 0 && (after < AI_MAX_CONCURRENCY || aiForegroundActive === 0)) {
+        const next = aiWaiting.splice(foregroundIndex, 1)[0];
+        aiForegroundActive += 1;
         next.resolve();
-    else
-        aiActive -= 1;
+        return;
+    }
+    if (after < AI_MAX_CONCURRENCY) {
+        const next = aiWaiting.shift();
+        if (next) {
+            if (isForeground(next.options))
+                aiForegroundActive += 1;
+            next.resolve();
+            return;
+        }
+    }
+    aiActive -= 1;
 }
 export async function withAiSlot(fn, options = {}) {
     await acquireAiSlot(options);
@@ -216,7 +244,7 @@ export async function withAiSlot(fn, options = {}) {
         return await fn();
     }
     finally {
-        releaseAiSlot();
+        releaseAiSlot(options);
     }
 }
 async function requestTranslation(cfg, text, target, plain) {

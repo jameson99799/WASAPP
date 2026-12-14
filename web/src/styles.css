@@ -2352,6 +2352,14 @@ select.input {
   content-visibility: visible;
 }
 
+/* The inbox renders every chat at once (no virtual list). Skipping the layout
+ * and paint of off-screen rows keeps a 400-chat account responsive on a phone;
+ * the fixed row height keeps the scrollbar stable. */
+.conv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
 /* ===================================================== 尺寸统一 / 移动端精简 ==== */
 /* The composer's send button used to sit 4px lower than the capsule because the
  * row was bottom-aligned. WhatsApp centres both. */

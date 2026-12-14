@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { parseMessageContent } from '../message-content.js';
+import { parseInlineMedia, parseMessageContent } from '../message-content.js';
 function base(account) {
     return String(account.config.baseUrl || 'http://localhost:2785/api').replace(/\/+$/, '');
 }
@@ -404,7 +404,10 @@ export async function getProfilePictures(account, sessionId, ids) {
     const pictures = {};
     const read = async (batch) => {
         const qs = new URLSearchParams({ ids: batch.join(',') });
-        const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`, 30_000, 2, 'fast');
+        // Batch picture fills happen for whole directories and history syncs; they
+        // belong on the bulk lane so they cannot hold up an operator's interactive
+        // read. Single-picture lookups (chat open) use getProfilePicture below.
+        const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`, 30_000, 2);
         for (const id of batch) {
             if (!Object.prototype.hasOwnProperty.call(data?.pictures ?? {}, id))
                 continue;
@@ -426,7 +429,7 @@ export async function getProfilePictures(account, sessionId, ids) {
 }
 /** Unlike contact metadata, this endpoint asks WhatsApp for the current photo. */
 export async function getProfilePicture(account, sessionId, id) {
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(id)}/profile-picture`, 20_000, 1);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(id)}/profile-picture`, 20_000, 1, 'fast');
     return typeof data?.url === 'string' && /^https?:\/\//i.test(data.url) ? data.url : null;
 }
 /** Single contact lookup (name, pushName, verifiedName, avatar). */
@@ -1618,6 +1621,9 @@ export const openWaProvider = {
             return null;
         if (/BEGIN:VCARD/i.test(String(text)))
             type = 'contact';
+        // The gateway inlines the media bytes (up to its inline cap) into the
+        // webhook; carry them through so ingest can cache them immediately.
+        const inlineMedia = parseInlineMedia(data) ?? parseInlineMedia(message);
         const rawChat = message?.chatId ??
             message?.key?.remoteJid ??
             data?.chatId ??
@@ -1641,6 +1647,9 @@ export const openWaProvider = {
             type,
             filename,
             mimetype,
+            mediaBase64: inlineMedia?.data,
+            mediaMime: inlineMedia?.mimetype ?? mimetype,
+            mediaName: inlineMedia?.filename ?? filename,
             fromMe: Boolean(message?.fromMe ?? message?.key?.fromMe ?? data?.fromMe ?? data?.key?.fromMe ?? false),
             timestamp: toMillis(message?.timestamp ?? data?.timestamp),
             isGroup,

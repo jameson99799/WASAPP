@@ -67,6 +67,11 @@ export function Avatar({ name, size = 48, src }: { name: string; size?: number; 
         src={avatarSrc(src) ?? undefined}
         alt={name}
         style={{ width: size, height: size }}
+        // The conversation list renders every chat at once: without lazy
+        // decoding a long list fired one avatar request per row and starved the
+        // phone's six connections, which delayed opening any chat by seconds.
+        loading="lazy"
+        decoding="async"
         onError={() => setFailedSrc(src)}
       />
     );

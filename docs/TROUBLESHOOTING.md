@@ -635,6 +635,15 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 
 97. **Android 打包环境与历史流程核对**（0.9.63）：GitHub 历史版本使用 Capacitor 同步网页、Gradle `assembleDebug`，将 `app-debug.apk` 复制到根目录 `wa-crm-debug.apk` 后提交 `main`，未使用 GitHub Releases。此次 wrapper 下载 Gradle 8.7 超时，另一份 `GRADLE_USER_HOME` 下在线读取 Google Maven 又遇 TLS 错误；离线失败不代表插件文件不存在。检查发现原用户 `.gradle` 内已有 AGP 8.2.1/Google Services 4.4.0 文件，使用本机缓存 Gradle 8.14.3、原用户缓存和 `--refresh-dependencies` 在线执行 `assembleDebug --no-daemon` 成功。工程的 wrapper、AGP 和 Maven 仓库配置不变；所有签名与包内资源仍按第 42 条核验。
 
+98. **打开软件 7-10 秒、进会话 2-3 秒、媒体近 1 分钟、翻译变慢**（0.9.64）：用户报告，要求以 12 月 13 日前的最后一个线上版本（0.9.61，`5bba264`）为基线逐文件对照。把 0.9.61 与 0.9.63 的 `web/src`、`server/src` 全量 diff 后，问题不是某一条 SQL 慢（实测 200 条消息 0.9 ms、400 个会话列表 3.4 ms、gzip 后约 10-15 KiB），而是**手机侧连接池与渲染被请求风暴占满**，加上媒体每次都要走网关/CDN：
+    ① **头像风暴**：会话列表一次渲染全部会话（无虚拟列表），每个 `<Avatar>` 都立即请求 `/api/avatar?url=<WhatsApp 签名地址>`；签名地址的 `oh/oe/_nc_*` 每次同步都会变，而服务端磁盘缓存以**完整 URL** 为键、上游超时 20 秒且无并发合并——于是每次打开 App 都有几百个头像请求同时打向服务端并各占一个浏览器连接（手机同源上限 6 个），消息、媒体、翻译请求全部排在后面。修复：缓存键改为 `host+path`（签名轮换不再失效）、同图并发合并、上游超时 8 秒、`<img loading="lazy" decoding="async">`、会话行走 `content-visibility: auto` + `contain-intrinsic-size: auto 72px`（离屏行不参与布局/绘制）。
+    ② **列表刷新风暴**：全量同步时每个会话都广播 `history.synced`/`conversation.updated`，前端 400ms 去抖后每次返回都 `setConversations(新数组)` → 几百行全部重新渲染。修复：WS 触发的刷新增加 1.5 秒持续速率上限；列表内容深度相等时保持旧数组引用，不触发重渲染。
+    ③ **媒体每次重新下载**：OpenWA 的 `message.received` webhook 本身就会内联 ≤1 MiB 的媒体（`media.data` base64），旧代码 `parseWebhook` 直接丢弃，用户看第一眼时才回源网关；大文件/历史文件还要走 `recoverOpenwaMedia` 从 WhatsApp CDN 下载（服务器到 CDN 慢时单条 30-60 秒）。修复：解析并落盘内联媒体（≤8 MiB），大文件在 ingest 时后台预热（2 并发、只走网关不触发 CDN 恢复；用户点击时优先复用预热中的传输）；`getMessageMedia` 区分 warm/full 在途请求，避免同一消息双下载。
+    ④ **翻译变慢**：交互翻译与批量/自动翻译共用一个 4 槽 AI 限流器，批量任务占满时单条翻译最多要等一个 30 秒级的后台请求。修复：后台占满时允许**一个**交互溢出槽（总并发上限 +1），后台释放的槽位仍优先交给排队中的交互请求；等价请求继续合并，不突破 provider 上限。
+    其余顺手修正：`getProfilePictures`（批量头像）退回同步车道、单张头像改走快车道，联系人名片头像查询由「每个 id 一次批量调用」改为一次批量 + 一次单图；`getContactAvatar` 先查本地库；`/api/avatar` 的 SSRF 重定向校验保留 403 语义。
+    红线：**列表/头像/媒体这类首屏请求必须有上界**（懒加载、速率上限、内容相等不重渲染），否则手机端 6 个连接会被瞬间占满，表面现象就是"所有东西都慢"；**网关内联在 webhook 里的媒体必须当场落盘**，否则第一次打开必然回源；**交互 AI 任务不能排在批量任务后面等待**；新增响应式数据时先问「事件作用于哪个会话/账号」，不要无条件刷新当前视图。
+    验证：服务端 13 组回归 **209/209**（新增：webhook 内联媒体落盘并由缓存直接返回、`/api/avatar` 签名轮换只回源一次），浏览器回归 **88/88**（新增：持续 `conversation.updated` 流最多触发 4 次列表请求；旧实现实测 6 次），`scripts/chat-recovery-smoke.mjs` 返回 `ok: true`。新增 `scripts/bench-read-paths.mjs` 用于随时复核服务端读路径延迟。APK 0.9.64 / code 113，沿用原证书，包内 12 个网页文件与 `web/dist` SHA-256 一致；根 APK SHA-256：`52A4BE2F433C8A71D22F3A1571B3ECF5C5116D720CE36813D7CF8ED075ED17E3`。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
