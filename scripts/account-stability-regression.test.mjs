@@ -273,6 +273,17 @@ test('chat.update mirrors a mute/archive made on the phone', async () => {
   assert.equal(service.conversationDto(conv.id).archived, true);
 });
 
+test('chat.update also understands muteEndTime and isArchived', async () => {
+  const account = openwaAccount('chat-update-variants', 'sess-chatvariants');
+  const conv = service.ensureConversation(account.id, '15550003333@c.us', 'Variant contact');
+  await webhook(account.id, 'chat.update', { sessionId: 'sess-chatvariants', chatId: '15550003333@c.us', muteEndTime: Date.now() + 3600_000, isArchived: true });
+  assert.equal(service.conversationDto(conv.id).muted, true);
+  assert.equal(service.conversationDto(conv.id).archived, true);
+  await webhook(account.id, 'chat.update', { sessionId: 'sess-chatvariants', chatId: '15550003333@c.us', muteEndTime: 0, isArchived: false });
+  assert.equal(service.conversationDto(conv.id).muted, false);
+  assert.equal(service.conversationDto(conv.id).archived, false);
+});
+
 test('a 1:1 message.receipt advances the tick; group receipts do not', async () => {
   const account = openwaAccount('receipts', 'sess-receipts');
   const dm = service.ensureConversation(account.id, '15550002222@c.us', 'Receipt contact');

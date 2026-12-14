@@ -2143,10 +2143,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           'SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND (ct.wa_id = ? OR ct.lid = ?)',
         ).get(accountId, bare, bare) as any);
       if (!conv) return { ok: true, ignored: true };
+      // Gateways spell these differently (Baileys style muteEndTime, or plain
+      // booleans). Accept all of them instead of silently ignoring the event.
+      let muted: boolean | undefined;
+      if (typeof data.muted === 'boolean') muted = data.muted;
+      else if (typeof data.isMuted === 'boolean') muted = data.isMuted;
+      else if (data.muteEndTime !== undefined && data.muteEndTime !== null && String(data.muteEndTime) !== '') {
+        // 0 / null mean "not muted"; a timestamp in the future means muted.
+        muted = Number(data.muteEndTime) > Date.now();
+      }
+      let archived: boolean | undefined;
+      if (typeof data.archived === 'boolean') archived = data.archived;
+      else if (typeof data.isArchived === 'boolean') archived = data.isArchived;
+      else if (typeof data.archive === 'boolean') archived = data.archive;
       const sets: string[] = [];
       const params: any[] = [];
-      if (typeof data.muted === 'boolean') { sets.push('muted = ?'); params.push(data.muted ? 1 : 0); }
-      if (typeof data.archived === 'boolean') { sets.push('archived = ?'); params.push(data.archived ? 1 : 0); }
+      if (muted !== undefined) { sets.push('muted = ?'); params.push(muted ? 1 : 0); }
+      if (archived !== undefined) { sets.push('archived = ?'); params.push(archived ? 1 : 0); }
       if (sets.length === 0) return { ok: true, ignored: true };
       db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params, conv.id);
       broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
