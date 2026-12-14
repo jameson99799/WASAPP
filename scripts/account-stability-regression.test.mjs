@@ -56,11 +56,19 @@ const gateway = createServer(async (req, res) => {
       res.end('{}');
       return;
     }
-    res.end(JSON.stringify({ id: sessionId, status: state.status, name: state.name ?? sessionId }));
+    res.end(JSON.stringify({
+      id: sessionId,
+      status: state.status,
+      name: state.name ?? sessionId,
+      phone: state.phone ?? null,
+      connectedAt: state.connectedAt ?? null,
+    }));
     return;
   }
   if (req.method === 'POST' && action === 'start') {
     state.hits.push({ method: 'POST', action: 'start-count' });
+    // A restart reloads the stored credentials, exactly like OpenWA does.
+    if (state.startRecovers) state.status = 'ready';
     res.end(JSON.stringify({ status: state.status }));
     return;
   }
@@ -197,6 +205,36 @@ test('a QR poll during a gateway error does not restart the session', async () =
   const result = await service.accountQr(account.id);
   assert.equal(result.status, 'connecting');
   assert.equal(state.hits.filter((hit) => hit.action === 'start-count').length, 0);
+});
+
+test('an offline session with a linked phone is restarted automatically', async () => {
+  const account = openwaAccount('auto-recover', 'sess-rec');
+  const state = sessions.get('sess-rec');
+  state.status = 'qr_ready';
+  state.phone = '15550001234';
+  state.startRecovers = true;
+  service.updateAccountConfig(account.id, {}, 'ready', Date.now() - 1000);
+  await service.recoverOfflineAccount(account.id);
+  const starts = () => state.hits.filter((hit) => hit.action === 'start-count').length;
+  assert.equal(starts(), 1, 'the engine must be restarted once');
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
+  // A second pass inside the backoff window must not restart it again.
+  state.status = 'qr_ready';
+  await service.recoverOfflineAccount(account.id);
+  assert.equal(starts(), 1, 'the 2 minute backoff must hold');
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'initializing');
+});
+
+test('a session that was never linked is left for the operator to scan', async () => {
+  const account = openwaAccount('needs-scan', 'sess-scan');
+  const state = sessions.get('sess-scan');
+  state.status = 'qr_ready';
+  state.phone = null;
+  state.connectedAt = null;
+  service.updateAccountConfig(account.id, {}, 'disconnected', Date.now());
+  await service.recoverOfflineAccount(account.id);
+  assert.equal(state.hits.filter((hit) => hit.action === 'start-count').length, 0);
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'qr_ready');
 });
 
 test('a staff list read also self-heals a stale stored status', async () => {

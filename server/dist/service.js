@@ -365,13 +365,87 @@ export function healStaleAccountStatuses(rows) {
  * the workspace showed offline until someone pressed 连接). Probes are
  * throttled and go through the probe lane.
  */
+/**
+ * Periodic status reconciliation + auto-recovery, independent of any client.
+ *
+ * A gateway/engine restart leaves a previously linked session at
+ * `qr_ready`/`disconnected` until someone presses 连接 (which starts it and
+ * reconnects the stored credentials — no new scan). The monitor therefore
+ * probes each account and, when the session still carries a linked phone,
+ * starts the engine again instead of waiting for an operator.
+ */
+const recoveryAt = new Map();
+const RECOVERY_INTERVAL_MS = 120_000;
+const ONLINE_STATES = new Set(['connected', 'ready', 'authenticated', 'online', 'open']);
+export async function recoverOfflineAccount(id) {
+    const row = accountRow(id);
+    if (!row || row.provider !== 'openwa')
+        return;
+    const pa = toProviderAccount(row);
+    const sessionId = String(pa.config.sessionId ?? '');
+    if (!sessionId)
+        return;
+    const startedAt = Date.now();
+    const { inspectSession, startSession } = await import('./providers/openwa.js');
+    const live = await inspectSession(pa, sessionId);
+    if (!live.ok)
+        return; // gateway unreachable: nothing to record
+    const status = String(live.session?.status ?? '').trim().toLowerCase();
+    if (!status)
+        return;
+    if (ONLINE_STATES.has(status)) {
+        updateAccountConfig(id, {}, status, startedAt);
+        return;
+    }
+    // A session that still knows its phone — or one that was online a moment ago
+    // in our own store — was linked before: restarting the engine reconnects
+    // those credentials. A session with no identity genuinely needs a scan.
+    const linkedPhone = String(live.session?.phone ?? '').trim();
+    const storedOnline = ONLINE_STATES.has(String(row.status ?? '').trim().toLowerCase());
+    const wasLinked = Boolean(linkedPhone) || Boolean(live.session?.connectedAt) || storedOnline;
+    if (!wasLinked) {
+        updateAccountConfig(id, {}, status, startedAt);
+        return;
+    }
+    const last = recoveryAt.get(id) ?? 0;
+    if (Date.now() - last < RECOVERY_INTERVAL_MS) {
+        // Still inside the backoff window: show "connecting" rather than a QR the
+        // operator does not actually need.
+        updateAccountConfig(id, {}, 'initializing', startedAt);
+        return;
+    }
+    recoveryAt.set(id, Date.now());
+    console.info(`[account-recover] ${id} (${row.name}) session ${sessionId} was ${status} with a linked phone; restarting the engine`);
+    updateAccountConfig(id, {}, 'initializing', Date.now());
+    try {
+        await startSession(pa, sessionId);
+    }
+    catch {
+        /* the follow-up probe reports the real state */
+    }
+    // Give the engine a few seconds to come up instead of showing "connecting"
+    // until the next minute tick.
+    let afterStatus = '';
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const after = await inspectSession(pa, sessionId);
+        afterStatus = String(after.session?.status ?? '').trim().toLowerCase();
+        if (!after.ok || ONLINE_STATES.has(afterStatus))
+            break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (afterStatus)
+        updateAccountConfig(id, {}, afterStatus, Date.now());
+}
 export function startAccountStatusMonitor(intervalMs = 60_000) {
     const tick = () => {
         try {
             const rows = getDb()
                 .prepare("SELECT id, provider FROM accounts WHERE provider = 'openwa' AND COALESCE(archived, 0) = 0")
                 .all();
-            healStaleAccountStatuses(rows);
+            for (const a of rows) {
+                // Probe-and-recover; the per-account backoff lives in recoverOfflineAccount.
+                void recoverOfflineAccount(a.id).catch(() => { });
+            }
         }
         catch {
             /* database not ready yet: the next tick retries */

@@ -657,6 +657,36 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     accountsRef.current = accounts;
   }, [accounts]);
 
+  // Desktop browsers need an explicit permission grant; the app used to be
+  // silent until the operator found 设置 → 通知. Ask on the first click after
+  // login (a user gesture, so Chrome shows the prompt) and explain a denial.
+  useEffect(() => {
+    if (!token) return;
+    if (Capacitor.isNativePlatform()) return;
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission === 'denied') {
+      showToast('err', '浏览器通知已被拒绝：请点地址栏左侧的站点设置 → 通知 → 允许，然后刷新页面');
+      return;
+    }
+    if (Notification.permission !== 'default') return;
+    const ask = () => {
+      document.removeEventListener('pointerdown', ask);
+      void Notification.requestPermission()
+        .then((permission) => {
+          if (permission === 'granted') {
+            new Notification('WA 客服台', { body: '通知已开启，收到新消息时会在桌面右下角提醒。', icon: '/icon.svg' });
+            showToast('ok', '桌面通知已开启');
+          } else if (permission === 'denied') {
+            showToast('err', '浏览器通知被拒绝：请在站点设置里允许通知');
+          }
+        })
+        .catch(() => {});
+    };
+    document.addEventListener('pointerdown', ask, { once: true });
+    return () => document.removeEventListener('pointerdown', ask);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
   useEffect(() => {
     const onVisibility = () => void refreshKeepAliveRunning();
     document.addEventListener('visibilitychange', onVisibility);
@@ -820,7 +850,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
             });
           }
-          if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
+          if (evt.type === 'message.new' && (document.hidden || !document.hasFocus()) && msg.direction !== 'out') {
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
             if (conv?.muted) {
               debouncedRefreshList();
