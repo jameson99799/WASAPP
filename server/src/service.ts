@@ -456,6 +456,8 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
 export function startAccountStatusMonitor(intervalMs = 20_000): void {
   const tick = () => {
     try {
+      // A sync job that never settles must not keep the workspace "同步中".
+      reapStuckSyncJobs();
       const rows = getDb()
         .prepare("SELECT id, provider FROM accounts WHERE provider = 'openwa' AND COALESCE(archived, 0) = 0")
         .all() as unknown as { id: string; provider: string }[];
@@ -487,6 +489,32 @@ export function refreshAccountStatus(id: string) {
     updateAccountConfig(id, {}, status, startedAt);
     return { status };
   })();
+}
+
+/**
+ * Force-kills a wedged OpenWA engine and starts it again with the stored
+ * credentials (no new scan). Exposed in 设置 → 账号 as a last resort.
+ */
+export async function forceKillAccount(id: string) {
+  const row = accountRow(id);
+  if (!row) throw new Error('账号不存在');
+  const pa = toProviderAccount(row);
+  const sessionId = String(pa.config.sessionId ?? '');
+  if (!sessionId) throw new Error('账号还没有会话（先点「连接」）');
+  const provider = await providerFor(pa);
+  if (!provider.forceKill) throw new Error('该账号类型不支持强制结束引擎');
+  await provider.forceKill(pa, sessionId);
+  updateAccountConfig(id, {}, 'initializing', Date.now());
+  void (async () => {
+    try {
+      const { startSession } = await import('./providers/openwa.js');
+      await startSession(pa, sessionId);
+      await refreshAccountStatus(id);
+    } catch {
+      /* the status monitor retries within a minute */
+    }
+  })();
+  return { ok: true };
 }
 
 export function accountPairingCode(id: string, phoneNumber: string) {
@@ -720,7 +748,8 @@ export function listConversations(accountId?: string) {
       FROM conversations c
       LEFT JOIN contacts ct ON ct.id = c.contact_id
       WHERE (? IS NULL OR c.account_id = ?)
-      ORDER BY c.pinned DESC, c.last_message_at DESC`,
+      ORDER BY c.pinned DESC, c.last_message_at DESC
+      LIMIT 2000`,
     )
     .all(accountId ?? null, accountId ?? null) as unknown as (ConversationRow & {
     _ct_id: string | null;
@@ -1496,7 +1525,8 @@ export function runMaintenance(): void {
     if (syncJobs.size > 400) {
       const drop = syncJobs.size - 300;
       let removed = 0;
-      for (const key of syncJobs.keys()) {
+      for (const [key, job] of [...syncJobs.entries()]) {
+        if (job.status === 'running') continue;
         syncJobs.delete(key);
         removed += 1;
         if (removed >= drop) break;
@@ -1761,8 +1791,39 @@ export function restoreSyncJobs(): void {
         /* skip a corrupt row */
       }
     }
+    // The conversation summary carries its own sync_status; a run interrupted by
+    // a restart used to leave that row at "running" forever, so 设置 → 同步
+    // showed "同步中 x/y" permanently and the sync button stayed disabled.
+    try {
+      getDb().prepare("UPDATE conversations SET sync_status = 'error' WHERE sync_status = 'running'").run();
+    } catch {
+      /* best effort */
+    }
   } catch {
     /* the table may not exist yet on a brand-new database */
+  }
+}
+
+/**
+ * Fails sync jobs that have been "running" far longer than any real history
+ * walk (a gateway read that never settles used to pin the banner forever).
+ */
+const SYNC_STUCK_MS = 15 * 60_000;
+export function reapStuckSyncJobs(): void {
+  const now = Date.now();
+  for (const job of syncJobs.values()) {
+    if (job.status !== 'running') continue;
+    if (now - job.startedAt < SYNC_STUCK_MS) continue;
+    job.status = 'error';
+    job.error = '同步超时（网关长时间无响应），请重新同步';
+    job.finishedAt = now;
+    updateSyncJob(job);
+    try {
+      getDb().prepare("UPDATE conversations SET sync_status = 'error' WHERE id = ? AND sync_status = 'running'").run(job.conversationId);
+    } catch {
+      /* best effort */
+    }
+    broadcast({ type: 'sync.progress', job });
   }
 }
 
@@ -1813,11 +1874,26 @@ export async function startFullConversationSync(conversationId: string): Promise
 async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Promise<void> {
   const db = getDb();
   const active = () => syncJobs.get(conv.id) === job && Boolean(db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conv.id));
+  // Losing the job slot (evicted, replaced, conversation deleted) must not
+  // leave `sync_status = 'running'` behind: that is the "同步中" that never
+  // ended, with the retry button disabled.
+  const abandon = () => {
+    try {
+      db.prepare("UPDATE conversations SET sync_status = 'error' WHERE id = ? AND sync_status = 'running'").run(conv.id);
+    } catch {
+      /* best effort */
+    }
+    if (syncJobs.get(conv.id) === job && job.status === 'running') {
+      job.status = 'error';
+      job.error = '同步被新的任务或重启取代';
+      job.finishedAt = Date.now();
+    }
+  };
   const account = accountRow(conv.account_id)!;
   const pa = toProviderAccount(account);
   const sessionId = String(pa.config.sessionId ?? '');
   const { listMessagesPage } = await import('./providers/openwa.js');
-  if (!active()) return;
+  if (!active()) { abandon(); return; }
 
   // Privacy/group ids are not phone numbers. Only try the equivalent phone
   // dialect for a chat that is already a phone JID.
@@ -1834,7 +1910,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
   let initialPage: Awaited<ReturnType<typeof listMessagesPage>> | null = null;
   for (const candidate of candidates) {
     const page = await listMessagesPage(pa, sessionId, candidate, 100, 0);
-    if (!active()) return;
+    if (!active()) { abandon(); return; }
     initialPage = page;
     chatId = candidate;
     total = page.total;
@@ -1853,10 +1929,10 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
   let first = true;
   while (first || cursor || offset < total) {
     first = false;
-    if (!active()) return;
+    if (!active()) { abandon(); return; }
     const page = initialPage ?? await listMessagesPage(pa, sessionId, chatId, 100, cursor ? 0 : offset, cursor);
     initialPage = null;
-    if (!active()) return;
+    if (!active()) { abandon(); return; }
     if (page.messages.length === 0) break;
     let fresh = 0;
     for (const m of page.messages) {
@@ -1890,7 +1966,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
     if (offset > 10000) break;
   }
 
-  if (!active()) return;
+  if (!active()) { abandon(); return; }
 
   // Refresh name / push name / avatar / number; for groups this also refreshes the picture.
   try {
@@ -1899,7 +1975,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
     /* best effort */
   }
 
-  if (!active()) return;
+  if (!active()) { abandon(); return; }
   job.status = 'done';
   job.finishedAt = Date.now();
   db.prepare('UPDATE conversations SET sync_status = ?, sync_total = ?, sync_fetched = ?, last_synced_at = ? WHERE id = ?').run(
@@ -1917,7 +1993,7 @@ async function runFullConversationSync(conv: ConversationRow, job: SyncJob): Pro
 export async function sendMediaMessage(
   accountId: string,
   conversationId: string,
-  file: { buffer: Buffer; mimetype: string; filename?: string; caption?: string; clientId?: string },
+  file: { buffer: Buffer; mimetype: string; filename?: string; caption?: string; clientId?: string; replyToWaId?: string },
 ) {
   const db = getDb();
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND account_id = ?').get(conversationId, accountId) as unknown as
@@ -1935,12 +2011,14 @@ export async function sendMediaMessage(
       : file.mimetype.startsWith('audio/')
         ? 'audio'
         : 'document';
+  const quotedWaId = String(file.replyToWaId ?? '').trim();
   const sent = await provider.sendMedia(toProviderAccount(account), conv.wa_chat_id, {
     kind,
     base64: file.buffer.toString('base64'),
     mimetype: file.mimetype,
     filename: file.filename,
     caption: file.caption,
+    quotedMessageId: quotedWaId || undefined,
   }, file.clientId);
   const id = uid('m');
   const at = Date.now();
@@ -1977,6 +2055,21 @@ export async function sendMediaMessage(
     : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
   if (!row) row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow | undefined;
   if (!row) throw new Error('消息已发送，但本地记录写入失败');
+  if (quotedWaId) {
+    let quotedText = '';
+    try {
+      const quoted = db
+        .prepare('SELECT text, translation FROM messages WHERE conversation_id = ? AND wa_message_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(conv.id, quotedWaId) as { text?: string; translation?: string | null } | undefined;
+      quotedText = String(quoted?.translation || quoted?.text || '').slice(0, 200);
+    } catch {
+      /* preview is best effort */
+    }
+    db.prepare(
+      'UPDATE messages SET reply_to_wa_id = COALESCE(reply_to_wa_id, ?), reply_to_text = COALESCE(reply_to_text, ?) WHERE id = ?',
+    ).run(quotedWaId, quotedText || null, row.id);
+    row = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as unknown as MessageRow;
+  }
   // The webhook row can carry OpenWA's wrong classification (an XLSX arriving as
   // "voice"). We know what we sent, so normalise it back before it is shown.
   if (
@@ -2057,6 +2150,14 @@ export async function markConversationRead(conversationId: string) {
   // Clear locally FIRST: a gateway round-trip opens a window in which an inbound
   // message can increment unread, and the update below would wipe it again.
   db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
+  // Other devices must lose the badge immediately; a phone that stays "unread"
+  // until the next list poll looked like the read never took.
+  try {
+    const snapshot = conversationDto(conversationId);
+    if (snapshot) broadcast({ type: 'conversation.updated', conversation: snapshot });
+  } catch {
+    /* the badge is cosmetic; never fail a read over it */
+  }
   const account = accountRow(conv.account_id);
   if (account) {
     const provider = await providerFor(toProviderAccount(account));
@@ -4530,6 +4631,16 @@ function forgetGroupDetails(accountId: string, conversationId: string): void {
   getDb().prepare('DELETE FROM settings WHERE key = ?').run(key);
 }
 
+/** Drops the cached roster so the next details read refreshes from the gateway
+ *  while still painting the saved copy (used by group.join/leave/update). */
+export function invalidateGroupDetails(conversationId: string): void {
+  const row = getDb().prepare('SELECT account_id FROM conversations WHERE id = ?').get(conversationId) as
+    | { account_id: string }
+    | undefined;
+  if (!row) return;
+  groupDetailsCache.delete(`groupDetails:${row.account_id}:${conversationId}`);
+}
+
 function memberJid(value: any): string {
   const raw = typeof value === 'string' ? value : value?._serialized ?? value?.id?._serialized ?? value?.id ?? '';
   const id = String(raw).replace(/:\d+(?=@)/, '').replace(/@s\.whatsapp\.net$/i, '@c.us');
@@ -5486,7 +5597,15 @@ export async function sendMessage(
   const row = (stored
     ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
     : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
-  const finalRow = row ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
+  let finalRow = row ?? (db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow);
+  if (quotedWaId) {
+    // The gateway echo can insert the row before us; INSERT OR IGNORE then
+    // leaves the quote reference empty. Fill it in on whichever row exists.
+    db.prepare(
+      'UPDATE messages SET reply_to_wa_id = COALESCE(reply_to_wa_id, ?), reply_to_text = COALESCE(reply_to_text, ?) WHERE id = ?',
+    ).run(quotedWaId, quotedText || null, finalRow.id);
+    finalRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(finalRow.id) as unknown as MessageRow;
+  }
   db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
 
   const conversationSnapshot = conversationDto(conv.id);

@@ -494,13 +494,16 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   /** Bounded per-conversation cache: keep the newest 800, evict whole
    * conversations LRU-style past 50 so a night of messages can't grow it. */
   const cacheMessages = useCallback((id: string, list: Message[]) => {
-    // 3000 instead of 800: "load earlier" appends to the front, and a trim to
-    // the newest 800 would immediately throw those older pages away.
-    const trimmed = list.length > 3000 ? list.slice(-3000) : list;
+    // 3000 when the chat is open: "load earlier" appends to the front, and a
+    // trim to the newest 800 would immediately throw those older pages away.
+    // Background chats only need a screenful, so they are trimmed hard: 50 x
+    // 3000 message objects kept ~150k rows in memory on a low-end phone.
+    const limit = id === activeRef.current?.id ? 3000 : 800;
+    const trimmed = list.length > limit ? list.slice(-limit) : list;
     const cache = messagesCache.current;
     cache.delete(id);
     cache.set(id, trimmed);
-    while (cache.size > 50) {
+    while (cache.size > 25) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
@@ -957,6 +960,22 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           setAccounts((prev) =>
             prev.map((a) => (a.id === (evt.accountId ?? evt.account?.id) ? { ...a, ...(evt.account ?? {}), status: String(evt.status ?? evt.account?.status ?? a.status) } : a)),
           );
+        } else if (evt.type === 'account.restriction') {
+          showToast(
+            evt.active ? 'err' : 'ok',
+            evt.active
+              ? `WhatsApp 对该账号有限制：${evt.kind || ''} ${evt.code || ''}`.trim()
+              : 'WhatsApp 对账号的限制已解除',
+          );
+        } else if (evt.type === 'account.reconnect') {
+          showToast('err', `账号反复重连（第 ${evt.attempts ?? 0} 次），请检查网关或网络`);
+        } else if (evt.type === 'call.received') {
+          showToast('ok', `📞 来电：${evt.from ?? ''}${evt.isVideo ? '（视频）' : ''}`);
+        } else if (evt.type === 'call.ended') {
+          const outcome = String(evt.outcome ?? '');
+          showToast('ok', outcome === 'rejected' ? '已拒接的来电结束' : outcome === 'missed' ? '未接来电' : '来电已结束');
+        } else if (evt.type === 'group.join_request') {
+          showToast('ok', '有新的入群申请');
         } else if (evt.type === 'translate.error') {
           showToast('err', `翻译失败：${evt.error}`);
         }

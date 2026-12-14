@@ -116,12 +116,10 @@ function Ticks({ status, onClick }: { status: string; onClick?: () => void }) {
   const clickable = Boolean(onClick);
   const content = (() => {
     if (status === 'pending')
-      return (
-        <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
-          <circle cx="6" cy="6" r="4.6" />
-          <path d="M6 3.6v2.6l1.8 1" />
-        </svg>
-      );
+      // A just-composed bubble already shows "sent" visually: the clock made a
+      // 1-2s gateway round trip look like the message was stuck. Dimmed until
+      // the server confirms, then the real ticks take over.
+      return <IconCheck size={14} />;
     if (status === 'read') return <IconChecks size={14} />;
     if (status === 'delivered') return <IconChecks size={14} />;
     return <IconCheck size={14} />;
@@ -129,7 +127,7 @@ function Ticks({ status, onClick }: { status: string; onClick?: () => void }) {
   if (clickable) {
     return (
       <button
-        className={`ticks ${status === 'read' ? 'read' : ''} ticks-btn`}
+        className={`ticks ${status === 'read' ? 'read' : ''}${status === 'pending' ? ' pending' : ''} ticks-btn`}
         title={status === 'read' ? '已读 · 点击查看详情' : status === 'pending' ? '发送中' : '已送达 · 点击查看详情'}
         onClick={onClick}
       >
@@ -137,7 +135,7 @@ function Ticks({ status, onClick }: { status: string; onClick?: () => void }) {
       </button>
     );
   }
-  return <span className={`ticks ${status === 'read' ? 'read' : ''}`}>{content}</span>;
+  return <span className={`ticks ${status === 'read' ? 'read' : ''}${status === 'pending' ? ' pending' : ''}`}>{content}</span>;
 }
 
 interface Props {

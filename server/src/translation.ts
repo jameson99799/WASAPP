@@ -275,7 +275,7 @@ async function requestTranslation(
 ): Promise<string> {
   // Cap generation length: relays + reasoning models otherwise happily burn
   // thousands of tokens on a one-line message, which is the main "slow" factor.
-  const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
+  const maxTokens = Math.min(4096, Math.max(320, Math.ceil(text.length * 1.6) + 96));
   const buildBody = (withLimit: boolean) => ({
     model: cfg.model,
     temperature: cfg.temperature ?? 0.2,
@@ -479,7 +479,7 @@ export async function streamTranslateText(
     }
   }
 
-  const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
+  const maxTokens = Math.min(4096, Math.max(320, Math.ceil(text.length * 1.6) + 96));
 
   /** Runs one streaming request; `plain` drops the custom prompt for refusals. */
   const run = async (plain: boolean, withLimit: boolean, emit: (partial: string) => void): Promise<string> => {

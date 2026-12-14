@@ -1932,6 +1932,23 @@ test('a reload shows the cached chat tail while the message page is loading', as
   scenario.messageReads = [];
 });
 
+test('opening a chat and receiving a message keep the newest bubble at the bottom', async (t) => {
+  const page = await pageFor(t);
+  for (let i = 0; i < 40; i += 1) scenario.messages['chat-a'].push({ ...message('chat-a', `Bulk message ${i}`, `bulk-${i}`), createdAt: 1100 + i });
+  await openChat(page, 'A');
+  await page.waitForNetworkIdle();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const distance = () => page.evaluate(() => {
+    const el = document.querySelector('.messages');
+    return el.scrollHeight - el.scrollTop - el.clientHeight;
+  });
+  assert.ok((await distance()) <= 4, 'open lands on the newest message');
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-a', message: { ...message('chat-a', 'Newest live message', 'live-new'), createdAt: 5000 } }));
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Newest live message'));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.ok((await distance()) <= 4, 'a live message stays pinned to the bottom');
+});
+
 test('muted conversations never raise notifications', async (t) => {
   const page = await pageFor(t, { muteChatA: true, forceHidden: true });
   await page.waitForFunction(() => document.querySelector('.conv.muted-chat'), 'muted chip style applied');

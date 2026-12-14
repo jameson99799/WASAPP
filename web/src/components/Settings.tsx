@@ -6,7 +6,7 @@ import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
 import {
   Avatar, Field, IconBook, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
-  IconRefresh, IconTerminal, IconTrash, Sheet,
+  IconRefresh, IconTerminal, IconTrash, IconZap, Sheet,
 } from './ui';
 interface Props {
   accounts: Account[];
@@ -1074,6 +1074,18 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     };
   }, [qr?.account.id]);
 
+  async function forceKill(acc: Account) {
+    const name = String(acc.name ?? "");
+    if (!window.confirm("强制结束「" + name + "」的网关引擎并重新启动？用于引擎卡死、二维码不出、状态不动的情况；不会解绑手机，也不需要重新扫码。")) return;
+    try {
+      await post("/accounts/" + acc.id + "/force-kill");
+      onToast("ok", "已强制重启引擎，状态会在十几秒内更新");
+      await onRefresh();
+    } catch (e: any) {
+      onToast("err", e.message ?? "强制重启失败");
+    }
+  }
+
   function openNewAi() {
     setAiForm(emptyAi);
     setFormModels([]);
@@ -1794,6 +1806,11 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                     <button className="icon-btn" title="诊断连接（数据库状态 vs 网关实时状态）" disabled={diagBusy} onClick={() => void diagnose(acc)}>
                       <IconTerminal size={16} />
                     </button>
+                    {acc.provider === 'openwa' && (
+                      <button className="icon-btn" title="强制重启引擎（卡死时使用）" onClick={() => void forceKill(acc)}>
+                        <IconZap size={16} />
+                      </button>
+                    )}
                     {!isStaff && <button className="icon-btn" onClick={() => removeAccount(acc)}><IconTrash size={16} /></button>}
                   </div>
                 </div>

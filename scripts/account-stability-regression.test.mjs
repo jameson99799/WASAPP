@@ -248,6 +248,92 @@ test('a session that was never linked is left for the operator to scan', async (
   assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'qr_ready');
 });
 
+function insertOutbound(convId, accountId, waId, status = 'sent') {
+  getDb().prepare(
+    'INSERT INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+  ).run('msg-' + waId, convId, accountId, waId, '15550002222@c.us', 'out', 'text', 'sent text', status, Date.now());
+}
+
+async function webhook(accountId, event, data) {
+  return app.inject({
+    method: 'POST',
+    url: `/api/webhooks/openwa/${accountId}?secret=${encodeURIComponent(String(process.env.WEBHOOK_SECRET))}`,
+    payload: { event, data },
+  });
+}
+
+test('chat.update mirrors a mute/archive made on the phone', async () => {
+  const account = openwaAccount('chat-update', 'sess-chatupdate');
+  const conv = service.ensureConversation(account.id, '15550002222@c.us', 'Chat update contact');
+  const muted = await webhook(account.id, 'chat.update', { sessionId: 'sess-chatupdate', chatId: '15550002222@c.us', muted: true, archived: false, changedAt: Date.now() });
+  assert.equal(muted.statusCode, 200);
+  assert.equal(service.conversationDto(conv.id).muted, true);
+  await webhook(account.id, 'chat.update', { sessionId: 'sess-chatupdate', chatId: '15550002222@c.us', muted: false, archived: true, changedAt: Date.now() });
+  assert.equal(service.conversationDto(conv.id).muted, false);
+  assert.equal(service.conversationDto(conv.id).archived, true);
+});
+
+test('a 1:1 message.receipt advances the tick; group receipts do not', async () => {
+  const account = openwaAccount('receipts', 'sess-receipts');
+  const dm = service.ensureConversation(account.id, '15550002222@c.us', 'Receipt contact');
+  insertOutbound(dm.id, account.id, 'wam-dm-1', 'sent');
+  const first = await webhook(account.id, 'message.receipt', { messageId: 'wam-dm-1', chatId: '15550002222@c.us', participant: '15550002222@c.us', status: 'read' });
+  assert.equal(first.statusCode, 200);
+  const dmRow = getDb().prepare('SELECT status FROM messages WHERE wa_message_id = ?').get('wam-dm-1').status;
+  assert.equal(dmRow, 'read');
+  const group = service.ensureConversation(account.id, '120363000000000001@g.us', 'Receipt group', true);
+  insertOutbound(group.id, account.id, 'wam-group-1', 'sent');
+  await webhook(account.id, 'message.receipt', { messageId: 'wam-group-1', chatId: '120363000000000001@g.us', participant: '15550002222@c.us', status: 'read' });
+  const groupRow = getDb().prepare('SELECT status FROM messages WHERE wa_message_id = ?').get('wam-group-1').status;
+  assert.equal(groupRow, 'sent', 'group ticks follow the aggregate ack only');
+});
+
+test('restoring sync jobs clears a stale running status', async () => {
+  const account = openwaAccount('sync-restore', 'sess-syncrestore');
+  const conv = service.ensureConversation(account.id, '15550002222@c.us', 'Sync restore contact');
+  getDb().prepare('UPDATE conversations SET sync_status = ? WHERE id = ?').run('running', conv.id);
+  getDb().prepare('INSERT INTO sync_jobs (conversation_id, payload, updated_at) VALUES (?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET payload = excluded.payload').run(
+    conv.id,
+    JSON.stringify({ conversationId: conv.id, status: 'running', total: 0, fetched: 0, inserted: 0, startedAt: Date.now() }),
+    Date.now(),
+  );
+  service.restoreSyncJobs();
+  assert.equal(getDb().prepare('SELECT sync_status FROM conversations WHERE id = ?').get(conv.id).sync_status, 'error');
+  assert.equal(service.getSyncJob(conv.id)?.status, 'error');
+});
+
+test('force-kill restarts the engine through the gateway', async () => {
+  const account = openwaAccount('force-kill', 'sess-forcekill');
+  const response = await app.inject({
+    method: 'POST',
+    url: `/api/accounts/${account.id}/force-kill`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(response.statusCode, 200);
+  const state = sessions.get('sess-forcekill');
+  assert.ok(state.hits.some((hit) => hit.action === 'force-kill'), 'the gateway was asked to kill the engine');
+  let started = false;
+  for (let i = 0; i < 100; i += 1) {
+    started = state.hits.some((hit) => hit.action === 'start-count');
+    if (started) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(started, 'the engine is started again');
+});
+
+test('media sent as a reply keeps the quote', async () => {
+  const account = openwaAccount('media-reply', 'sess-mediareply');
+  const conv = service.ensureConversation(account.id, '15550002222@c.us', 'Media reply contact');
+  const original = service.ingest(account.id, { waChatId: '15550002222@c.us', waMessageId: 'wam-media-original', text: 'Original media question', type: 'text', timestamp: 1700000000000 }, { silent: true, translate: false });
+  const sent = await service.sendMediaMessage(account.id, conv.id, {
+    buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+    mimetype: 'image/jpeg',
+    filename: 'photo.jpg',
+    replyToWaId: original.waMessageId,
+  });
+  assert.equal(sent.replyTo.waMessageId, original.waMessageId);
+  assert.match(sent.replyTo.text, /Original media question/);
+});
 test('a staff list read also self-heals a stale stored status', async () => {
   const account = openwaAccount('staff-owned', 'sess-heal');
   getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('qr_ready', account.id);

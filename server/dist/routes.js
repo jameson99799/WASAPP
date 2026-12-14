@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
-import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, getStatusDetail, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, getStatusDetail, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
@@ -415,6 +415,17 @@ export async function registerRoutes(app) {
             return denyStaff(reply);
         try {
             return await accountDiagnostics(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/force-kill', async (req, reply) => {
+        const own = staffAccountId(req);
+        if (own !== undefined && own !== String(req.params.id))
+            return denyStaff(reply);
+        try {
+            return await forceKillAccount(String(req.params.id));
         }
         catch (e) {
             return fail(reply, e);
@@ -868,6 +879,7 @@ export async function registerRoutes(app) {
             let filename;
             let caption;
             let clientId;
+            let replyToWaId;
             if (req.isMultipart()) {
                 // FormData upload: the file arrives raw from disk — no base64/dataURL
                 // doubling in client or server memory.
@@ -883,6 +895,9 @@ export async function registerRoutes(app) {
                     else if (part.fieldname === 'clientId') {
                         clientId = String(part.value ?? '').slice(0, 200) || undefined;
                     }
+                    else if (part.fieldname === 'replyToWaId') {
+                        replyToWaId = String(part.value ?? '').slice(0, 200) || undefined;
+                    }
                 }
             }
             else {
@@ -895,6 +910,7 @@ export async function registerRoutes(app) {
                 filename = body.filename ? String(body.filename) : undefined;
                 caption = body.caption ? String(body.caption) : undefined;
                 clientId = body.clientId ? String(body.clientId).slice(0, 200) : undefined;
+                replyToWaId = body.replyToWaId ? String(body.replyToWaId).slice(0, 200) : undefined;
             }
             if (!buffer || buffer.length === 0)
                 return reply.code(400).send({ error: '文件为空' });
@@ -906,6 +922,7 @@ export async function registerRoutes(app) {
                 filename,
                 caption,
                 clientId,
+                replyToWaId,
             });
         }
         catch (e) {
@@ -2012,6 +2029,142 @@ export async function registerRoutes(app) {
                     broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
                 }
             }
+            return { ok: true };
+        }
+        // ---- chat.update: mute/archive changed on the phone or another client --
+        if (eventName === 'chat.update') {
+            const data = payload.data ?? {};
+            const rawChat = String(data.chatId ?? '');
+            if (!rawChat)
+                return { ok: true, ignored: true };
+            const chatId = rawChat
+                .replace(/:\d+@/, '@')
+                .replace(/@s\.whatsapp\.net$/i, '@c.us');
+            const bare = chatId.replace(/@.*$/, '');
+            const db = getDb();
+            const conv = db.prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?').get(accountId, chatId) ||
+                db.prepare('SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND (ct.wa_id = ? OR ct.lid = ?)').get(accountId, bare, bare);
+            if (!conv)
+                return { ok: true, ignored: true };
+            const sets = [];
+            const params = [];
+            if (typeof data.muted === 'boolean') {
+                sets.push('muted = ?');
+                params.push(data.muted ? 1 : 0);
+            }
+            if (typeof data.archived === 'boolean') {
+                sets.push('archived = ?');
+                params.push(data.archived ? 1 : 0);
+            }
+            if (sets.length === 0)
+                return { ok: true, ignored: true };
+            db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params, conv.id);
+            broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
+            return { ok: true };
+        }
+        // ---- message.receipt: one recipient received/read a sent message -------
+        if (eventName === 'message.receipt') {
+            const data = payload.data ?? {};
+            const waId = String(data.messageId ?? data.id ?? '');
+            const requested = String(data.status ?? '').toLowerCase();
+            if (!waId || !['delivered', 'read', 'played'].includes(requested))
+                return { ok: true, ignored: true };
+            const db = getDb();
+            const row = findMessageByWaId(db, accountId, waId);
+            if (!row)
+                return { ok: true, ignored: true };
+            const conv = db.prepare('SELECT is_group FROM conversations WHERE id = ?').get(row.conversation_id);
+            const next = requested === 'delivered' ? 'delivered' : 'read';
+            // Group receipts are per member; the aggregate message.ack already decides
+            // the group tick, so per-member receipts only feed the receipt sheet.
+            if (conv && !conv.is_group) {
+                const current = WEBHOOK_STATUS_ORDER.indexOf(String(row.status));
+                if (WEBHOOK_STATUS_ORDER.indexOf(next) > current) {
+                    db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(next, row.id);
+                    const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id);
+                    broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
+                }
+            }
+            else {
+                broadcast({
+                    type: 'message.receipt',
+                    conversationId: row.conversation_id,
+                    messageId: row.id,
+                    participant: String(data.participant ?? ''),
+                    status: requested,
+                });
+            }
+            return { ok: true };
+        }
+        // ---- group.join / leave / update / join_request: refresh the roster -----
+        if (eventName === 'group.join' || eventName === 'group.leave' || eventName === 'group.update') {
+            const rawGroup = String((payload.data ?? {}).groupId ?? '');
+            if (!rawGroup)
+                return { ok: true, ignored: true };
+            const chatId = rawGroup.replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/i, '@c.us');
+            const conv = getDb()
+                .prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
+                .get(accountId, chatId);
+            if (conv) {
+                invalidateGroupDetails(conv.id);
+                broadcast({ type: 'conversation.details', conversationId: conv.id });
+            }
+            return { ok: true };
+        }
+        if (eventName === 'group.join_request') {
+            const rawGroup = String((payload.data ?? {}).groupId ?? '');
+            if (!rawGroup)
+                return { ok: true, ignored: true };
+            const chatId = rawGroup.replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/i, '@c.us');
+            const conv = getDb()
+                .prepare('SELECT id FROM conversations WHERE account_id = ? AND wa_chat_id = ?')
+                .get(accountId, chatId);
+            if (conv) {
+                invalidateGroupDetails(conv.id);
+                broadcast({ type: 'conversation.details', conversationId: conv.id });
+                broadcast({ type: 'group.join_request', conversationId: conv.id });
+            }
+            return { ok: true };
+        }
+        // ---- poll.vote: a voter changed their selection --------------------------
+        if (eventName === 'poll.vote') {
+            const data = payload.data ?? {};
+            const pollId = String(data.pollMessageId ?? data.messageId ?? '');
+            const row = pollId ? findMessageByWaId(getDb(), accountId, pollId) : undefined;
+            if (row) {
+                broadcast({
+                    type: 'poll.vote',
+                    conversationId: row.conversation_id,
+                    messageId: row.id,
+                    voterId: String(data.voterId ?? ''),
+                    selectedOptions: Array.isArray(data.selectedOptions) ? data.selectedOptions.map(String) : [],
+                });
+            }
+            return { ok: true };
+        }
+        // ---- session restriction / reconnect loop: warn the operator ------------
+        if (eventName === 'session.restriction' || eventName === 'session.reconnect_loop') {
+            const data = payload.data ?? {};
+            broadcast({
+                type: eventName === 'session.restriction' ? 'account.restriction' : 'account.reconnect',
+                accountId,
+                ...(eventName === 'session.restriction'
+                    ? { active: Boolean(data.active), kind: String(data.kind ?? ''), code: String(data.code ?? ''), expiresAt: data.expiresAt ?? null }
+                    : { attempts: Number(data.attempts ?? 0), nextDelayMs: Number(data.nextDelayMs ?? 0) }),
+            });
+            return { ok: true };
+        }
+        // ---- calls: surface ringing / outcome (no call UI yet, just an alert) ---
+        if (eventName === 'call.received' || eventName === 'call.accepted' || eventName === 'call.rejected' || eventName === 'call.missed') {
+            const data = payload.data ?? {};
+            broadcast({
+                type: eventName === 'call.received' ? 'call.received' : 'call.ended',
+                accountId,
+                from: String(data.from ?? ''),
+                isVideo: Boolean(data.isVideo),
+                outcome: String(data.outcome ?? ''),
+                callId: String(data.callId ?? ''),
+            });
             return { ok: true };
         }
         if (payload?.event === 'presence.update') {
@@ -3283,7 +3436,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.72',
+        version: '0.9.73',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

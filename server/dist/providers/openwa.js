@@ -119,10 +119,18 @@ function scheduledRead(account, path, timeoutMs, attempt, lane = 'sync') {
         // Each lane has its own tail. If several lanes sleep until the same
         // nextAt/cooldown deadline, they must recheck after waking: otherwise all
         // of them start together and bypass the shared gateway pacing.
+        // A timer that resolves without the clock advancing (fake timers in tests,
+        // a throttled background tab) would otherwise spin this loop and allocate
+        // until the cooldown expired — 4 GB of promises in 30 s. Real timers always
+        // advance, so the escape hatch is never taken in production.
+        let fruitless = 0;
         while (true) {
-            const wait = Math.max(queue.nextAt, queue.blockedUntil) - Date.now();
+            const target = Math.max(queue.nextAt, queue.blockedUntil);
+            const wait = target - Date.now();
             if (wait > 0) {
                 await sleep(wait);
+                if (Date.now() < target && ++fruitless > 5)
+                    break;
                 continue;
             }
             const now = Date.now();
@@ -219,11 +227,27 @@ export async function registerWebhook(account, sessionId, url, secret) {
             'message.revoked',
             'message.edited',
             'message.reaction',
+            // Per-recipient receipts (groups + played voice notes); not in "*".
+            'message.receipt',
+            // Mute/archive changed on the phone or another client.
+            'chat.update',
             'presence.update',
+            'group.join',
+            'group.leave',
+            'group.update',
+            'group.join_request',
+            'poll.vote',
             'session.status',
             'session.authenticated',
             'session.disconnected',
+            'session.restriction',
+            'session.reconnect_loop',
             'call.received',
+            'call.accepted',
+            'call.rejected',
+            'call.missed',
+            // Opt-in: contact story posts (hasMedia only, media fetched separately).
+            'status.received',
         ];
         // Reuse the existing webhook instead of stacking duplicates; older versions registered
         // only message.received, so the event list must be updated in place.
@@ -559,8 +583,18 @@ export const openWaProvider = {
             // gateway: its DELETE removed the credentials. Recreate it under the
             // same account name so scanning the QR again merges straight back into
             // this CRM account (all local chats/messages are untouched).
-            const probe = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'fast');
+            let probe = null;
+            try {
+                probe = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'fast');
+            }
+            catch {
+                // The gateway timed out / the connection dropped. A failed read says
+                // nothing about the session itself: restarting the engine here is what
+                // made a healthy account look like it was "掉线/在线" every minute.
+                throw Object.assign(new Error('网关暂时无法访问，未重启引擎；请稍后重试或检查 OpenWA'), { code: 'GATEWAY_UNREACHABLE' });
+            }
             if (probe.res.status === 404) {
+                // Positively gone (logged out / deleted): recreate it.
                 sessionId = '';
             }
             else if (probe.res.ok) {
@@ -571,6 +605,11 @@ export const openWaProvider = {
                     // polling) used to make a healthy account look unstable.
                     return { status: live, sessionId };
                 }
+            }
+            else {
+                // 429 / 5xx / 401: we could not *observe* the session. Starting it
+                // blind would kill a working engine, so report instead of guessing.
+                throw gatewayError(probe.res.status, `/sessions/${sessionId}`, Number(probe.data?.retryAfter ?? 0) || undefined);
             }
         }
         if (!sessionId) {
@@ -639,6 +678,18 @@ export const openWaProvider = {
         if (!sessionId)
             return;
         await logoutSession(account, sessionId);
+    },
+    async forceKill(account, sessionId) {
+        if (!sessionId)
+            throw new Error('账号尚未连接（缺少 sessionId）');
+        const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/force-kill`, {
+            method: 'POST',
+            headers: headers(account),
+            signal: AbortSignal.timeout(30_000),
+        });
+        const data = await readJson(res);
+        if (!res.ok)
+            throw new Error(`强制结束引擎失败 ${res.status}：${JSON.stringify(data).slice(0, 160)}`);
     },
     async sendText(account, chatId, text, mentions, clientId) {
         const sessionId = String(account.config.sessionId ?? '');

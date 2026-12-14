@@ -13,6 +13,7 @@ import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
 import { MessageList } from './MessageList';
+import { useStableCallback } from '../useStableCallback';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSearch, IconSend, IconSpark, IconX,
   Sheet, timeOf,
@@ -128,6 +129,21 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const [searchBusy, setSearchBusy] = useState(false);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [mention, setMention] = useState<{ digits: string; start: number } | null>(null);
+
+  // One identity per handler: the memoized list and its bubbles must not
+  // re-render just because the composer re-rendered.
+  const handleReply = useStableCallback((m: Message) =>
+    setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text }),
+  );
+  const handleMenu = useStableCallback((m: Message) => setMenuMsg(m));
+  const handleTicks = useStableCallback((m: Message) => void loadReceipts(m));
+  const handleForward = useStableCallback((m: Message) => setForwardMsg(m));
+  const handleStartChat = useStableCallback((name: string, phone: string) => void startChatFromCard(name, phone));
+  const handleSaveContact = useStableCallback((name: string, phone: string) => void saveContactFromCard(name, phone));
+  const handleJumpToMessage = useStableCallback((waMessageId: string) => {
+    const target = messages.find((m) => m.waMessageId === waMessageId || m.id === waMessageId);
+    if (target) jumpToMessage(target.id);
+  });
   const highlightTimer = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
   /** Draft text + translated preview survives switching chats (and reloads). */
@@ -137,6 +153,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  // Last message identity: a new bubble must re-pin even when the length is
+  // unchanged (an optimistic row replaced by the server row keeps the count).
+  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : '';
   const lastScrollConvRef = useRef<string>('');
   /**
    * "Follow the newest message" mode. It stays on while the reader is at the
@@ -212,30 +231,44 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || messages.length === 0) return;
-    if (lastScrollConvRef.current !== conversation.id) {
+    const opening = lastScrollConvRef.current !== conversation.id;
+    if (opening) {
       // Opening a chat: jump straight to the newest message, no animated scroll.
       stickToBottomRef.current = true;
-      el.scrollTop = el.scrollHeight;
-      // A second pass after the browser has laid out media placeholders; the
-      // content observer also keeps following while images load.
-      requestAnimationFrame(() => {
-        if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-      });
       lastScrollConvRef.current = conversation.id;
+      pinToBottom('auto');
       return;
     }
-    // New messages while reading history must not yank the operator away from
-    // the old messages.
-    if (stickToBottomRef.current) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-  }, [messages.length, conversation.id]);
+    // Follow the newest message while the operator is at (or near) the bottom.
+    // A long history read is left alone; the jump button brings them back.
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (stickToBottomRef.current || distance < 600) {
+      stickToBottomRef.current = true;
+      pinToBottom('smooth');
+    }
+  }, [messages.length, conversation.id, lastMessageId]);
+
+  /**
+   * Pins the view to the newest message and keeps it there while late layout
+   * (media, fonts, translation) grows the content. Without the follow-up
+   * passes a fast image load left the newest bubble below the fold.
+   */
+  function pinToBottom(behavior: ScrollBehavior = 'auto') {
+    const el = scrollRef.current;
+    if (!el) return;
+    const apply = () => {
+      if (stickToBottomRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    };
+    apply();
+    requestAnimationFrame(apply);
+    window.setTimeout(apply, 80);
+    window.setTimeout(apply, 320);
+    if (behavior === 'smooth') el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }
 
   function scrollToLatest(behavior: ScrollBehavior = 'smooth') {
     stickToBottomRef.current = true;
-    const el = scrollRef.current;
-    if (!el) return;
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight, behavior }));
-    });
+    pinToBottom(behavior);
   }
 
   useEffect(() => {
@@ -630,8 +663,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const top = el.scrollTop;
     // Only a real upward gesture leaves "follow newest": a programmatic smooth
     // scroll to the bottom also starts far from the bottom, and must not turn
-    // following off halfway.
-    if (top < lastScrollTopRef.current - 2 && distance > 160) stickToBottomRef.current = false;
+    // following off halfway. A 2px jitter (finger/momentum) is ignored.
+    if (top < lastScrollTopRef.current - 8 && distance > 240) stickToBottomRef.current = false;
     lastScrollTopRef.current = top;
     if (distance < 80) stickToBottomRef.current = true;
     setShowJump(distance > 400);
@@ -1424,6 +1457,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (files.length === 0) return;
+    // Attaching a file while replying keeps the quote, like WhatsApp Web.
+    const reply = replyTo;
     // FormData streams the file straight off disk — no dataURL/base64 copy in
     // JS memory, which is what OOM'd low-end phones on 30-image albums.
     const rawPost = async (path: string, form: FormData) => {
@@ -1431,6 +1466,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         method: 'POST',
         headers: { Authorization: `Bearer ${getToken()}` },
         body: form,
+        // An upload must not hang forever when the mobile link stalls.
+        signal: AbortSignal.timeout(120_000),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((data as any)?.error || `发送失败（${res.status}）`);
@@ -1447,6 +1484,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           const form = new FormData();
           form.append('file', file);
           form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+          if (reply) form.append('replyToWaId', reply.waMessageId);
           await rawPost(`/conversations/${conversation.id}/media`, form);
         } else {
           for (const file of images) {
@@ -1464,6 +1502,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         // Idempotency-Key for the gateway: a retry of this upload replays the
         // first send instead of delivering the file twice.
         form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+        if (reply) form.append('replyToWaId', reply.waMessageId);
         if (attachMode === 'sticker') {
           await post(`/conversations/${conversation.id}/sticker`, {
             base64: await readBase64(file),
@@ -1475,6 +1514,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         }
       }
       setAttachOpen(false);
+      if (reply) setReplyTo(null);
       await onRefreshMessages();
       scrollToLatest('auto');
       onToast('ok', '已发送');
@@ -1903,9 +1943,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         onWheel={(e) => {
           if (e.deltaY < 0) stickToBottomRef.current = false;
         }}
-        onTouchMove={() => {
-          stickToBottomRef.current = false;
-        }}
       >
         <div className="messages-content" ref={contentRef}>
         {messagesError ? (
@@ -1940,19 +1977,16 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           onTranslate={translateOne}
           onVoiceTranslate={showVoiceTranslation}
           onReact={react}
-          onReply={(m) => setReplyTo({ id: m.id, waMessageId: m.waMessageId ?? '', text: m.text })}
-          onMenu={(m) => setMenuMsg(m)}
-          onTicks={(m) => void loadReceipts(m)}
-          onForward={(m) => setForwardMsg(m)}
-          onStartChat={(name, phone) => void startChatFromCard(name, phone)}
-          onSaveContact={(name, phone) => void saveContactFromCard(name, phone)}
+          onReply={handleReply}
+          onMenu={handleMenu}
+          onTicks={handleTicks}
+          onForward={handleForward}
+          onStartChat={handleStartChat}
+          onSaveContact={handleSaveContact}
           shownTranslations={shownTranslations}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
-          onJumpToMessage={(waMessageId) => {
-            const target = messages.find((m) => m.waMessageId === waMessageId || m.id === waMessageId);
-            if (target) jumpToMessage(target.id);
-          }}
+          onJumpToMessage={handleJumpToMessage}
         />
         {showJump && (
           <button

@@ -36,6 +36,7 @@ export async function wsUrl(tokenValue: string): Promise<string> {
     const res = await fetch(`${apiBase}/api/ws-ticket`, {
       method: 'POST',
       headers: tokenValue ? { Authorization: `Bearer ${tokenValue}` } : {},
+      signal: AbortSignal.timeout(8_000),
     });
     if (res.ok) {
       const data = (await res.json()) as { ticket?: string };

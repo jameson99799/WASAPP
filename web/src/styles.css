@@ -968,6 +968,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .msg-star { color: #f2c94c; font-size: 11px; }
 .ticks { display: inline-flex; align-items: center; color: var(--wa-tick); }
+.ticks.pending { opacity: 0.55; }
 .ticks.read { color: var(--wa-tick-read); }
 .ticks-btn { border: 0; background: none; padding: 0; }
 

@@ -26,6 +26,8 @@ export interface WhatsAppProvider {
   react?(account: ProviderAccount, chatId: string, messageId: string, emoji: string): Promise<void>;
   markRead?(account: ProviderAccount, chatId: string, messageIds?: string[]): Promise<void>;
   logout?(account: ProviderAccount): Promise<void>;
+  /** OpenWA: kill a wedged engine; the caller restarts it afterwards. */
+  forceKill?(account: ProviderAccount, sessionId: string): Promise<void>;
   sendMedia?(
     account: ProviderAccount,
     chatId: string,
