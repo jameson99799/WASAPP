@@ -306,6 +306,51 @@ function mediaPlaceholder(type: string): string {
   return `[${type}]`;
 }
 
+/** Reads the current QR without starting or restarting the session. */
+export async function readSessionQr(account: ProviderAccount, sessionId: string): Promise<{ status: string; qrCode: string } | null> {
+  if (!sessionId) return null;
+  try {
+    const { res, data } = await scheduledRead(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/qr`,
+      15_000,
+      0,
+      'fast',
+    );
+    if (!res.ok) return null;
+    return {
+      status: String(data?.status ?? '').trim(),
+      qrCode: typeof data?.qrCode === 'string' ? data.qrCode : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Read-only gateway view used by the account diagnostics endpoint. */
+export async function inspectSession(account: ProviderAccount, sessionId: string): Promise<any> {
+  if (!sessionId) return { ok: false, status: 0, error: '账号还没有会话（从未点过连接）' };
+  try {
+    const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 1, 'fast');
+    return { ok: res.ok, status: res.status, session: res.ok ? data : null, error: res.ok ? '' : JSON.stringify(data ?? {}).slice(0, 200) };
+  } catch (e: any) {
+    return { ok: false, status: 0, error: e?.message ?? String(e) };
+  }
+}
+
+/** Webhooks currently registered on one gateway session. */
+export async function listSessionWebhooks(account: ProviderAccount, sessionId: string): Promise<any[]> {
+  if (!sessionId) return [];
+  const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/webhooks`, 15_000, 1, 'fast');
+  if (!res.ok) throw new Error(`读取 webhook 失败（${res.status}）`);
+  const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.webhooks) ? data.webhooks : [];
+  return list.map((item) => ({
+    id: String(item?.id ?? ''),
+    url: String(item?.url ?? ''),
+    events: Array.isArray(item?.events) ? item.events.map(String) : [],
+  }));
+}
+
 function isOnline(status: string): boolean {
   // Exact match only: `qr_ready` contains "ready" but means the opposite (the
   // session is waiting for a scan). A substring test here made connect()
@@ -563,6 +608,14 @@ export const openWaProvider: WhatsAppProvider = {
       const probe = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'fast');
       if (probe.res.status === 404) {
         sessionId = '';
+      } else if (probe.res.ok) {
+        const live = String(probe.data?.status ?? '').trim();
+        if (isOnline(live)) {
+          // Already linked. Starting the engine again restarts the session and
+          // the phone shows a re-link — repeated "connect" presses (or QR
+          // polling) used to make a healthy account look unstable.
+          return { status: live, sessionId };
+        }
       }
     }
     if (!sessionId) {

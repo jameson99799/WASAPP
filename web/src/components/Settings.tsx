@@ -6,7 +6,7 @@ import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
 import {
   Avatar, Field, IconBook, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
-  IconRefresh, IconTrash, Sheet,
+  IconRefresh, IconTerminal, IconTrash, Sheet,
 } from './ui';
 interface Props {
   accounts: Account[];
@@ -864,6 +864,36 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   const [staffBindName, setStaffBindName] = useState('');
   const [staffBindBusy, setStaffBindBusy] = useState(false);
   const [qr, setQr] = useState<{ account: Account; qrCode?: string; status: string } | null>(null);
+  /** Read-only diagnostics sheet: database status vs the live gateway. */
+  const [diag, setDiag] = useState<{ name: string; lines: [string, string][] } | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+
+  async function diagnose(acc: Account) {
+    if (diagBusy) return;
+    setDiagBusy(true);
+    try {
+      const d = await get<any>(`/accounts/${acc.id}/diagnostics`);
+      const gw = d.gateway;
+      const hooks: any[] = Array.isArray(d.webhooks) ? d.webhooks : [];
+      const lines: [string, string][] = [
+        ['数据库状态', `${statusLabel(d.account.status)}（${d.account.status}）`],
+        ['网关实时状态', gw ? (gw.reachable ? String(gw.liveStatus ?? '（会话存在，无状态字段）') : `不可达：${gw.error || gw.httpStatus}`) : '尚未创建会话'],
+        ['会话 ID', d.account.sessionId || '未创建'],
+        ['网关地址', d.account.baseUrl || '未填写'],
+        ['API Key', d.account.apiKeyPresent ? '已配置' : '缺失'],
+        ['绑定的员工', d.staff?.length ? d.staff.map((s: any) => s.label).join('、') : '无（管理员账号）'],
+        ['Webhook', hooks.length ? `${hooks.length} 个` : (d.webhooksError || '未注册')],
+        ['消息事件', hooks.some((h) => h.messages) ? '已订阅' : '未订阅'],
+        ['状态事件', hooks.some((h) => h.status) ? '已订阅' : '未订阅'],
+        ['状态观测时间', d.statusObservedAt ? new Date(d.statusObservedAt).toLocaleString() : '—'],
+      ];
+      setDiag({ name: d.account.name, lines });
+    } catch (e: any) {
+      onToast('err', e.message ?? '诊断失败');
+    } finally {
+      setDiagBusy(false);
+    }
+  }
   const [pairPhone, setPairPhone] = useState('');
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [pairBusy, setPairBusy] = useState(false);
@@ -1714,6 +1744,9 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                     <button className="icon-btn" title="刷新状态" onClick={() => refreshStatus(acc)}>
                       <IconRefresh size={16} />
                     </button>
+                    <button className="icon-btn" title="诊断连接（数据库状态 vs 网关实时状态）" disabled={diagBusy} onClick={() => void diagnose(acc)}>
+                      <IconTerminal size={16} />
+                    </button>
                     {!isStaff && <button className="icon-btn" onClick={() => removeAccount(acc)}><IconTrash size={16} /></button>}
                   </div>
                 </div>
@@ -2284,6 +2317,20 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
       </Sheet>
 
       {/* 扫码 */}
+      <Sheet open={diag !== null} title={`连接诊断 · ${diag?.name ?? ''}`} onClose={() => setDiag(null)}>
+        {diag && (
+          <div className="diag-box">
+            {diag.lines.map(([label, value]) => (
+              <p className="kv" key={label}><span>{label}</span><code>{value}</code></p>
+            ))}
+            <p className="field-hint">
+              数据库状态是 CRM 记录的值；网关实时状态是 OpenWA 现在真实回报的值。两者不一致时点「刷新状态」；
+              如果网关状态正常但收不到消息，通常是 Webhook 未注册（重新点一次「连接」即可重新注册，不会重启已连接的会话）。
+            </p>
+          </div>
+        )}
+      </Sheet>
+
       <Sheet open={qr !== null} title="扫码连接 WhatsApp" onClose={() => setQr(null)}>
         {qr && (
           <div className="qr-box">

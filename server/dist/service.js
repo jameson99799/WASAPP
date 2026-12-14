@@ -75,16 +75,31 @@ export function createAccount(input) {
         .run(id, input.name, input.provider, JSON.stringify(input.config ?? {}), status, now);
     return accountRow(id);
 }
-export function updateAccountConfig(id, config, status) {
+/**
+ * When a status observation was *started*. Two writers can overlap (a slow
+ * probe and a fast webhook); the older observation must not overwrite the
+ * newer one, otherwise an account that just linked flips back to "qr_ready"
+ * for a few seconds — the exact "不稳定" symptom.
+ */
+const statusWrittenAt = new Map();
+export function updateAccountConfig(id, config, status, startedAt = Date.now()) {
     const row = accountRow(id);
     if (!row)
         return null;
+    if (status !== undefined) {
+        const newest = statusWrittenAt.get(id) ?? 0;
+        if (startedAt < newest)
+            return row;
+        statusWrittenAt.set(id, startedAt);
+    }
     const merged = { ...JSON.parse(row.config_json || '{}'), ...config };
     getDb()
         .prepare('UPDATE accounts SET config_json = ?, status = COALESCE(?, status) WHERE id = ?')
         .run(JSON.stringify(merged), status ?? null, id);
     const updated = accountRow(id);
     if (status && status !== row.status) {
+        // journalctl -u wasapp-api | grep account-status  shows what flipped it.
+        console.info(`[account-status] ${id} (${row.name}) ${row.status} -> ${status}`);
         broadcast({ type: 'account.updated', accountId: id, status, account: { id, name: row.name, provider: row.provider, status } });
     }
     return updated;
@@ -233,14 +248,15 @@ export function connectAccount(id) {
     if (!row)
         throw new Error('账号不存在');
     return (async () => {
+        const startedAt = Date.now();
         const pa = toProviderAccount(row);
         const provider = await providerFor(pa);
         const result = await provider.connect(pa);
         if (result.sessionId) {
-            updateAccountConfig(id, { sessionId: result.sessionId }, result.status);
+            updateAccountConfig(id, { sessionId: result.sessionId }, result.status, startedAt);
         }
         else {
-            updateAccountConfig(id, {}, result.status);
+            updateAccountConfig(id, {}, result.status, startedAt);
         }
         if (row.provider === 'openwa' && result.sessionId) {
             const { registerWebhook } = await import('./providers/openwa.js');
@@ -266,13 +282,33 @@ export function accountQr(id) {
     if (!row)
         throw new Error('账号不存在');
     return (async () => {
+        const startedAt = Date.now();
         const pa = toProviderAccount(row);
         const provider = await providerFor(pa);
+        const { readSessionQr } = await import('./providers/openwa.js');
+        const sessionId = String(pa.config.sessionId ?? '');
+        // The scan sheet polls this endpoint every 2.5 s. Restarting a session that
+        // is already starting (qr_ready/authenticating) or linked rotates the QR
+        // and drops the phone's link — a healthy account looked permanently
+        // unstable. Only a session that has not been started yet is started here;
+        // any other state only reads the QR and the live status.
+        if (row.provider === 'openwa' && sessionId) {
+            const live = await provider.status(pa).catch(() => '');
+            const needsStart = !live || /^(created|disconnected|failed|closed)$/i.test(live);
+            if (!needsStart) {
+                const qr = row.provider === 'openwa'
+                    ? await readSessionQr(pa, sessionId).catch(() => null)
+                    : null;
+                if (live)
+                    updateAccountConfig(id, {}, live, startedAt);
+                return { status: live || 'connecting', qrCode: qr?.qrCode || undefined, sessionId };
+            }
+        }
         const result = await provider.connect(pa);
         if (result.sessionId)
-            updateAccountConfig(id, { sessionId: result.sessionId }, result.status);
+            updateAccountConfig(id, { sessionId: result.sessionId }, result.status, startedAt);
         else
-            updateAccountConfig(id, {}, result.status);
+            updateAccountConfig(id, {}, result.status, startedAt);
         return result;
     })();
 }
@@ -303,10 +339,13 @@ export function refreshAccountStatus(id) {
     if (!row)
         throw new Error('账号不存在');
     return (async () => {
+        // The read may sit in the gateway queue for a while; remember when the
+        // observation started so a late answer cannot undo a newer webhook state.
+        const startedAt = Date.now();
         const pa = toProviderAccount(row);
         const provider = await providerFor(pa);
         const status = await provider.status(pa);
-        updateAccountConfig(id, {}, status);
+        updateAccountConfig(id, {}, status, startedAt);
         return { status };
     })();
 }
@@ -321,6 +360,69 @@ export function accountPairingCode(id, phoneNumber) {
             throw new Error('该账号类型不支持配对码登录');
         return provider.requestPairingCode(pa, phoneNumber);
     })();
+}
+/**
+ * Everything needed to explain "this account is unstable": the stored row, the
+ * staff binding, the live gateway session and the webhooks registered on it.
+ * Read-only; the API key is reported as present/absent, never echoed.
+ */
+export async function accountDiagnostics(id) {
+    const row = accountRow(id);
+    if (!row)
+        throw new Error('账号不存在');
+    const pa = toProviderAccount(row);
+    const config = (() => {
+        try {
+            return JSON.parse(row.config_json || '{}');
+        }
+        catch {
+            return {};
+        }
+    })();
+    const sessionId = String(config.sessionId ?? '');
+    const staff = getDb()
+        .prepare('SELECT id, label, account_id FROM staff_users WHERE account_id = ?')
+        .all(id);
+    const result = {
+        account: {
+            id: row.id,
+            name: row.name,
+            provider: row.provider,
+            status: row.status,
+            archived: Number(row.archived) === 1,
+            baseUrl: String(config.baseUrl ?? ''),
+            sessionId,
+            apiKeyPresent: Boolean(config.apiKey),
+        },
+        staff: staff.map((s) => ({ id: s.id, label: s.label })),
+        // When the current status was observed (ms epoch) and by which read.
+        statusObservedAt: statusWrittenAt.get(id) ?? null,
+        now: Date.now(),
+    };
+    if (row.provider === 'openwa' && sessionId) {
+        const { inspectSession, listSessionWebhooks } = await import('./providers/openwa.js');
+        const live = await inspectSession(pa, sessionId);
+        result.gateway = {
+            reachable: live.ok,
+            httpStatus: live.status,
+            liveStatus: live.session?.status ?? null,
+            error: live.error ?? '',
+        };
+        try {
+            const hooks = await listSessionWebhooks(pa, sessionId);
+            result.webhooks = hooks.map((hook) => ({
+                url: hook.url,
+                eventCount: hook.events.length,
+                events: hook.events,
+                messages: hook.events.includes('message.received'),
+                status: hook.events.includes('session.status') || hook.events.includes('session.disconnected'),
+            }));
+        }
+        catch (e) {
+            result.webhooksError = e?.message ?? String(e);
+        }
+    }
+    return result;
 }
 export function ensureConversation(accountId, waChatId, contactName, isGroup = false) {
     const db = getDb();

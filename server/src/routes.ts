@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
 import {
+  accountDiagnostics,
   accountPairingCode,
   accountQr,
   accountRow,
@@ -455,15 +456,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- accounts ----------
   app.get('/api/accounts', async (req) => {
-    if (!isStaff(req)) {
+    const own = staffAccountId(req);
+    if (own === undefined) {
       const rows = listAccounts();
       // Self-heal stale QR states (staff scanned right before closing the app):
       // throttled probes update the DB and broadcast to every open client.
       healStaleAccountStatuses(rows);
       return rows;
     }
-    const own = staffAccountId(req);
-    return own ? listAccounts().filter((a) => a.id === own) : [];
+    // Staff get the same self-healing: otherwise their own device keeps showing
+    // the stale "等待扫码" state the admin's next list read would have fixed.
+    const mine = own ? listAccounts().filter((a) => a.id === own) : [];
+    healStaleAccountStatuses(mine);
+    return mine;
   });
 
   /**
@@ -544,6 +549,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const body = (req.body ?? {}) as any;
       if (!body.phoneNumber) return reply.code(400).send({ error: '缺少 phoneNumber' });
       return await accountPairingCode((req.params as any).id, String(body.phoneNumber));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/accounts/:id/diagnostics', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own !== undefined && own !== String((req.params as any).id)) return denyStaff(reply);
+    try {
+      return await accountDiagnostics((req.params as any).id);
     } catch (e) {
       return fail(reply, e);
     }
@@ -2045,9 +2060,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           ? 'disconnected'
           : eventName === 'session.authenticated'
             ? 'connected'
-            : String(data.status ?? 'unknown');
-      getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run(status, accountId);
-      broadcast({ type: 'account.updated', accountId, status });
+            : String(data.status ?? 'unknown').trim().toLowerCase();
+      // Only known wire states may overwrite the stored status; an unexpected
+      // token would paint the account as "unknown" and look like flapping.
+      const known = ['created', 'initializing', 'qr_ready', 'authenticating', 'ready', 'connected',
+        'disconnected', 'action_required', 'failed', 'online', 'open', 'authenticated'];
+      if (!known.includes(status)) return { ok: true, ignored: true };
+      // Goes through the same writer as probes/connect so a late probe cannot
+      // undo this newer observation, and the transition is logged/broadcast.
+      updateAccountConfig(accountId, {}, status, Date.now());
       return { ok: true };
     }
 
@@ -3281,7 +3302,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.65',
+    version: '0.9.66',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));
