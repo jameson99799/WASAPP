@@ -2049,6 +2049,9 @@ export async function registerRoutes(app) {
             if (!event)
                 return { ok: true, ignored: true };
             const message = ingest(accountId, event);
+            // Receiving a delivery proves the gateway session is alive: reconcile a
+            // stale "offline" chip in the background (throttled per account).
+            healStaleAccountStatuses([{ id: accountId, provider: String(account.provider) }]);
             return { ok: true, messageId: message?.id ?? null };
         }
         catch (e) {
@@ -3271,7 +3274,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.67',
+        version: '0.9.68',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

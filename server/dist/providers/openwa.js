@@ -188,9 +188,19 @@ async function apiGet(account, path, timeoutMs = 30_000, retries = 5, lane = 'sy
 /** Reads the session's current status from OpenWA. */
 export async function readSessionStatus(account, sessionId) {
     const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'probe');
+    // A 404 means the gateway no longer has the session. Anything else that is
+    // not a success (429 while the gateway is busy, 5xx while the engine
+    // restarts, a timeout) is TRANSIENT: it must throw instead of returning a
+    // fake status, otherwise callers persisted "error"/"unknown" and the UI
+    // showed the account as offline while it was actually linked.
+    if (res.status === 404)
+        return 'disconnected';
     if (!res.ok)
-        return res.status === 404 ? 'disconnected' : 'error';
-    return String(data.status ?? data.state ?? 'unknown');
+        throw Object.assign(new Error(`读取网关会话状态失败（${res.status}）`), { status: res.status });
+    const status = String(data?.status ?? data?.state ?? '').trim();
+    if (!status)
+        throw new Error('网关没有返回会话状态');
+    return status;
 }
 /**
  * Registers our webhook endpoint on the OpenWA session (best effort).
@@ -211,6 +221,7 @@ export async function registerWebhook(account, sessionId, url, secret) {
             'message.reaction',
             'presence.update',
             'session.status',
+            'session.authenticated',
             'session.disconnected',
             'call.received',
         ];
@@ -590,7 +601,8 @@ export const openWaProvider = {
                 throw new Error(lastError || 'OpenWA 建会话失败');
         }
         await startSession(account, sessionId);
-        let status = await readSessionStatus(account, sessionId);
+        // A failed read is transient and must not abort the connect attempt.
+        let status = await readSessionStatus(account, sessionId).catch(() => '');
         if (isOnline(status)) {
             return { status, sessionId };
         }
@@ -610,7 +622,7 @@ export const openWaProvider = {
             if (!/start|connect|init|pending|qr/i.test(status))
                 break;
             await new Promise((resolve) => setTimeout(resolve, 1500));
-            status = await readSessionStatus(account, sessionId);
+            status = await readSessionStatus(account, sessionId).catch(() => '');
             if (isOnline(status))
                 return { status, sessionId };
         }

@@ -93,10 +93,23 @@ export function createAccount(input: { name: string; provider: string; config?: 
  */
 const statusWrittenAt = new Map<string, number>();
 
+/** Only real wire states may be stored; a failed probe used to write "error". */
+const KNOWN_ACCOUNT_STATUSES = new Set([
+  'created', 'initializing', 'qr_ready', 'authenticating', 'ready', 'connected',
+  'authenticated', 'online', 'open', 'disconnected', 'action_required', 'failed', 'archived',
+]);
+
 export function updateAccountConfig(id: string, config: Record<string, any>, status?: string, startedAt = Date.now()) {
   const row = accountRow(id);
   if (!row) return null;
   if (status !== undefined) {
+    const normalized = String(status).trim().toLowerCase();
+    if (!KNOWN_ACCOUNT_STATUSES.has(normalized)) {
+      // Never persist a transport failure ("error", "unknown", "") as the state.
+      console.warn(`[account-status] ${id} ignored unexpected status "${status}"`);
+      return row;
+    }
+    status = normalized;
     const newest = statusWrittenAt.get(id) ?? 0;
     if (startedAt < newest) return row;
     statusWrittenAt.set(id, startedAt);
@@ -295,12 +308,23 @@ export function accountQr(id: string) {
     // unstable. Only a session that has not been started yet is started here;
     // any other state only reads the QR and the live status.
     if (row.provider === 'openwa' && sessionId) {
-      const live = await provider.status(pa).catch(() => '');
+      let live = '';
+      let readFailed = false;
+      try {
+        live = await provider.status(pa);
+      } catch {
+        readFailed = true;
+      }
+      if (readFailed) {
+        // Transient gateway error (busy/restarting): do NOT start or restart the
+        // engine from a QR poll. Report "connecting" and keep showing the last
+        // QR so the sheet can retry on its next tick.
+        const qr = await readSessionQr(pa, sessionId).catch(() => null);
+        return { status: 'connecting', qrCode: qr?.qrCode || undefined, sessionId };
+      }
       const needsStart = !live || /^(created|disconnected|failed|closed)$/i.test(live);
       if (!needsStart) {
-        const qr = row.provider === 'openwa'
-          ? await readSessionQr(pa, sessionId).catch(() => null)
-          : null;
+        const qr = await readSessionQr(pa, sessionId).catch(() => null);
         if (live) updateAccountConfig(id, {}, live, startedAt);
         return { status: live || 'connecting', qrCode: qr?.qrCode || undefined, sessionId };
       }
@@ -332,6 +356,31 @@ export function healStaleAccountStatuses(rows: { id: string; provider: string }[
     statusHealAt.set(a.id, now);
     void refreshAccountStatus(a.id).catch(() => {});
   }
+}
+
+/**
+ * Periodic status reconciliation, independent of any client opening the account
+ * list. A gateway restart or a silent reconnect used to leave the stored status
+ * at "disconnected" while the session was actually live (messages arrived but
+ * the workspace showed offline until someone pressed 连接). Probes are
+ * throttled and go through the probe lane.
+ */
+export function startAccountStatusMonitor(intervalMs = 60_000): void {
+  const tick = () => {
+    try {
+      const rows = getDb()
+        .prepare("SELECT id, provider FROM accounts WHERE provider = 'openwa' AND COALESCE(archived, 0) = 0")
+        .all() as unknown as { id: string; provider: string }[];
+      healStaleAccountStatuses(rows);
+    } catch {
+      /* database not ready yet: the next tick retries */
+    }
+  };
+  // After a restart the sessions may already have reconnected; catch up soon.
+  const first = setTimeout(tick, 5_000);
+  first.unref?.();
+  const timer = setInterval(tick, intervalMs);
+  timer.unref?.();
 }
 
 export function refreshAccountStatus(id: string) {

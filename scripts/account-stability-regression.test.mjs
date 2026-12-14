@@ -14,6 +14,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(tempRoot, 'wa-stability-'));
 process.env.SEED_DEMO = '0';
 process.env.OPENWA_READ_INTERVAL_MS = '0';
 process.env.TOKEN_SECRET = 'local-stability-secret';
+process.env.WEBHOOK_SECRET = 'local-stability-webhook';
 
 const service = await import('../server/dist/service.js');
 const { getDb } = await import('../server/dist/db.js');
@@ -50,6 +51,11 @@ const gateway = createServer(async (req, res) => {
   }
   state.hits.push({ method: req.method, action });
   if (req.method === 'GET' && !action) {
+    if (state.failStatus) {
+      res.statusCode = 503;
+      res.end('{}');
+      return;
+    }
     res.end(JSON.stringify({ id: sessionId, status: state.status, name: state.name ?? sessionId }));
     return;
   }
@@ -141,6 +147,56 @@ test('diagnostics reports the live gateway state without echoing the API key', a
   assert.equal(body.account.apiKeyPresent, true);
   assert.ok(!JSON.stringify(body).includes('fixture-key'), 'the API key must never be echoed');
   assert.ok(Array.isArray(body.webhooks));
+});
+
+test('an inbound delivery repairs a stale offline status', async () => {
+  const account = openwaAccount('webhook-heal', 'sess-hook');
+  getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', account.id);
+  const response = await app.inject({
+    method: 'POST',
+    url: `/api/webhooks/openwa/${account.id}?secret=${encodeURIComponent(String(process.env.WEBHOOK_SECRET))}`,
+    payload: {
+      event: 'message.received',
+      data: { id: 'wa-heal-1', chatId: '15550001111@c.us', body: 'still alive', type: 'text' },
+    },
+  });
+  assert.equal(response.statusCode, 200);
+  for (let i = 0; i < 100; i += 1) {
+    if (getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status === 'ready') break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
+});
+
+test('the status monitor reconciles without any client read', async () => {
+  const account = openwaAccount('monitor', 'sess-monitor');
+  getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', account.id);
+  service.startAccountStatusMonitor(40);
+  for (let i = 0; i < 150; i += 1) {
+    if (getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status === 'ready') break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
+});
+
+test('a transient gateway error never writes a fake status', async () => {
+  const account = openwaAccount('flaky', 'sess-flaky');
+  getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('ready', account.id);
+  sessions.get('sess-flaky').failStatus = true;
+  await assert.rejects(() => service.refreshAccountStatus(account.id));
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
+  // Even a caller that passes the transport token explicitly cannot store it.
+  service.updateAccountConfig(account.id, {}, 'error', Date.now() + 10);
+  assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
+});
+
+test('a QR poll during a gateway error does not restart the session', async () => {
+  const account = openwaAccount('qr-flaky', 'sess-qr-flaky');
+  const state = sessions.get('sess-qr-flaky');
+  state.failStatus = true;
+  const result = await service.accountQr(account.id);
+  assert.equal(result.status, 'connecting');
+  assert.equal(state.hits.filter((hit) => hit.action === 'start-count').length, 0);
 });
 
 test('a staff list read also self-heals a stale stored status', async () => {

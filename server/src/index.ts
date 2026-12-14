@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { config } from './config.js';
 import { consumeWsTicket, authContext, authContextFromRequest } from './auth.js';
 import { registerRoutes } from './routes.js';
-import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startMaintenance } from './service.js';
+import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startAccountStatusMonitor, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
 
 /**
@@ -213,3 +213,7 @@ void ensureWebhooks()
   })
   .catch((e) => app.log.warn(`webhook registration failed: ${e?.message ?? e}`));
 startMaintenance();
+// Keep the account status honest even when no client reads the account list:
+// a gateway restart or a silent reconnect otherwise leaves the UI "offline"
+// while messages keep arriving. One cheap probe per account per minute.
+startAccountStatusMonitor();
