@@ -6,7 +6,7 @@ import multipart from '@fastify/multipart';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { config } from './config.js';
-import { consumeWsTicket, verifyToken, authContext } from './auth.js';
+import { consumeWsTicket, authContext, authContextFromRequest } from './auth.js';
 import { registerRoutes } from './routes.js';
 import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
@@ -87,13 +87,7 @@ app.addHook('preHandler', async (req, reply) => {
   const url = req.raw.url ?? '';
   if (!url.startsWith('/api/')) return;
   if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/') || url.startsWith('/api/avatar') || url.startsWith('/api/public-config') || url.startsWith('/api/version')) return;
-  const auth = req.headers.authorization ?? '';
-  let token = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
-  if (!token) {
-    const query = (req.query as any) ?? {};
-    if (typeof query.token === 'string') token = query.token;
-  }
-  if (!verifyToken(token)) {
+  if (!authContextFromRequest(req.headers, (req.query as any)?.token)) {
     return reply.code(401).send({ error: 'unauthorized' });
   }
 });
@@ -114,21 +108,23 @@ app.get(
       const query = (req.query as any) ?? {};
       const ticket = typeof query.ticket === 'string' ? query.ticket : undefined;
       const bearer = typeof query.token === 'string' ? query.token : undefined;
-      const context = consumeWsTicket(ticket) ?? (verifyToken(bearer) ? authContext(bearer) : null);
+      const ticketAuth = consumeWsTicket(ticket);
+      const token = ticketAuth?.token ?? bearer;
+      const context = ticketAuth ?? authContext(token);
       if (!context) {
         return reply.code(401).send({ error: 'unauthorized' });
       }
-      (req as any).waAuthContext = context;
+      (req as any).waAuthToken = token;
     },
   },
   (socket, req) => {
-  const context = (req as any).waAuthContext as { role: string; accountId: string | null } | undefined;
-  addClient(socket, { staffAccountId: context?.role === 'staff' ? context.accountId ?? undefined : undefined });
-  try {
-    socket.send(JSON.stringify({ type: 'hello', ts: Date.now() }));
-  } catch {
-    /* ignore */
-  }
+    const token = (req as any).waAuthToken as string;
+    addClient(socket, { authContext: () => authContext(token) });
+    try {
+      socket.send(JSON.stringify({ type: 'hello', ts: Date.now() }));
+    } catch {
+      /* ignore */
+    }
   },
 );
 

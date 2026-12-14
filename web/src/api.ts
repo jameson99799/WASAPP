@@ -58,6 +58,7 @@ export async function wsUrl(tokenValue: string): Promise<string> {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const hasBody = init.body !== undefined && init.body !== null;
+  const tokenAtStart = token;
   let res: Response;
   try {
     res = await fetch(`${apiBase}/api${path}`, {
@@ -65,7 +66,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       signal: init.signal ?? AbortSignal.timeout(90_000),
       headers: {
         ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(tokenAtStart ? { Authorization: `Bearer ${tokenAtStart}` } : {}),
         ...(init.headers ?? {}),
       },
     });
@@ -78,8 +79,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw Object.assign(new Error('网络连接失败，请检查服务器地址后重试'), { code: 'NETWORK_ERROR' });
   }
   if (res.status === 401) {
-    setToken(null);
-    window.dispatchEvent(new Event('wa:unauthorized'));
+    // An expired request from the previous login must not sign out a new
+    // session that was established while this response was in flight.
+    if (token === tokenAtStart) {
+      setToken(null);
+      window.dispatchEvent(new Event('wa:unauthorized'));
+    }
     throw new Error('登录已失效，请重新输入访问密钥');
   }
   const data = await res.json().catch(() => ({}));

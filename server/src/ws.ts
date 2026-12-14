@@ -1,3 +1,5 @@
+import type { AuthContext } from './auth.js';
+
 /**
  * Realtime fan-out.
  *
@@ -22,6 +24,7 @@ interface Client {
   on?(event: string, handler: () => void): void;
   /** Staff clients only receive events of their own WhatsApp account. */
   staffAccountId?: string;
+  authContext?: () => AuthContext | null;
 }
 
 const clients = new Set<Client>();
@@ -39,6 +42,7 @@ export function setConversationAccountResolver(fn: (conversationId: string) => s
 /** Best-effort account ownership of a realtime event, for staff scoping. */
 function eventAccountId(event: any): string | null {
   if (typeof event?.accountId === 'string' && event.accountId) return event.accountId;
+  if (typeof event?.account?.id === 'string' && event.account.id) return event.account.id;
   if (typeof event?.conversation?.accountId === 'string' && event.conversation.accountId) return event.conversation.accountId;
   if (typeof event?.job?.accountId === 'string' && event.job.accountId) return event.job.accountId;
   const conversationId = event?.conversationId ?? event?.job?.conversationId ?? event?.conversation?.id;
@@ -52,8 +56,9 @@ function eventAccountId(event: any): string | null {
   return null;
 }
 
-export function addClient(socket: Client, meta: { staffAccountId?: string } = {}): void {
+export function addClient(socket: Client, meta: { staffAccountId?: string; authContext?: () => AuthContext | null } = {}): void {
   if (meta?.staffAccountId) socket.staffAccountId = meta.staffAccountId;
+  if (meta.authContext) socket.authContext = meta.authContext;
   clients.add(socket);
   socket.isAlive = true;
   socket.on?.('pong', () => {
@@ -63,6 +68,27 @@ export function addClient(socket: Client, meta: { staffAccountId?: string } = {}
   socket.on?.('error', () => clients.delete(socket));
 }
 
+function revalidate(client: Client): boolean {
+  if (!client.authContext) return true;
+  try {
+    const context = client.authContext();
+    if (context) {
+      // Empty scope denotes unbound staff; undefined denotes an admin connection.
+      client.staffAccountId = context.role === 'staff' ? context.accountId ?? '' : undefined;
+      return true;
+    }
+  } catch {
+    /* failed auth lookup must close the socket */
+  }
+  clients.delete(client);
+  try {
+    client.terminate?.();
+  } catch {
+    /* already gone */
+  }
+  return false;
+}
+
 export function broadcast(event: unknown): void {
   const data = JSON.stringify(event);
   for (const client of clients) {
@@ -70,11 +96,12 @@ export function broadcast(event: unknown): void {
       clients.delete(client);
       continue;
     }
-    if (client.staffAccountId) {
+    if (!revalidate(client)) continue;
+    if (client.staffAccountId !== undefined) {
       // Staff devices never learn about other accounts, not even that an
       // event happened. Unresolvable events are withheld rather than leaked.
       const accountId = eventAccountId(event);
-      if (!accountId || accountId !== client.staffAccountId) continue;
+      if (!client.staffAccountId || !accountId || accountId !== client.staffAccountId) continue;
     }
     // A client that stopped reading must not grow the process heap. 4 MB of
     // pending frames is far past anything the UI needs; reconnects re-sync.
@@ -106,6 +133,7 @@ function heartbeat(): void {
       clients.delete(client);
       continue;
     }
+    if (!revalidate(client)) continue;
     if (client.isAlive === false) {
       clients.delete(client);
       try {

@@ -204,27 +204,34 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * parallel requests at the same provider and answer 429 in bursts. The queue is
  * shared by translation, streaming and speech-to-text so the limit is real.
  */
-const AI_MAX_CONCURRENCY = Math.max(1, Number(process.env.AI_CONCURRENCY ?? 4) || 4);
+const configuredConcurrency = Number(process.env.AI_CONCURRENCY ?? 4);
+const AI_MAX_CONCURRENCY = Number.isFinite(configuredConcurrency) && configuredConcurrency > 0
+  ? Math.max(1, Math.floor(configuredConcurrency))
+  : 4;
+export type AiPriority = 'interactive' | 'background';
+interface AiSlotOptions { priority?: AiPriority }
 let aiActive = 0;
-const aiWaiting: Array<() => void> = [];
+const aiWaiting: Array<{ resolve: () => void; options: AiSlotOptions }> = [];
 
-async function acquireAiSlot(): Promise<void> {
+async function acquireAiSlot(options: AiSlotOptions): Promise<void> {
   if (aiActive < AI_MAX_CONCURRENCY) {
     aiActive += 1;
     return;
   }
-  await new Promise<void>((resolve) => aiWaiting.push(resolve));
-  aiActive += 1;
+  await new Promise<void>((resolve) => aiWaiting.push({ resolve, options }));
 }
 
 function releaseAiSlot(): void {
-  aiActive -= 1;
-  const next = aiWaiting.shift();
-  if (next) next();
+  // Reserve the released permit for its waiter before resolving the promise.
+  // Decrementing first lets a new arrival steal it before that waiter resumes.
+  const interactive = aiWaiting.findIndex((waiter) => waiter.options.priority !== 'background');
+  const next = aiWaiting.splice(interactive < 0 ? 0 : interactive, 1)[0];
+  if (next) next.resolve();
+  else aiActive -= 1;
 }
 
-export async function withAiSlot<T>(fn: () => Promise<T>): Promise<T> {
-  await acquireAiSlot();
+export async function withAiSlot<T>(fn: () => Promise<T>, options: AiSlotOptions = {}): Promise<T> {
+  await acquireAiSlot(options);
   try {
     return await fn();
   } finally {
@@ -299,13 +306,84 @@ function cacheKey(cfg: AiConfigRow, target: string, text: string): string {
   ])).digest('hex');
 }
 
+interface PendingTranslation {
+  promise: Promise<TranslateResult>;
+  options: AiSlotOptions;
+  listeners: Set<(partial: string) => void>;
+  partial?: string;
+}
+const pendingTranslations = new Map<string, PendingTranslation>();
+const latestCacheRequest = new Map<string, object>();
+
+function runTranslationJob(
+  cfg: AiConfigRow,
+  key: string,
+  target: string,
+  priority: AiPriority | undefined,
+  share: boolean,
+  mode: 'plain' | 'stream',
+  onDelta: ((partial: string) => void) | undefined,
+  run: (options: AiSlotOptions, emit: (partial: string) => void) => Promise<string>,
+): Promise<TranslateResult> {
+  // A plain fallback must never rejoin the stream it is recovering from.
+  // Both modes still share the completed cache and the global AI ceiling.
+  const pendingKey = `${key}:${mode}`;
+  const existing = share ? pendingTranslations.get(pendingKey) : undefined;
+  if (existing) {
+    // A draft/single-message caller can join an automatic request that is still
+    // queued. Promote that request so deduplication does not trap it in history.
+    if (priority !== 'background') existing.options.priority = 'interactive';
+    if (onDelta) {
+      existing.listeners.add(onDelta);
+      if (existing.partial) onDelta(existing.partial);
+    }
+    return existing.promise;
+  }
+
+  const token = {};
+  latestCacheRequest.set(key, token);
+  const job: PendingTranslation = {
+    promise: undefined!,
+    options: { priority: priority ?? 'interactive' },
+    listeners: new Set(onDelta ? [onDelta] : []),
+  };
+  const emit = (partial: string) => {
+    job.partial = partial;
+    for (const listener of job.listeners) listener(partial);
+  };
+  job.promise = (async () => {
+    try {
+      const translated = await run(job.options, emit);
+      // A force request is independent of earlier work. If it finishes first,
+      // an older response must not overwrite its freshly translated cache row.
+      if (latestCacheRequest.get(key) === token) {
+        db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')
+          .run(key, translated, Date.now());
+      }
+      emit(translated);
+      return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target };
+    } finally {
+      if (pendingTranslations.get(pendingKey) === job) pendingTranslations.delete(pendingKey);
+      if (latestCacheRequest.get(key) === token) latestCacheRequest.delete(key);
+      job.listeners.clear();
+    }
+  })();
+  // Forced requests bypass older work, but ordinary callers arriving after
+  // them can share the new request instead of starting an older replacement.
+  pendingTranslations.set(pendingKey, job);
+  return job.promise;
+}
+
 export async function translateText(input: {
   text: string;
   target: string;
   configId?: string;
   useCache?: boolean;
   noCache?: boolean;
-}): Promise<TranslateResult> {  const text = (input.text ?? '').trim();  if (!text) throw Object.assign(new Error('空文本'), { code: 'EMPTY_TEXT' });
+  priority?: AiPriority;
+}): Promise<TranslateResult> {
+  const text = (input.text ?? '').trim();
+  if (!text) throw Object.assign(new Error('空文本'), { code: 'EMPTY_TEXT' });
   const cfg = pickConfig(input.configId);
   if (!cfg) throw Object.assign(new Error('尚未配置 AI 翻译接口，请先到设置中添加'), { code: 'NO_AI_CONFIG' });
   if (!cfg.url || !cfg.model) throw Object.assign(new Error(`AI 配置「${cfg.name}」缺少接口地址或模型`), { code: 'AI_CONFIG_INCOMPLETE' });
@@ -316,42 +394,43 @@ export async function translateText(input: {
     if (hit) return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
   }
 
-  let lastError: any = null;
-  let plain = false;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain));
-      if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-      if (looksLikeRefusal(translated) && !plain) {
-        plain = true;
-        lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
-        await sleep(400 * attempt);
-        continue;
+  return runTranslationJob(cfg, key, input.target, input.priority, input.useCache !== false && !input.noCache, 'plain', undefined, async (options) => {
+    let lastError: any = null;
+    let plain = false;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain), options);
+        if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+        if (looksLikeRefusal(translated) && !plain) {
+          plain = true;
+          lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
+          await sleep(400 * attempt);
+          continue;
+        }
+        return translated;
+      } catch (error: any) {
+        lastError = error;
+        const retryable =
+          error?.code === 'AI_NETWORK' ||
+          error?.code === 'AI_BAD_JSON' ||
+          error?.code === 'AI_EMPTY' ||
+          error?.code === 'AI_REFUSAL' ||
+          error?.status === 429 ||
+          (Number(error?.status) >= 500 && Number(error?.status) < 600);
+        if (attempt < 3 && retryable) {
+          await sleep(600 * attempt);
+          continue;
+        }
+        throw error;
       }
-      db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)').run(key, translated, Date.now());
-      return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
-    } catch (error: any) {
-      lastError = error;
-      const retryable =
-        error?.code === 'AI_NETWORK' ||
-        error?.code === 'AI_BAD_JSON' ||
-        error?.code === 'AI_EMPTY' ||
-        error?.code === 'AI_REFUSAL' ||
-        error?.status === 429 ||
-        (Number(error?.status) >= 500 && Number(error?.status) < 600);
-      if (attempt < 3 && retryable) {
-        await sleep(600 * attempt);
-        continue;
-      }
-      throw error;
     }
-  }
-  throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+    throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+  });
 }
 
 /** Streaming variant used by the draft composer (same behaviour as the browser extension). */
 export async function streamTranslateText(
-  input: { text: string; target: string; configId?: string; noCache?: boolean },
+  input: { text: string; target: string; configId?: string; noCache?: boolean; priority?: AiPriority },
   onDelta: (partial: string) => void,
 ): Promise<TranslateResult> {
   const text = (input.text ?? '').trim();
@@ -375,7 +454,7 @@ export async function streamTranslateText(
   const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
 
   /** Runs one streaming request; `plain` drops the custom prompt for refusals. */
-  const run = async (plain: boolean, withLimit: boolean): Promise<string> => {
+  const run = async (plain: boolean, withLimit: boolean, emit: (partial: string) => void): Promise<string> => {
     const body = JSON.stringify({
       model: cfg.model,
       temperature: cfg.temperature ?? 0.2,
@@ -439,7 +518,7 @@ export async function streamTranslateText(
               // Reasoning models stream think blocks first; only surface content
               // once something outside the think tags exists.
               const visible = stripThinkingContent(full);
-              if (visible) onDelta(visible);
+              if (visible) emit(visible);
             }
           } catch {
             /* ignore malformed keepalive */
@@ -458,18 +537,16 @@ export async function streamTranslateText(
     return cleanTranslation(stripThinkingContent(full));
   };
 
-  let translated = await withAiSlot(() => run(false, true));
-  // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
-  if (looksLikeRefusal(translated)) {
-    await sleep(400);
-    translated = await withAiSlot(() => run(true, true));
-  }
-  if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-  db()
-    .prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')
-    .run(key, translated, Date.now());
-  onDelta(translated);
-  return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
+  return runTranslationJob(cfg, key, input.target, input.priority, !input.noCache, 'stream', onDelta, async (options, emit) => {
+    let translated = await withAiSlot(() => run(false, true, emit), options);
+    // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
+    if (looksLikeRefusal(translated)) {
+      await sleep(400);
+      translated = await withAiSlot(() => run(true, true, emit), options);
+    }
+    if (!translated) throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+    return translated;
+  });
 }
 
 export async function testConfig(cfg: AiConfigRow): Promise<{ ok: boolean; status?: number; latencyMs: number; sample?: string; error?: string }> {
@@ -529,6 +606,7 @@ export async function transcribeAudio(input: {
   filename?: string;
   configId?: string;
   model: string;
+  priority?: AiPriority;
 }): Promise<{ text: string; configId: string; model: string }> {
   const cfg = pickConfig(input.configId);
   if (!cfg) throw Object.assign(new Error('尚未配置语音转文字接口，请先在设置里选择'), { code: 'NO_AI_CONFIG' });
@@ -556,7 +634,7 @@ export async function transcribeAudio(input: {
         // Read the body inside the slot too: a slow upload/download is still an
         // in-flight request and counts against the provider's concurrency.
         return { res: response, raw: await response.text() };
-      });
+      }, { priority: input.priority });
       if (!res.ok) {
         let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
         if (res.status === 404) message = '该接口没有 /audio/transcriptions（不支持 Whisper 语音转文字）';

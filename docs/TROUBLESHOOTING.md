@@ -629,6 +629,12 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**新增 WS 事件若要触发当前会话刷新，必须先比对事件的 conversationId**；网关读进哪条车道要按"用户是否正在等它"决定（交互=fast，历史/批量=sync，状态探测=probe）；**不要把首屏消息窗口改回 200 以上**（九点一）。
     验证：137 项服务端 + 80 项浏览器回归（新增：WS 抢先到达仍单气泡、快照已含 echo 行仍单气泡、send 广播带 clientRef）+ 冒烟全部通过；APK 0.9.62 / code 111。
 
+96. **启动、聊天、媒体和翻译在忙碌账号下变慢**（0.9.63）：本地代码审计发现几条互相放大的等待链。① 首屏把账号列表、会话列表、设置、AI 配置和话术放进同一个 `Promise.all`，最慢的设置/话术请求拖住收件箱；改为账号/会话优先，设置、AI 配置、话术独立应用。② 账号切换/登出时旧列表、消息或 401 响应可覆盖新工作区；同步清空并使旧请求失效，401 只有在其发起时的令牌仍有效才登出，WebSocket 在广播/心跳时重新验证权限。③ 媒体过去由全局串行链路等待慢文件；改为按网关限速、有限并行、按消息合并同一下载、取消离屏自动加载、遵守 Retry-After，并在缓存/传输前检查消息仍可见且账号未归档；真实文件类型按内容识别。④ 翻译/语音共用有限 AI 槽位；保留总并发上限，交互请求优先于批量/自动任务，合并等价请求，旧响应不能覆盖强制重译或已编辑正文。⑤ 会话摘要和消息读取只投影实际需要的 SQLite 列，避免大 raw payload 无谓物化。
+    红线：网关 429/503 冷却仍对同一网关所有媒体请求生效，不以抬高并发规避；撤回消息不能读缓存，归档备份可读已有缓存但不能联网补齐，传输期间撤回/归档后不能写入或返回迟到附件；AI 槽位释放必须先保留给已排队 waiter，避免新请求插队；流式与普通翻译仅在各自模式内合并，避免普通回退重新加入卡住的流；消息译文写入权限区分原文版本，避免旧交互/强制任务压住编辑后的批量结果；批量工作项执行前重读当前原文、类型和会话目标语言，过时快照不抢占新任务的写入权限；批量译文落库按当前目标语言原子校验，语言切换后旧语言结果不写入、不计成功数；任何异步结果都要校验账号/令牌/原文仍匹配后再写入。
+    验证（本地 fixture，不代表生产网关或真机）：服务端类型检查/构建、Web 构建；最终 13 组非 UI 回归 207/207（含翻译专项 31 项），完整浏览器回归 87/87，共 294 项，`scripts/chat-recovery-smoke.mjs` 返回 `ok: true`。最后两处服务端翻译快照/目标语言校验后重跑了全部非 UI 回归和 HTTP/浏览器冒烟。状态兼容回归需 `--test-timeout=90000`，因测试等待 60 个限速后台请求结束；交互状态读取约 1.5 秒返回，套件总耗时约 54 秒。APK 0.9.63 / code 112 已构建，沿用原证书，v1/v2 签名通过，包内 12 个网页文件与 `web/dist` SHA-256 一致；根 APK SHA-256：`D63172D2D06D38FEC99CDBC850609439BE5BC811E6C6A032E12E31DD20696EA9`。线上性能和 Android 真机通知/后台行为仍未验证。
+
+97. **Android 打包环境与历史流程核对**（0.9.63）：GitHub 历史版本使用 Capacitor 同步网页、Gradle `assembleDebug`，将 `app-debug.apk` 复制到根目录 `wa-crm-debug.apk` 后提交 `main`，未使用 GitHub Releases。此次 wrapper 下载 Gradle 8.7 超时，另一份 `GRADLE_USER_HOME` 下在线读取 Google Maven 又遇 TLS 错误；离线失败不代表插件文件不存在。检查发现原用户 `.gradle` 内已有 AGP 8.2.1/Google Services 4.4.0 文件，使用本机缓存 Gradle 8.14.3、原用户缓存和 `--refresh-dependencies` 在线执行 `assembleDebug --no-daemon` 成功。工程的 wrapper、AGP 和 Maven 仓库配置不变；所有签名与包内资源仍按第 42 条核验。
+
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
@@ -674,13 +680,15 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
    - 联系人名片：解析、头像、发消息、保存联系人。
    - 设置开关：UI 变化 + 功能生效。
    - APK versionCode 递增。
-5. **自动回归**（从仓库根目录运行，先分别构建 server / web）：
-   ```powershell
-   $env:OPENWA_READ_INTERVAL_MS='0'
-    node --test --test-timeout=20000 scripts/audit-regression.test.mjs scripts/history-avatar-regression.test.mjs scripts/sync-settings-regression.test.mjs scripts/message-pipeline-regression.test.mjs
-   $env:PUPPETEER_MODULE='C:\Users\x9981\AppData\Local\Temp\shots\node_modules\puppeteer-core'
-   node --test --test-timeout=20000 scripts/ui-regression.test.mjs
-   ```
+ 5. **自动回归**（从仓库根目录运行，先分别构建 server / web）：
+    ```powershell
+    $env:OPENWA_READ_INTERVAL_MS='0'
+    node --test --test-timeout=30000 scripts/archive-regression.test.mjs scripts/audit-regression.test.mjs scripts/auth-isolation-regression.test.mjs scripts/gateway-scheduler-regression.test.mjs scripts/history-avatar-regression.test.mjs scripts/media-performance-regression.test.mjs scripts/message-pipeline-regression.test.mjs scripts/message-read-projection-regression.test.mjs scripts/staff-access-regression.test.mjs scripts/sync-settings-regression.test.mjs scripts/templates-regression.test.mjs scripts/translation-performance-regression.test.mjs
+    Remove-Item Env:OPENWA_READ_INTERVAL_MS
+    node --test --test-timeout=90000 scripts/status-api-compat-regression.test.mjs
+    $env:PUPPETEER_MODULE='C:\Users\x9981\AppData\Local\Temp\shots\node_modules\puppeteer-core'
+    node --test --test-timeout=30000 scripts/ui-regression.test.mjs
+    ```
     服务端回归创建全新临时数据库；浏览器回归使用本地 API/WS fixture，无需运行 OpenWA。
     `node scripts/chat-recovery-smoke.mjs` 使用独立 HTTP 服务和默认 750ms 网关读取间隔，验证文字/语音重译、签名附件、群资料及桌面/390px 手机交互，并将截图写入临时目录。
 6. **签名 Webhook 验证**：仅对独立测试服务运行 `scripts/verify-webhook.mjs`，设置 `VERIFY_BASE`、`VERIFY_KEY`、`VERIFY_SECRET`。

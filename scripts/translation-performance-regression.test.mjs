@@ -1,0 +1,619 @@
+// Run directly with node: tsx loads source without touching the shared dist.
+// All data is temporary and every AI request is intercepted in this process.
+import assert from 'node:assert/strict';
+import { test, after, afterEach } from 'node:test';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { register } from '../server/node_modules/tsx/dist/esm/api/index.mjs';
+
+const tempRoot = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Temp', 'opencode');
+mkdirSync(tempRoot, { recursive: true });
+const dataDir = mkdtempSync(path.join(tempRoot, 'wa-translation-'));
+process.env.DATA_DIR = dataDir;
+process.env.SEED_DEMO = '0';
+process.env.AI_CONCURRENCY = '2';
+register();
+const translation = await import('../server/src/translation.ts');
+const service = await import('../server/src/service.ts');
+const { addClient } = await import('../server/src/ws.ts');
+const { getDb } = await import('../server/src/db.ts');
+const db = getDb();
+const originalFetch = globalThis.fetch;
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+async function until(check) {
+  for (let i = 0; i < 100; i++) {
+    if (check()) return;
+    await tick();
+  }
+  assert.ok(check(), 'Expected asynchronous work to reach the requested state');
+}
+const response = (text) => Response.json({ choices: [{ message: { content: text } }] });
+let requests = [];
+let respond = async (_request, index) => response(`Translation ${index}`);
+globalThis.fetch = async (url, options) => {
+  assert.match(String(url), /^https:\/\/translation-fixture\.invalid\//, 'No external AI access is permitted');
+  const request = { url: String(url), options, body: typeof options.body === 'string' ? JSON.parse(options.body) : options.body };
+  requests.push(request);
+  return respond(request, requests.length);
+};
+db.prepare('INSERT INTO ai_configs (id,name,url,api_key,model,system_prompt,temperature,is_default,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+  .run('test-ai', 'Fixture', 'https://translation-fixture.invalid/v1', 'never-a-real-key', 'model-one', 'Translate into ${to}', 0.2, 1, 1);
+let serial = 0;
+function fixture(texts) {
+  const id = `translation-${++serial}`;
+  db.prepare('INSERT INTO accounts (id,name,provider,created_at) VALUES (?,?,?,?)').run(id, id, 'mock', 1);
+  const conv = service.ensureConversation(id, `1555000${serial}@c.us`, 'Fixture');
+  for (const [i, text] of texts.entries()) {
+    db.prepare('INSERT INTO messages (id,conversation_id,account_id,wa_message_id,direction,type,text,created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(`${id}-${i}`, conv.id, id, `${id}-wa-${i}`, 'in', 'text', text, i + 1);
+  }
+  return { id, conv, messageId: `${id}-0` };
+}
+afterEach(() => {
+  requests = [];
+  respond = async (_request, index) => response(`Translation ${index}`);
+  db.exec('DELETE FROM translate_cache');
+});
+after(() => {
+  globalThis.fetch = originalFetch;
+  db.close();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+test('a released permit is reserved for its waiter before a new arrival can take it', async () => {
+  const gates = Array.from({ length: 4 }, deferred);
+  let active = 0;
+  let peak = 0;
+  const jobs = [];
+  const start = (i) => translation.withAiSlot(() => {
+    active++;
+    peak = Math.max(peak, active);
+    gates[i].promise.then(() => { active--; });
+    return gates[i].promise;
+  });
+  jobs.push(start(0), start(1));
+  await tick();
+  jobs.push(start(2));
+  // Both reactions run in the same microtask turn: release, new arrival,
+  // then the old waiter's acquire continuation. A non-atomic handoff overshoots.
+  gates[0].promise.then(() => { jobs.push(start(3)); });
+  gates[0].resolve();
+  await tick();
+  gates.forEach((gate) => gate.resolve());
+  await Promise.all(jobs);
+  assert.equal(peak, 2);
+});
+
+test('interactive work takes the next free permit ahead of queued background work', async () => {
+  const release = deferred();
+  const blockers = [translation.withAiSlot(() => release.promise), translation.withAiSlot(() => release.promise)];
+  await tick();
+  const order = [];
+  const background = Array.from({ length: 6 }, (_, i) => translation.withAiSlot(async () => { order.push(`background-${i}`); }, { priority: 'background' }));
+  const interactive = translation.withAiSlot(async () => { order.push('interactive'); });
+  release.resolve();
+  await Promise.all([...blockers, ...background, interactive]);
+  assert.equal(order[0], 'interactive');
+});
+
+test('concurrent equivalent translations share one provider request and persist the result', async () => {
+  const release = deferred();
+  respond = async () => { await release.promise; return response('Shared result'); };
+  const input = { text: 'Same incoming message', target: 'zh' };
+  const jobs = Array.from({ length: 12 }, () => translation.translateText(input));
+  await tick();
+  const callsWhilePending = requests.length;
+  release.resolve();
+  const results = await Promise.all(jobs);
+  assert.equal(callsWhilePending, 1);
+  assert.equal(requests.length, 1);
+  assert.ok(results.every((r) => r.text === 'Shared result'));
+  assert.equal((await translation.translateText(input)).cached, true);
+});
+
+test('forced translation bypasses both the cache and an older in-flight request', async () => {
+  const old = deferred();
+  respond = async (_request, index) => {
+    if (index === 1) { await old.promise; return response('Older result'); }
+    return response('Forced result');
+  };
+  const input = { text: 'Force this again', target: 'zh' };
+  const pending = translation.translateText(input);
+  await until(() => requests.length === 1);
+  const forced = await translation.translateText({ ...input, noCache: true });
+  old.resolve();
+  await pending;
+  assert.equal(forced.text, 'Forced result');
+  assert.equal(requests.length, 2);
+  assert.equal((await translation.translateText(input)).text, 'Forced result', 'A stale request must not replace a newer forced result');
+  await translation.translateText({ ...input, noCache: true });
+  assert.equal(requests.length, 3);
+});
+
+test('ordinary callers can join a forced translation already in flight without superseding its cache write', async () => {
+  const release = deferred();
+  respond = async (_request, index) => {
+    if (index === 1) { await release.promise; return response('Forced first result'); }
+    return response('Later ordinary result');
+  };
+  const input = { text: 'Force before ordinary', target: 'en' };
+  const forced = translation.translateText({ ...input, noCache: true });
+  await until(() => requests.length === 1);
+  const ordinary = translation.translateText(input);
+  await tick();
+  const callsWhilePending = requests.length;
+  release.resolve();
+  await Promise.all([forced, ordinary]);
+  assert.equal(callsWhilePending, 1);
+  assert.equal((await translation.translateText(input)).text, 'Forced first result');
+});
+
+for (const voice of [false, true]) {
+  test(`a late single-message response cannot replace the newer forced ${voice ? 'voice' : 'text'} translation`, async () => {
+    const release = deferred();
+    respond = async (_request, index) => {
+      if (index === 1) { await release.promise; return response('Older message translation'); }
+      return response('Forced message translation');
+    };
+    const f = fixture(['Single message race']);
+    if (voice) db.prepare('UPDATE messages SET type = ?, text = ?, transcript = ? WHERE id = ?').run('ptt', '[语音]', 'Voice message race', f.messageId);
+    const events = [];
+    const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+    addClient(client);
+    const older = service.translateMessage(f.messageId);
+    await until(() => requests.length === 1);
+    await service.translateMessage(f.messageId, { noCache: true });
+    release.resolve();
+    await older;
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(f.messageId);
+    client.readyState = 3;
+    assert.equal(row[voice ? 'transcript_translation' : 'translation'], 'Forced message translation');
+    const updates = events.filter((event) => event.type === 'message.updated' && event.message.id === f.messageId);
+    assert.ok(updates.length > 0);
+    assert.ok(updates.every((event) => event.message[voice ? 'transcriptTranslation' : 'translation'] === 'Forced message translation'));
+  });
+}
+
+test('an older conversation batch cannot replace a newer forced message translation', async () => {
+  const release = deferred();
+  respond = async (_request, index) => {
+    if (index === 1) { await release.promise; return response('Older batch translation'); }
+    return response('Forced message translation');
+  };
+  const f = fixture(['Batch force race']);
+  const batch = service.translateConversationMessages(f.conv.id);
+  await until(() => requests.length === 1);
+  await service.translateMessage(f.messageId, { noCache: true });
+  release.resolve();
+  await batch;
+  assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation, 'Forced message translation');
+});
+
+test('a batch started during forced retranslation cannot supersede it with an older cached result', async () => {
+  const f = fixture(['Batch during force']);
+  await translation.translateText({ text: 'Batch during force', target: 'zh' });
+  const release = deferred();
+  respond = async () => { await release.promise; return response('Forced during batch'); };
+  const forced = service.translateMessage(f.messageId, { noCache: true });
+  await until(() => requests.length === 2);
+  const batch = service.translateConversationMessages(f.conv.id);
+  await tick();
+  release.resolve();
+  await Promise.all([forced, batch]);
+  assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation, 'Forced during batch');
+});
+
+test('automatic translation cannot overwrite a later forced message translation', async () => {
+  const release = deferred();
+  respond = async (_request, index) => {
+    if (index === 1) { await release.promise; return response('Older automatic translation'); }
+    return response('Forced automatic translation');
+  };
+  const f = fixture([]);
+  const inbound = service.ingest(f.id, { waChatId: f.conv.wa_chat_id, waMessageId: `auto-race-${serial}`, direction: 'in', text: 'Automatic force race', type: 'text', timestamp: 1700000000000 });
+  await until(() => requests.length === 1);
+  await service.translateMessage(inbound.id, { noCache: true });
+  release.resolve();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(inbound.id).translation, 'Forced automatic translation');
+});
+
+test('translation does not write an old result after its source text is edited', async () => {
+  const release = deferred();
+  respond = async () => { await release.promise; return response('Translation of old source'); };
+  const f = fixture(['Original source text']);
+  const pending = service.translateMessage(f.messageId);
+  await until(() => requests.length === 1);
+  db.prepare('UPDATE messages SET text = ? WHERE id = ?').run('Edited source text', f.messageId);
+  release.resolve();
+  await pending;
+  assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation, null);
+});
+
+for (const noCache of [false, true]) {
+  test(`an edited source can save its batch translation while an older ${noCache ? 'forced' : 'interactive'} translation is pending`, async () => {
+    const release = deferred();
+    respond = async (_request, index) => {
+      if (index === 1) { await release.promise; return response('Translation of original text'); }
+      return response('Translation of edited text');
+    };
+    const f = fixture(['Original editable text']);
+    db.prepare("UPDATE messages SET direction = 'out' WHERE id = ?").run(f.messageId);
+    const pending = service.translateMessage(f.messageId, { noCache });
+    await until(() => requests.length === 1);
+    await service.editMessageById(f.messageId, 'Edited text while translation is pending');
+    let result;
+    let savedBeforeOldFinished;
+    try {
+      result = await service.translateConversationMessages(f.conv.id);
+      savedBeforeOldFinished = db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation;
+    } finally {
+      release.resolve();
+      await pending;
+    }
+    assert.equal(result.translated, 1);
+    assert.equal(result.failed, 0);
+    assert.equal(savedBeforeOldFinished, 'Translation of edited text');
+    assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation, 'Translation of edited text');
+  });
+}
+
+test('a queued stale batch snapshot cannot displace a forced translation of edited text', async () => {
+  const firstBatch = deferred();
+  const editedRequest = deferred();
+  let editedStarted = false;
+  respond = async (request) => {
+    const source = request.body.messages[1].content;
+    if (source.includes('Queued snapshot')) await firstBatch.promise;
+    if (source.includes('Edited queued message')) {
+      editedStarted = true;
+      await editedRequest.promise;
+      return response('Fresh edited translation');
+    }
+    return response('Original batch translation');
+  };
+  const f = fixture(Array.from({ length: 9 }, (_, i) => `Queued snapshot ${i}`));
+  db.prepare("UPDATE messages SET direction = 'out' WHERE id = ?").run(f.messageId);
+  const batch = service.translateConversationMessages(f.conv.id);
+  await until(() => requests.length >= 2);
+  await service.editMessageById(f.messageId, 'Edited queued message');
+  const forced = service.translateMessage(f.messageId, { noCache: true });
+  let result;
+  try {
+    firstBatch.resolve();
+    await until(() => editedStarted);
+    for (let i = 0; i < 40; i++) await tick();
+    editedRequest.resolve();
+    await forced;
+  } finally {
+    firstBatch.resolve();
+    editedRequest.resolve();
+    result = await batch;
+    await forced;
+  }
+  assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation, 'Fresh edited translation');
+  assert.equal(result.translated, 8, 'An obsolete queued snapshot must not count as a successful translation');
+});
+
+test('a queued old-language batch cannot displace a forced translation after the target language changes', async () => {
+  const initialBatch = deferred();
+  const freshTranslation = deferred();
+  let freshEnglishStarted = false;
+  respond = async (request) => {
+    const prompt = request.body.messages[0].content;
+    const source = request.body.messages[1].content;
+    if (prompt.includes('English') && source.includes('Queued target message 0')) {
+      freshEnglishStarted = true;
+      await freshTranslation.promise;
+      return response('Fresh English translation');
+    }
+    if (prompt.includes('Chinese') && source.includes('Queued target message')) {
+      await initialBatch.promise;
+      return response('Stale Chinese translation');
+    }
+    return response('Chinese batch translation');
+  };
+  const f = fixture(Array.from({ length: 9 }, (_, i) => `Queued target message ${i}`));
+  db.prepare("UPDATE conversations SET target_lang = 'zh' WHERE id = ?").run(f.conv.id);
+  const batch = service.translateConversationMessages(f.conv.id);
+  await until(() => requests.length >= 2);
+  db.prepare("UPDATE conversations SET target_lang = 'en' WHERE id = ?").run(f.conv.id);
+  const forced = service.translateMessage(f.messageId, { noCache: true });
+  let result;
+  try {
+    initialBatch.resolve();
+    await until(() => freshEnglishStarted);
+    result = await batch;
+    assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation, null,
+      'An old-language batch must not write while the current-language request is pending');
+  } finally {
+    initialBatch.resolve();
+    freshTranslation.resolve();
+    result ??= await batch;
+    await forced;
+  }
+  const row = db.prepare('SELECT translation, translated_lang FROM messages WHERE id = ?').get(f.messageId);
+  assert.equal(row.translation, 'Fresh English translation');
+  assert.equal(row.translated_lang, 'en');
+  assert.equal(result.translated, 0, 'A batch captured for the previous target language must not count any rows as translated');
+});
+
+test('a target-language change while a batch translation is in flight discards its stale result', async () => {
+  const release = deferred();
+  respond = async () => {
+    await release.promise;
+    return response('Stale in-flight Chinese translation');
+  };
+  const f = fixture(['In-flight target language change']);
+  db.prepare("UPDATE conversations SET target_lang = 'zh' WHERE id = ?").run(f.conv.id);
+  const batch = service.translateConversationMessages(f.conv.id);
+  await until(() => requests.length === 1);
+  db.prepare("UPDATE conversations SET target_lang = 'en' WHERE id = ?").run(f.conv.id);
+  release.resolve();
+  const result = await batch;
+  const row = db.prepare('SELECT translation, translated_lang FROM messages WHERE id = ?').get(f.messageId);
+  assert.equal(row.translation, null);
+  assert.equal(row.translated_lang, null);
+  assert.equal(result.translated, 0, 'A result for the previous target language must not count as saved');
+});
+
+test('useCache false also requests a separate fresh translation', async () => {
+  const input = { text: 'No cache input', target: 'en', useCache: false };
+  await Promise.all([translation.translateText(input), translation.translateText(input)]);
+  assert.equal(requests.length, 2);
+});
+
+test('shared failures are removed so a later attempt can recover', async () => {
+  respond = async () => new Response('bad model', { status: 400 });
+  const input = { text: 'Recover after failure', target: 'zh' };
+  const failures = await Promise.allSettled(Array.from({ length: 5 }, () => translation.translateText(input)));
+  assert.ok(failures.every((r) => r.status === 'rejected' && r.reason.code === 'AI_HTTP'));
+  assert.equal(requests.length, 1);
+  respond = async () => response('Recovered');
+  assert.equal((await translation.translateText(input)).text, 'Recovered');
+  assert.equal(requests.length, 2);
+});
+
+for (const streamingFirst of [false, true]) {
+  test(`stream and ordinary callers use separate provider requests (${streamingFirst ? 'stream' : 'ordinary'} first)`, async () => {
+    const release = deferred();
+    respond = async () => { await release.promise; return response('Shared draft'); };
+    const input = { text: `Draft fixture ${streamingFirst}`, target: 'en' };
+    const partials = [];
+    const normal = () => translation.translateText(input);
+    const stream = () => translation.streamTranslateText(input, (partial) => partials.push(partial));
+    const first = streamingFirst ? stream() : normal();
+    await until(() => requests.length === 1);
+    const second = streamingFirst ? normal() : stream();
+    await tick();
+    const callsWhilePending = requests.length;
+    release.resolve();
+    const results = await Promise.all([first, second]);
+    assert.equal(callsWhilePending, 2);
+    assert.equal(requests.length, 2);
+    assert.ok(results.every((r) => r.text === 'Shared draft'));
+    assert.equal(partials.at(-1), 'Shared draft');
+  });
+}
+
+test('plain fallback completes independently while an upstream draft stream remains stalled', async () => {
+  const release = deferred();
+  respond = async (request) => {
+    if (request.body.stream) {
+      await release.promise;
+      return new Response('Streaming unavailable', { status: 400 });
+    }
+    return response('Recovered through plain translation');
+  };
+  const input = { text: 'Stalled upstream stream fallback', target: 'en' };
+  const stream = translation.streamTranslateText(input, () => {});
+  const streamSettled = Promise.allSettled([stream]);
+  await until(() => requests.length === 1);
+  let recoveredBeforeStreamFinished;
+  const plain = translation.translateText(input);
+  void plain.then((result) => { recoveredBeforeStreamFinished = result.text; }, () => {});
+  try {
+    for (let i = 0; i < 20 && !recoveredBeforeStreamFinished; i++) await tick();
+    assert.equal(recoveredBeforeStreamFinished, 'Recovered through plain translation');
+  } finally {
+    release.resolve();
+    await Promise.allSettled([plain, streamSettled]);
+  }
+  assert.equal((await translation.translateText(input)).text, 'Recovered through plain translation');
+});
+
+test('stream subscribers receive live deltas and a late subscriber receives the current partial', async () => {
+  const release = deferred();
+  const encoder = new TextEncoder();
+  const event = (content) => encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+  respond = async () => new Response(new ReadableStream({
+    async start(controller) {
+      controller.enqueue(event('Hello'));
+      await release.promise;
+      controller.enqueue(event(' world'));
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const input = { text: 'Live stream fixture', target: 'en' };
+  const firstPartials = [];
+  const latePartials = [];
+  const first = translation.streamTranslateText(input, (partial) => firstPartials.push(partial));
+  await until(() => firstPartials.length > 0);
+  const late = translation.streamTranslateText(input, (partial) => latePartials.push(partial));
+  const partialBeforeCompletion = latePartials[0];
+  release.resolve();
+  await Promise.all([first, late]);
+  assert.equal(requests.length, 1);
+  assert.equal(partialBeforeCompletion, 'Hello');
+  assert.equal(firstPartials.at(-1), 'Hello world');
+  assert.equal(latePartials.at(-1), 'Hello world');
+});
+
+test('stream noCache makes a separate request and refreshes the shared cache', async () => {
+  const input = { text: 'Forced draft fixture', target: 'en' };
+  const first = await translation.translateText(input);
+  const fresh = await translation.streamTranslateText({ ...input, noCache: true }, () => {});
+  assert.equal(requests.length, 2);
+  assert.equal(fresh.cached, false);
+  assert.notEqual(fresh.text, first.text);
+  assert.equal((await translation.translateText(input)).text, fresh.text);
+});
+
+test('a changed configuration does not join an in-flight result from the old model', async () => {
+  const release = deferred();
+  respond = async (request) => {
+    if (request.body.model === 'model-one') await release.promise;
+    return response(`From ${request.body.model}`);
+  };
+  const input = { text: 'Model switch in flight', target: 'en' };
+  const old = translation.translateText(input);
+  await until(() => requests.length === 1);
+  db.prepare('UPDATE ai_configs SET model = ? WHERE id = ?').run('model-two', 'test-ai');
+  const current = await translation.streamTranslateText(input, () => {});
+  release.resolve();
+  await old;
+  assert.equal(current.text, 'From model-two');
+  assert.equal(requests.length, 2);
+  assert.equal((await translation.translateText(input)).text, 'From model-two');
+  db.prepare('UPDATE ai_configs SET model = ? WHERE id = ?').run('model-one', 'test-ai');
+});
+
+test('mixed streaming, ordinary translation and ASR hold the shared limit until bodies finish', async () => {
+  const release = deferred();
+  let active = 0;
+  let peak = 0;
+  respond = async (request) => {
+    active++;
+    peak = Math.max(peak, active);
+    const stream = request.body.stream === true;
+    const text = request.body instanceof FormData
+      ? JSON.stringify({ text: 'Mixed voice' })
+      : stream ? 'data: {"choices":[{"delta":{"content":"Mixed draft"}}]}\n\n'
+        : JSON.stringify({ choices: [{ message: { content: 'Mixed text' } }] });
+    return new Response(new ReadableStream({
+      async start(controller) {
+        await release.promise;
+        controller.enqueue(new TextEncoder().encode(text));
+        active--;
+        controller.close();
+      },
+    }), { headers: { 'Content-Type': stream ? 'text/event-stream' : 'application/json' } });
+  };
+  const jobs = [];
+  for (let i = 0; i < 4; i++) {
+    jobs.push(translation.translateText({ text: `Mixed text ${i}`, target: 'zh' }));
+    jobs.push(translation.streamTranslateText({ text: `Mixed draft ${i}`, target: 'en' }, () => {}));
+    jobs.push(translation.transcribeAudio({ buffer: Buffer.from('OggSfixture'), mimetype: 'audio/ogg', model: 'whisper-1' }));
+  }
+  await tick();
+  const callsBeforeBodiesFinish = requests.length;
+  release.resolve();
+  await Promise.all(jobs);
+  assert.equal(callsBeforeBodiesFinish, 2);
+  assert.equal(peak, 2);
+  assert.equal(active, 0);
+  assert.equal(requests.length, 12);
+});
+
+test('an interactive caller promotes the identical background request already in the queue', async () => {
+  const release = deferred();
+  const blockers = [translation.withAiSlot(() => release.promise), translation.withAiSlot(() => release.promise)];
+  await tick();
+  const background = Array.from({ length: 6 }, (_, i) => translation.translateText({ text: `Queued ${i}`, target: 'zh', priority: 'background' }));
+  const promoted = translation.translateText({ text: 'Queued 5', target: 'zh' });
+  await tick();
+  release.resolve();
+  await Promise.all([...blockers, ...background, promoted]);
+  assert.match(requests[0].body.messages[1].content, /Queued 5/);
+  assert.equal(requests.length, 6);
+});
+
+test('cache keys follow effective URL, model, temperature and expanded prompts in both paths', async () => {
+  const input = { text: 'Configuration fixture', target: 'zh' };
+  await translation.translateText(input);
+  for (const [column, value] of [
+    ['model', 'model-two'], ['temperature', 0.7], ['url', 'https://translation-fixture.invalid/other/v1'],
+    ['system_prompt', 'Custom {langName} {lang} ${to} {to}'],
+  ]) {
+    db.prepare(`UPDATE ai_configs SET ${column} = ? WHERE id = ?`).run(value, 'test-ai');
+    const result = await translation.streamTranslateText(input, () => {});
+    assert.equal(result.cached, false, column);
+    assert.equal((await translation.translateText(input)).cached, true, column);
+  }
+  assert.equal(requests.at(-1).body.model, 'model-two');
+  assert.equal(requests.at(-1).body.temperature, 0.7);
+  assert.match(requests.at(-1).body.messages[0].content, /^Custom (中文|Chinese)/);
+  assert.doesNotMatch(requests.at(-1).body.messages[0].content, /\{(?:langName|lang|to)\}/);
+  assert.match(requests.at(-1).body.messages[1].content, /```\nConfiguration fixture\n```/);
+  assert.ok(requests.at(-1).body.max_tokens > 0);
+  db.prepare('UPDATE ai_configs SET model = ?, temperature = ?, url = ?, system_prompt = ? WHERE id = ?')
+    .run('model-one', 0.2, 'https://translation-fixture.invalid/v1', 'Translate into ${to}', 'test-ai');
+});
+
+test('conversation translation refills free workers while one slow message is still pending', async () => {
+  const release = deferred();
+  respond = async (request) => {
+    if (request.body.messages[1].content.includes('Batch 9')) await release.promise;
+    return response('Batch result');
+  };
+  const f = fixture(Array.from({ length: 10 }, (_, i) => `Batch ${i}`));
+  const batch = service.translateConversationMessages(f.conv.id);
+  for (let i = 0; i < 30; i++) await tick();
+  const startedBeforeSlowFinished = requests.length;
+  release.resolve();
+  const result = await batch;
+  assert.equal(startedBeforeSlowFinished, 10, 'A slow member of the first group must not stall later messages');
+  assert.equal(result.translated, 10);
+  assert.match(requests[0].body.messages[1].content, /Batch 9/);
+});
+
+test('batch backlog yields to a single-message translation and a streaming draft', async () => {
+  const release = deferred();
+  const blockers = [translation.withAiSlot(() => release.promise), translation.withAiSlot(() => release.promise)];
+  await tick();
+  const batchFixture = fixture(Array.from({ length: 10 }, (_, i) => `History ${i}`));
+  const batch = service.translateConversationMessages(batchFixture.conv.id);
+  const singleFixture = fixture(['Operator single message']);
+  const single = service.translateMessage(singleFixture.messageId);
+  const draft = translation.streamTranslateText({ text: 'Operator draft', target: 'en' }, () => {});
+  await tick();
+  release.resolve();
+  await Promise.all([...blockers, batch, single, draft]);
+  assert.match(requests[0].body.messages[1].content, /Operator single message/);
+  assert.match(requests[1].body.messages[1].content, /Operator draft/);
+});
+
+test('automatic inbound translation yields to a later operator translation', async () => {
+  const release = deferred();
+  const blockers = [translation.withAiSlot(() => release.promise), translation.withAiSlot(() => release.promise)];
+  await tick();
+  const f = fixture([]);
+  const inbound = service.ingest(f.id, { waChatId: f.conv.wa_chat_id, waMessageId: `auto-${serial}`, direction: 'in', text: 'Automatic inbound fixture', type: 'text', timestamp: 1700000000000 });
+  const draft = translation.translateText({ text: 'Operator urgent translation', target: 'en' });
+  await tick();
+  release.resolve();
+  await Promise.all([...blockers, draft]);
+  await until(() => Boolean(db.prepare('SELECT translation FROM messages WHERE id = ?').get(inbound.id)?.translation));
+  assert.match(requests[0].body.messages[1].content, /Operator urgent translation/);
+});
+
+test('background ASR shares the same ceiling and yields to an interactive draft', async () => {
+  const release = deferred();
+  const blockers = [translation.withAiSlot(() => release.promise), translation.withAiSlot(() => release.promise)];
+  await tick();
+  respond = async (request) => request.body instanceof FormData ? Response.json({ text: 'Voice transcript' }) : response('Draft result');
+  const asr = Array.from({ length: 4 }, () => translation.transcribeAudio({ buffer: Buffer.from('OggSfixture'), mimetype: 'audio/ogg', model: 'whisper-1', priority: 'background' }));
+  const draft = translation.streamTranslateText({ text: 'Priority over automatic voice', target: 'en' }, () => {});
+  await tick();
+  release.resolve();
+  const results = await Promise.all([...blockers, ...asr, draft]);
+  assert.ok(results.slice(2, 6).every((r) => r.text === 'Voice transcript'));
+  assert.match(requests[0].url, /chat\/completions$/);
+});

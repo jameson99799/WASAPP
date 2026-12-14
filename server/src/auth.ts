@@ -1,4 +1,5 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';import { config } from './config.js';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { config } from './config.js';
 import { getDb } from './db.js';
 
 function safeEqual(a: string, b: string): boolean {
@@ -54,7 +55,7 @@ function sign(payload: string): string {
 }
 
 /**
- * Bearer token: `v2.<randomSessionId>.<expiryMs>.<hmac>`.
+ * Legacy stateless admin token: `v2.<randomSessionId>.<expiryMs>.<hmac>`.
  * Random per login (so tokens differ between devices and can't be computed),
  * time-limited (so a leaked token dies in 30 days), and detached from the
  * access key (so changing the key must not sign the operator out of the
@@ -75,30 +76,25 @@ export interface AuthContext {
 }
 
 /**
- * Issue a token for a concrete auth context. Admin tokens and staff tokens
- * both get an auth_sessions row; that row is what scopes every request, and
- * deleting it revokes the device immediately (used when a staff login or its
- * bound account is removed).
+ * Issue a session-backed token: `v3.<randomSessionId>.<expiryMs>.<hmac>`.
+ * Both roles require an auth_sessions row. Missing or revoked rows deny HTTP
+ * requests and close sockets at their next broadcast or heartbeat check.
  */
 export function issueTokenFor(role: 'admin' | 'staff', accountId: string | null = null, staffUserId: string | null = null): string {
   const sessionId = randomBytes(12).toString('base64url');
   const exp = Date.now() + TOKEN_TTL_MS;
-  const sig = sign(`v2.${sessionId}.${exp}`);
-  try {
-    getDb()
-      .prepare('INSERT OR REPLACE INTO auth_sessions (session_id, role, account_id, revoked, staff_user_id, created_at) VALUES (?,?,?,?,?,?)')
-      .run(sessionId, role, accountId, 0, staffUserId, Date.now());
-  } catch {
-    /* a failed bookkeeping write must not block login */
-  }
-  return `v2.${sessionId}.${exp}.${sig}`;
+  // v3 requires its session row; rowless v2 tokens remain legacy admin tokens.
+  const sig = sign(`v3.${sessionId}.${exp}`);
+  getDb()
+    .prepare('INSERT INTO auth_sessions (session_id, role, account_id, revoked, staff_user_id, created_at) VALUES (?,?,?,?,?,?)')
+    .run(sessionId, role, accountId, 0, staffUserId, Date.now());
+  return `v3.${sessionId}.${exp}.${sig}`;
 }
 
 /**
- * Resolves the auth context of a verified token. Tokens issued before the
- * staff feature had no row (stateless v2 tokens) and keep admin access; every
- * token issued from now on must still have its row, so removing a staff user
- * (or its account) logs that staff out at once.
+ * Validates the signature, expiry and session context. Rowless v2 tokens from
+ * issueToken() retain legacy admin access; v2 tokens with rows honor their
+ * role and revocation state. A v3 token always requires its session row.
  */
 export function authContext(token: string | undefined | null): AuthContext | null {
   if (!verifyToken(token)) return null;
@@ -108,8 +104,7 @@ export function authContext(token: string | undefined | null): AuthContext | nul
       | { role?: string; account_id?: string | null; revoked?: number; staff_user_id?: string | null }
       | undefined;
     if (row) {
-      // A revoked row means the staff login (or its account) was deleted:
-      // the device is logged out at once.
+      // Revoked sessions no longer authorize requests or socket events.
       if (row.revoked) return null;
       if (row.role === 'staff') {
         // The binding lives in staff_users so an unbound staff member can bind
@@ -122,39 +117,40 @@ export function authContext(token: string | undefined | null): AuthContext | nul
         if (!staff) return null;
         return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
       }
-      return { role: 'admin', accountId: row.account_id ?? null, staffUserId: null };
+      return row.role === 'admin' ? { role: 'admin', accountId: row.account_id ?? null, staffUserId: null } : null;
     }
   } catch {
-    /* database not ready: fall through to legacy admin */
+    return null;
   }
-  return { role: 'admin', accountId: null, staffUserId: null };
+  return String(token).startsWith('v2.') ? { role: 'admin', accountId: null, staffUserId: null } : null;
 }
 
-export function authContextFromRequest(headers: { authorization?: string | string[] | undefined }, queryToken?: unknown): AuthContext | null {
+export function tokenFromRequest(headers: { authorization?: string | string[] | undefined }, queryToken?: unknown): string | undefined {
   const header = Array.isArray(headers.authorization) ? headers.authorization[0] : headers.authorization;
   let token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
   if (!token && typeof queryToken === 'string') token = queryToken;
-  return authContext(token);
+  return token;
 }
 
-/** Revokes every live session of one staff account binding. */
-export function revokeStaffSessions(accountId: string): void {
-  try {
-    getDb().prepare("UPDATE auth_sessions SET revoked = 1 WHERE role = 'staff' AND account_id = ?").run(accountId);
-  } catch {
-    /* best effort */
-  }
+export function authContextFromRequest(headers: { authorization?: string | string[] | undefined }, queryToken?: unknown): AuthContext | null {
+  return authContext(tokenFromRequest(headers, queryToken));
+}
+
+/** Revokes one staff user's sessions, or all staff sessions for an account. */
+export function revokeStaffSessions(accountId: string, staffUserId?: string): void {
+  if (staffUserId) getDb().prepare("UPDATE auth_sessions SET revoked = 1 WHERE role = 'staff' AND staff_user_id = ?").run(staffUserId);
+  else getDb().prepare("UPDATE auth_sessions SET revoked = 1 WHERE role = 'staff' AND account_id = ?").run(accountId);
 }
 
 export function verifyToken(token: string | undefined | null): boolean {
   if (!token) return false;
   const parts = token.split('.');
-  if (parts.length !== 4 || parts[0] !== 'v2') return false;
+  if (parts.length !== 4 || !['v2', 'v3'].includes(parts[0])) return false;
   const [, sessionId, expRaw, sig] = parts;
   const exp = Number(expRaw);
   if (!Number.isSafeInteger(exp) || exp < Date.now()) return false;
   if (!sessionId || sessionId.length < 8 || sessionId.length > 64) return false;
-  return safeEqual(sig, sign(`v2.${sessionId}.${exp}`));
+  return safeEqual(sig, sign(`${parts[0]}.${sessionId}.${exp}`));
 }
 
 /**
@@ -163,10 +159,10 @@ export function verifyToken(token: string | undefined | null): boolean {
  * Browsers cannot set headers on a WebSocket, so the bearer token used to ride
  * in the URL and ended up in every access log and proxy trace. A 60-second
  * ticket that is consumed on first use has the same convenience without the
- * long-lived secret in the logs. Tickets inherit the issuing token's auth
- * context so staff sockets are scoped the same way.
+ * long-lived secret in the logs. Consumption revalidates the issuing token
+ * so intervening binding changes and revocation take effect before upgrade.
  */
-const wsTickets = new Map<string, { exp: number; context: AuthContext }>();
+const wsTickets = new Map<string, { exp: number; token: string }>();
 const WS_TICKET_TTL_MS = 60_000;
 
 export function issueWsTicket(token: string | undefined | null): string {
@@ -174,15 +170,16 @@ export function issueWsTicket(token: string | undefined | null): string {
   for (const [key, value] of wsTickets) {
     if (value.exp < now) wsTickets.delete(key);
   }
-  const context = authContext(token) ?? { role: 'admin' as const, accountId: null, staffUserId: null };
+  if (!authContext(token)) throw Object.assign(new Error('unauthorized'), { statusCode: 401 });
   const ticket = randomBytes(18).toString('base64url');
-  wsTickets.set(ticket, { exp: now + WS_TICKET_TTL_MS, context });
+  wsTickets.set(ticket, { exp: now + WS_TICKET_TTL_MS, token: token! });
   return ticket;
 }
 
-export function consumeWsTicket(ticket: string | undefined | null): AuthContext | null {
+export function consumeWsTicket(ticket: string | undefined | null): (AuthContext & { token: string }) | null {
   const entry = typeof ticket === 'string' ? wsTickets.get(ticket) : undefined;
   if (!entry) return null;
   wsTickets.delete(ticket as string);
-  return entry.exp > Date.now() ? entry.context : null;
+  const context = entry.exp > Date.now() ? authContext(entry.token) : null;
+  return context ? { ...context, token: entry.token } : null;
 }

@@ -55,6 +55,14 @@ function resolveActiveAccount(list: Account[], current: string): string {
   return (list.find((a) => a.provider === 'openwa') ?? list[0])?.id ?? '';
 }
 
+const DEFAULT_SETTINGS: SettingsInfo = {
+  defaultLang: 'zh', autoTranslateInbound: true, asrConfigId: '', asrModel: 'whisper-1',
+  autoLoadImages: false, autoLoadVideos: false, autoLoadAudio: false,
+  draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'], timeColor: '#667781',
+  chatSyncLimit: 500, translateHotkey: 'F4', hotkeyRepeatSeconds: 5,
+  accessKey: '', serverAddress: '', publicBaseUrl: '',
+};
+
 export default function App() {
   const [token, setTokenState] = useState<string>(getToken());
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -65,26 +73,10 @@ export default function App() {
   const [messageLoad, setMessageLoad] = useState({ id: '', loading: false, error: '' });
   const [aiConfigs, setAiConfigs] = useState<AiConfig[]>([]);
   const [templates, setTemplates] = useState<ChatTemplate[]>([]);
-  const [settings, setSettings] = useState<SettingsInfo>({
-    defaultLang: 'zh',
-    autoTranslateInbound: true,
-    asrConfigId: '',
-    asrModel: 'whisper-1',
-    autoLoadImages: true,
-    autoLoadVideos: false,
-    autoLoadAudio: true,
-    draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'],
-    timeColor: '#667781',
-    chatSyncLimit: 500,
-    translateHotkey: 'F4',
-    hotkeyRepeatSeconds: 5,
-    accessKey: '',
-    serverAddress: '',
-    publicBaseUrl: '',
-  });
+  const [settings, setSettings] = useState<SettingsInfo>(DEFAULT_SETTINGS);
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [role] = useState<LoginRole>(() => currentLoginRole());
+  const [role, setRole] = useState<LoginRole>(() => currentLoginRole());
 
   /**
    * Staff self-binding: after the staff member creates their WhatsApp account,
@@ -101,7 +93,10 @@ export default function App() {
       localStorage.removeItem('wa_active_account');
     }
     accountRef.current = next;
+    listRequestRef.current++;
+    conversationsRef.current = [];
     setActiveAccount(next);
+    setConversations([]);
     openRequestRef.current++;
     activeRef.current = null;
     messagesRef.current = [];
@@ -230,6 +225,7 @@ export default function App() {
   const messageRequests = useRef(new Map<string, { issued: number; applied: number }>());
   const messageSnapshots = useRef(new WeakSet<Message>());
   const listRequestRef = useRef(0);
+  const workspaceRefreshRef = useRef(0);
   const deletedConversationIds = useRef(new Set<string>());
   const listRefreshTimer = useRef<number | null>(null);
   const accountRef = useRef('');
@@ -262,9 +258,15 @@ export default function App() {
     // binding (after "解除绑定") lets the admin-style fallback run again.
     if (currentStaffAccountId()) return;
     const next = String(id ?? '');    accountRef.current = next;
+    // Invalidate and hide the previous account's list synchronously. React's
+    // state update is asynchronous, so an in-flight response must not remain
+    // visible while the newly selected account is loading.
+    listRequestRef.current++;
+    conversationsRef.current = [];
     if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
     else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
     setActiveAccount(next);
+    setConversations([]);
     openRequestRef.current++;
     activeRef.current = null;
     messagesRef.current = [];
@@ -303,6 +305,7 @@ export default function App() {
   const refreshConversations = useCallback(async (acc?: string) => {
     const filter = acc === undefined ? accountRef.current : acc;
     const requestId = ++listRequestRef.current;
+    const tokenAtStart = getToken();
     // Never request the whole database: an empty filter would merge accounts.
     if (!filter) {
       if (requestId === listRequestRef.current) setConversations([]);
@@ -311,7 +314,7 @@ export default function App() {
     const list = await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(filter)}`);
     // Discard stale responses: with WS events, polling and manual refreshes all
     // calling in, an older response must never overwrite a newer list.
-    if (requestId !== listRequestRef.current) return list;
+    if (requestId !== listRequestRef.current || getToken() !== tokenAtStart || filter !== accountRef.current) return list;
     setConversations(list.filter((c) => !deletedConversationIds.current.has(c.id)));
     const current = activeRef.current;
     if (current) {
@@ -444,12 +447,18 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     const requestId = ++listRequestRef.current;
-    const [accs, cfgs, tpls, st] = await Promise.all([
-      get<Account[]>('/accounts'),
-      get<AiConfig[]>('/ai-configs'),
-      get<ChatTemplate[]>('/templates'),
-      get<SettingsInfo>('/settings'),
+    const refreshId = ++workspaceRefreshRef.current;
+    const tokenAtStart = getToken();
+    const current = () => refreshId === workspaceRefreshRef.current && tokenAtStart === getToken();
+    // Settings and a large template library must not hold the inbox behind a
+    // Promise.all barrier. Apply each independent payload as soon as it arrives.
+    const extras = Promise.allSettled([
+      get<AiConfig[]>('/ai-configs').then((v) => { if (current()) setAiConfigs(v); }),
+      get<ChatTemplate[]>('/templates').then((v) => { if (current()) setTemplates(v); }),
+      get<SettingsInfo>('/settings').then((v) => { if (current()) setSettings(v); }),
     ]);
+    const accs = await get<Account[]>('/accounts');
+    if (!current()) return;
     setAccounts(accs);
     accountsRef.current = accs;
     const next = resolveActiveAccount(accs, accountRef.current);
@@ -470,12 +479,14 @@ export default function App() {
     const convs = next
       ? await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(next)}`)
       : [];
-    if (requestId === listRequestRef.current && next === accountRef.current) {
+    if (current() && requestId === listRequestRef.current && next === accountRef.current) {
       setConversations(convs.filter((c) => !deletedConversationIds.current.has(c.id)));
     }
-    setAiConfigs(cfgs);
-    setTemplates(tpls);
-    setSettings(st);
+    const results = await extras;
+    if (current()) {
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+    }
   }, []);
 
   useEffect(() => {
@@ -540,10 +551,7 @@ export default function App() {
   useEffect(() => {
     const onUnauthorized = () => {
       setTokenState('');
-      setActiveConv(null);
-      setMessages([]);
-      messagesCache.current.clear();
-      clearMediaCache();
+      clearWorkspace();
     };
     window.addEventListener('wa:unauthorized', onUnauthorized);
     return () => window.removeEventListener('wa:unauthorized', onUnauthorized);
@@ -591,8 +599,12 @@ export default function App() {
     if (stale.length === 0) return;
     statusProbeDone.current = true;
     for (const a of stale) {
-      void post(`/accounts/${a.id}/status`)
-        .then(() => refreshAll())
+      const tokenAtStart = getToken();
+      void post<{ status: string }>(`/accounts/${a.id}/status`)
+        .then((result) => {
+          if (getToken() !== tokenAtStart) return;
+          setAccounts((prev) => prev.map((item) => item.id === a.id ? { ...item, status: result.status } : item));
+        })
         .catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -643,6 +655,7 @@ export default function App() {
         void refreshConversations().catch(() => {});
       };
       socket.onmessage = (event) => {
+        if (closed || getToken() !== token) return;
         let evt: any;
         try {
           evt = JSON.parse(event.data);
@@ -819,6 +832,7 @@ export default function App() {
       setSearchResults([]);
     }
     const requestId = ++openRequestRef.current;
+    const tokenAtStart = getToken();
     activeRef.current = conv;
     setActiveConv(conv);
     setTab('chats');
@@ -835,6 +849,7 @@ export default function App() {
     } catch (e: any) {
       if (requestId === openRequestRef.current) showToast('err', e.message);
     }
+    if (requestId !== openRequestRef.current || tokenAtStart !== getToken()) return;
     void post(`/conversations/${conv.id}/read`).catch(() => {});
     if (conv.unread > 0) void refreshConversations().catch(() => {});
   }
@@ -909,9 +924,11 @@ export default function App() {
     const conv = activeRef.current;
     const first = messagesRef.current[0];
     if (!conv || !first) return { added: 0, hasMore: false };
+    const tokenAtStart = getToken();
     const res = await get<{ messages: Message[]; hasMore: boolean }>(
       `/conversations/${conv.id}/messages/page?before=${first.createdAt}&beforeId=${encodeURIComponent(first.id)}&limit=60`,
     );
+    if (getToken() !== tokenAtStart) return { added: 0, hasMore: false };
     if (!res.messages || res.messages.length === 0) return { added: 0, hasMore: false };
     updateConversationMessages(conv.id, (prev) => {
       const map = new Map<string, Message>();
@@ -995,7 +1012,7 @@ export default function App() {
   function cleanNotifyBody(body: string): string {
     // 错误码/异常堆栈/控制字符都不应该出现在通知栏。
     return String(body ?? '')
-      .replace(/[ --]/g, '')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 280);
@@ -1053,15 +1070,43 @@ export default function App() {
     }
   }
 
+  function clearWorkspace() {
+    listRequestRef.current++;
+    workspaceRefreshRef.current++;
+    openRequestRef.current++;
+    if (listRefreshTimer.current) window.clearTimeout(listRefreshTimer.current);
+    listRefreshTimer.current = null;
+    activeRef.current = null;
+    accountRef.current = '';
+    accountsRef.current = [];
+    conversationsRef.current = [];
+    messagesRef.current = [];
+    messageRequests.current.clear();
+    deletedConversationIds.current.clear();
+    setAccounts([]);
+    setConversations([]);
+    setActiveAccount('');
+    setActiveConv(null);
+    setMessages([]);
+    setAiConfigs([]);
+    setTemplates([]);
+    setSettings(DEFAULT_SETTINGS);
+    setToast(null);
+    setMessageLoad({ id: '', loading: false, error: '' });
+    setTyping(null);
+    setQuery('');
+    setSearchResults([]);
+    messagesCache.current.clear();
+    clearMediaCache();
+    setSettingsOpen(false);
+    setTab('chats');
+  }
+
   function logout() {
     void setKeepAlive(false).catch(() => {});
     setToken(null);
     setTokenState('');
-    setActiveConv(null);
-    setMessages([]);
-    messagesCache.current.clear();
-    clearMediaCache();
-    setSettingsOpen(false);
+    clearWorkspace();
   }
 
   const filtered = useMemo(() => {
@@ -1100,7 +1145,7 @@ export default function App() {
   }
 
   if (!token) {
-    return <Login onLogin={() => setTokenState(getToken())} />;
+    return <Login onLogin={() => { setRole(currentLoginRole()); setTokenState(getToken()); }} />;
   }
 
   return (

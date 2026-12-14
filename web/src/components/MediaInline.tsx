@@ -5,29 +5,43 @@ import type { Message } from '../types';
 
 const cache = new Map<string, { url: string; type: string; blob?: Blob }>();
 const failures = new Map<string, string>();
-const pending = new Map<string, Promise<{ url: string; type: string }>>();
+type MediaBlob = { url: string; type: string; blob: Blob };
+type PendingMedia = { promise: Promise<MediaBlob>; controller: AbortController; readers: number };
+const pending = new Map<string, PendingMedia>();
 let active = 0;
-const queue: Array<() => void> = [];
+const queue: Array<{ run: () => void; signal: AbortSignal; priority: boolean }> = [];
 
 function pumpQueue() {
-  while (active < 2 && queue.length > 0) {
+  while (active < 3 && queue.length > 0) {
+    // Automatic loading uses two slots; explicit clicks may use the third.
+    if (active >= 2 && !queue[0].priority) break;
     const job = queue.shift();
     if (!job) break;
     active += 1;
-    job();
+    job.run();
   }
 }
 
-function schedule<T>(task: () => Promise<T>): Promise<T> {
+function schedule<T>(task: () => Promise<T>, signal: AbortSignal, priority = false): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    queue.push(() => {
+    const cancel = () => {
+      const index = queue.indexOf(job);
+      if (index >= 0) queue.splice(index, 1);
+      reject(signal.reason);
+    };
+    const job = { signal, priority, run: () => {
+      signal.removeEventListener('abort', cancel);
       task()
         .then(resolve, reject)
         .finally(() => {
           active -= 1;
           pumpQueue();
         });
-    });
+    } };
+    if (signal.aborted) { reject(signal.reason); return; }
+    signal.addEventListener('abort', cancel, { once: true });
+    if (priority) queue.unshift(job);
+    else queue.push(job);
     pumpQueue();
   });
 }
@@ -76,6 +90,8 @@ function cachePut(messageId: string, entry: { url: string; type: string }) {
 }
 
 export function clearMediaCache() {
+  for (const item of pending.values()) item.controller.abort();
+  pending.clear();
   for (const item of cache.values()) URL.revokeObjectURL(item.url);
   cache.clear();
   failures.clear();
@@ -126,41 +142,79 @@ function extOf(name: string | null | undefined): string {
   return match ? match[1].toLowerCase() : '';
 }
 
-export async function fetchMediaBlob(messageId: string): Promise<{ url: string; type: string; blob: Blob }> {
+export async function fetchMediaBlob(messageId: string, options: { signal?: AbortSignal } = {}): Promise<MediaBlob> {
+  options.signal?.throwIfAborted();
   const cached = cache.get(messageId);
   if (cached) return cached as { url: string; type: string; blob: Blob };
-  const inflight = pending.get(messageId);
-  if (inflight) return inflight as Promise<{ url: string; type: string; blob: Blob }>;
-  const task = schedule(async () => {
-    const res = await fetch(`${getApiBase()}/api/messages/${messageId}/media`, {
-      headers: { Authorization: `Bearer ${getToken()}` },
-      // A hung fetch would hold one of the two concurrency slots forever and
-      // stall every queued medium behind it.
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (!res.ok) {
-      let detail = '媒体不可用';
-      try {
-        const payload = await res.json();
-        detail = [payload.error, payload.detail].filter(Boolean).join('；') || detail;
-      } catch {
-        detail = (await res.text().catch(() => '')) || detail;
-      }
-      failures.set(messageId, detail);
-      throw new Error(detail);
+  let inflight = pending.get(messageId);
+  const existing = inflight;
+  if (existing && !options.signal) {
+    const signal = existing.controller.signal;
+    const index = queue.findIndex((job) => job.signal === signal);
+    if (index >= 0) {
+      queue[index].priority = true;
+      if (index > 0) queue.unshift(...queue.splice(index, 1));
+      pumpQueue();
     }
-    const blob = await res.blob();
-    const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream', blob };
-    cachePut(messageId, entry);
-    failures.delete(messageId);
-    return entry;
-  });
-  pending.set(messageId, task);
-  try {
-    return await task;
-  } finally {
-    pending.delete(messageId);
   }
+  if (!inflight || inflight.controller.signal.aborted) {
+    const controller = new AbortController();
+    const apiBase = getApiBase();
+    const token = getToken();
+    const task = schedule(async () => {
+      const res = await fetch(`${apiBase}/api/messages/${messageId}/media`, {
+        headers: { Authorization: `Bearer ${token}` },
+        // The timeout covers the response body as well as its headers.
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]),
+      });
+      if (!res.ok) {
+        let detail = '媒体不可用';
+        try {
+          const payload = await res.json();
+          detail = [payload.error, payload.detail].filter(Boolean).join('；') || detail;
+        } catch {
+          detail = (await res.text().catch(() => '')) || detail;
+        }
+        controller.signal.throwIfAborted();
+        failures.set(messageId, detail);
+        throw new Error(detail);
+      }
+      const blob = await res.blob();
+      controller.signal.throwIfAborted();
+      const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream', blob };
+      cachePut(messageId, entry);
+      failures.delete(messageId);
+      return entry;
+    }, controller.signal, !options.signal);
+    const request: PendingMedia = { promise: task, controller, readers: 0 };
+    request.promise = task.finally(() => {
+      if (pending.get(messageId) === request) pending.delete(messageId);
+    });
+    pending.set(messageId, request);
+    inflight = request;
+  }
+  const request = inflight;
+  request.readers += 1;
+  return new Promise<MediaBlob>((resolve, reject) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return false;
+      settled = true;
+      options.signal?.removeEventListener('abort', cancel);
+      request.readers -= 1;
+      return true;
+    };
+    const cancel = () => {
+      if (!finish()) return;
+      reject(options.signal?.reason);
+      if (request.readers === 0) request.controller.abort();
+    };
+    options.signal?.addEventListener('abort', cancel, { once: true });
+    request.promise.then(
+      (value) => { if (finish()) resolve(value); },
+      (error) => { if (finish()) reject(error); },
+    );
+  });
 }
 
 /** Placeholder texts like "[文件]"/"[已删除]" are not usable file names. */
@@ -230,13 +284,16 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   }, [visible]);
 
   useEffect(() => {
-    if (!auto || !visible || media || loading) return;
+    if (!auto || !visible) { setLoading(false); return; }
+    if (media) return;
     if (!wantedImage && !wantedVideo && !wantedAudio) return;
+    const controller = new AbortController();
     setLoading(true);
-    fetchMediaBlob(message.id)
-      .then(setMedia)
-      .catch((e: any) => setError(e?.message ?? '媒体不可用'))
-      .finally(() => setLoading(false));
+    fetchMediaBlob(message.id, { signal: controller.signal })
+      .then((entry) => { if (!controller.signal.aborted) setMedia(entry); })
+      .catch((e: any) => { if (!controller.signal.aborted) setError(e?.message ?? '媒体不可用'); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [message.id, auto, visible]);
 

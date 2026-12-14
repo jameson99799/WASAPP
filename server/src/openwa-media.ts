@@ -1,4 +1,4 @@
-import { createDecipheriv, createHmac, hkdfSync } from 'node:crypto';
+import { createDecipheriv, createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -367,17 +367,29 @@ function deriveKey(mediaKey: Buffer, kind: MediaCandidate['kind']) {
 
 async function downloadAndDecrypt(candidate: MediaCandidate): Promise<{ bytes: Buffer; contentType: string }> {
   const { content, kind } = candidate;
-  if (!content.url) throw new Error('这条消息没有可下载的媒体地址');
+  const directPath = String(content.directPath || '');
+  if (!content.url && (!directPath.startsWith('/') || directPath.startsWith('//') || directPath.includes('\\'))) {
+    throw new Error('这条消息没有可下载的媒体地址');
+  }
+  const url = new URL(String(content.url || `https://mmg.whatsapp.net${directPath}`));
+  if (url.protocol !== 'https:' || url.port || url.username || url.password ||
+      !(url.hostname === 'whatsapp.net' || url.hostname.endsWith('.whatsapp.net'))) {
+    throw new Error('媒体地址不是 WhatsApp CDN');
+  }
   if (!content.mediaKey) throw new Error('这条消息缺少媒体密钥');
-  const mediaKey = Buffer.isBuffer(content.mediaKey) ? content.mediaKey : Buffer.from(content.mediaKey);
+  const mediaKey = Buffer.isBuffer(content.mediaKey)
+    ? content.mediaKey
+    : typeof content.mediaKey === 'string' ? Buffer.from(content.mediaKey, 'base64') : Buffer.from(content.mediaKey);
+  if (mediaKey.length !== 32) throw new Error('媒体密钥长度错误');
   const { iv, cipherKey, macKey } = deriveKey(mediaKey, kind);
 
-  const res = await fetch(String(content.url), {
+  const res = await fetch(url.toString(), {
     headers: {
       Origin: 'https://web.whatsapp.com',
       Referer: 'https://web.whatsapp.com/',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
     },
+    redirect: 'error',
     signal: AbortSignal.timeout(12_000),
   });
   if (!res.ok) throw new Error(`WhatsApp 媒体地址返回 ${res.status}`);
@@ -386,8 +398,8 @@ async function downloadAndDecrypt(candidate: MediaCandidate): Promise<{ bytes: B
 
   const body = encrypted.subarray(0, encrypted.length - 10);
   const mac = encrypted.subarray(encrypted.length - 10);
-  const expected = createHmac('sha256', macKey).update(body).digest();
-  if (!expected.subarray(0, 10).equals(mac)) throw new Error('媒体校验失败（链接可能已过期）');
+  const expected = createHmac('sha256', macKey).update(iv).update(body).digest();
+  if (!timingSafeEqual(expected.subarray(0, 10), mac)) throw new Error('媒体校验失败（链接可能已过期）');
 
   const decipher = createDecipheriv('aes-256-cbc', cipherKey, iv);
   const bytes = Buffer.concat([decipher.update(body), decipher.final()]);
@@ -423,7 +435,7 @@ export async function recoverOpenwaMedia(
   if (!sessionId) return null;
   // WhatsApp media links expire; retrying a week-old message only stalls the chat for seconds.
   if (createdAt && Date.now() - createdAt > 7 * 86400000) return null;
-  const marker = messageIds[0] ?? '';
+  const marker = JSON.stringify([sessionId, messageIds[0] ?? '']);
   const failedAt = recoveryFailures.get(marker);
   if (failedAt && Date.now() - failedAt < RECOVERY_FAILURE_TTL) return null;
   const lookup = loadStoredMessage(sessionId, messageIds.filter(Boolean));

@@ -90,7 +90,7 @@ registerRoutes(app);
 const { getDb } = await import('../server/dist/db.js');
 const db = getDb();
 
-const token = await app.inject({ method: 'POST', url: '/api/login', payload: { accessKey: 'shape-local-key' } }).then((r) => r.json().token);
+const token = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { key: 'shape-local-key' } }).then((r) => r.json().token);
 const headers = { authorization: `Bearer ${token}` };
 const account = service.createAccount({ name: 'shape', provider: 'openwa', config: { baseUrl: gatewayBase, sessionId: 'sess-1' } });
 

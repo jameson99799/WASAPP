@@ -1,15 +1,3 @@
-/**
- * Realtime fan-out.
- *
- * Two properties matter for a long-lived chat socket:
- *  - **No unbounded buffering.** A phone on a bad network stops draining its
- *    socket; `ws` then queues every broadcast in process memory. We drop a
- *    client whose send buffer grows past a limit instead of letting one slow
- *    device grow the heap (the client reconnects and re-syncs).
- *  - **Liveness.** NAT/proxy timeouts kill idle TCP silently. The server pings
- *    and terminates a connection that stopped answering, so the client's
- *    reconnect logic fires instead of the socket staying half-open forever.
- */
 const clients = new Set();
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 const HEARTBEAT_MS = 30_000;
@@ -22,6 +10,8 @@ export function setConversationAccountResolver(fn) {
 function eventAccountId(event) {
     if (typeof event?.accountId === 'string' && event.accountId)
         return event.accountId;
+    if (typeof event?.account?.id === 'string' && event.account.id)
+        return event.account.id;
     if (typeof event?.conversation?.accountId === 'string' && event.conversation.accountId)
         return event.conversation.accountId;
     if (typeof event?.job?.accountId === 'string' && event.job.accountId)
@@ -40,6 +30,8 @@ function eventAccountId(event) {
 export function addClient(socket, meta = {}) {
     if (meta?.staffAccountId)
         socket.staffAccountId = meta.staffAccountId;
+    if (meta.authContext)
+        socket.authContext = meta.authContext;
     clients.add(socket);
     socket.isAlive = true;
     socket.on?.('pong', () => {
@@ -48,6 +40,29 @@ export function addClient(socket, meta = {}) {
     socket.on?.('close', () => clients.delete(socket));
     socket.on?.('error', () => clients.delete(socket));
 }
+function revalidate(client) {
+    if (!client.authContext)
+        return true;
+    try {
+        const context = client.authContext();
+        if (context) {
+            // Empty scope denotes unbound staff; undefined denotes an admin connection.
+            client.staffAccountId = context.role === 'staff' ? context.accountId ?? '' : undefined;
+            return true;
+        }
+    }
+    catch {
+        /* failed auth lookup must close the socket */
+    }
+    clients.delete(client);
+    try {
+        client.terminate?.();
+    }
+    catch {
+        /* already gone */
+    }
+    return false;
+}
 export function broadcast(event) {
     const data = JSON.stringify(event);
     for (const client of clients) {
@@ -55,11 +70,13 @@ export function broadcast(event) {
             clients.delete(client);
             continue;
         }
-        if (client.staffAccountId) {
+        if (!revalidate(client))
+            continue;
+        if (client.staffAccountId !== undefined) {
             // Staff devices never learn about other accounts, not even that an
             // event happened. Unresolvable events are withheld rather than leaked.
             const accountId = eventAccountId(event);
-            if (!accountId || accountId !== client.staffAccountId)
+            if (!client.staffAccountId || !accountId || accountId !== client.staffAccountId)
                 continue;
         }
         // A client that stopped reading must not grow the process heap. 4 MB of
@@ -92,6 +109,8 @@ function heartbeat() {
             clients.delete(client);
             continue;
         }
+        if (!revalidate(client))
+            continue;
         if (client.isAlive === false) {
             clients.delete(client);
             try {

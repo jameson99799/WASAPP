@@ -32,7 +32,11 @@ const bOnlyConversation = { ...conversations[0], id: 'chat-c', accountId: 'accou
   contact: { ...contact('contact-c', 'account-b', 'Customer C', '15550000999') },
   lastMessage: { text: 'History C', translation: null, direction: 'in', createdAt: 1000 },
 };
-const fixtureConversations = (state) => state.includeAccountB ? [...conversations, bOnlyConversation] : conversations;
+const fixtureConversations = (state) => {
+  const rows = state.includeAccountB ? [...conversations, bOnlyConversation] : [...conversations];
+  if (state.extraConversation) rows.push(state.extraConversation);
+  return rows;
+};
 const message = (conversationId, text, id = `${conversationId}-message`) => ({ id, conversationId,
   waMessageId: id, direction: 'in', type: 'text', text, translation: null, translatedLang: null,
   senderName: null, senderId: null, senderPhone: null, mentions: [], reaction: null, transcript: null,
@@ -60,7 +64,24 @@ const server = createServer(async (req, res) => {
     const input = body && req.headers['content-type']?.includes('application/json') ? JSON.parse(body) : {};
     let result = {};
     let status = 200;
-    if (endpoint === '/accounts' && req.method === 'POST') {
+    if (endpoint === '/translate/stream' && state.holdStream) {
+      const hold = state.holdStream;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': connected\n\n');
+      hold.started.resolve();
+      await hold.release.promise;
+      res.end();
+      return;
+    }
+    if (endpoint === '/translate') {
+      state.translateFallbackRequests = (state.translateFallbackRequests ?? 0) + 1;
+      result = { text: 'Recovered draft translation' };
+    }
+    else if (endpoint === '/auth/login') {
+      state.staff = true;
+      result = { token: 'staff-fixture-token', role: 'staff', accountId: 'account-a' };
+    }
+    else if (endpoint === '/accounts' && req.method === 'POST') {
       state.accountCreated = input;
       state.accounts.push(result = { id: 'acc-staff-new', name: input.name, provider: 'openwa', status: 'disconnected',
         config: { baseUrl: 'http://gateway.default/api', sessionId: '', hasApiKey: true, hasAccessToken: false, hasWebhookSecret: false } });
@@ -120,9 +141,11 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/version') result = { version: '0.9.38', apkUrl: '' };
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
     else if (endpoint.endsWith('/status') && req.method === 'POST' && endpoint.startsWith('/accounts/')) {
+      const id = endpoint.split('/')[2];
+      const value = state.probeStatus ?? 'connected';
       state.statusRefreshes ??= [];
-      state.statusRefreshes.push({ id: endpoint.split('/')[2], to: 'connected' });
-      result = { status: 'connected' };
+      state.statusRefreshes.push({ id, to: value });
+      result = { status: value };
     }
     else if (endpoint.endsWith('/connect')) result = state.qrDelayed
       ? { status: 'qr_ready' }
@@ -267,6 +290,20 @@ const server = createServer(async (req, res) => {
           res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Fixture messages unavailable' }));
           return;
         }
+        if (state.holdFailMessages?.conversationId === id) {
+          const hold = state.holdFailMessages;
+          hold.started.resolve();
+          await hold.release.promise;
+          res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Fixture messages unavailable' }));
+          return;
+        }
+        if (state.holdUnauthorizedMessages?.conversationId === id) {
+          const hold = state.holdUnauthorizedMessages;
+          hold.started.resolve();
+          await hold.release.promise;
+          res.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'expired fixture token' }));
+          return;
+        }
         if (state.holdPoll?.conversationId === id && url.searchParams.get('limit') === '120') {
           const snapshot = structuredClone(state.messages[id]);
           state.holdPoll.started.resolve();
@@ -309,13 +346,20 @@ const server = createServer(async (req, res) => {
     }
     else if (endpoint === '/openwa-api-key') result = { key: 'owa_k1_fixture-gateway-key' };
     else if (endpoint === '/labels' || endpoint.endsWith('/labels') || endpoint.endsWith('/pinned')) result = [];
-    else if (endpoint.endsWith('/read') || endpoint.endsWith('/typing')) result = { ok: true };
+    else if (endpoint.endsWith('/read')) {
+      (state.readRequests ??= []).push(endpoint);
+      result = { ok: true };
+    }
+    else if (endpoint.endsWith('/typing')) result = { ok: true };
     else { status = 404; result = { error: `Fixture route missing: ${endpoint}` }; }
     if (endpoint === '/conversations' && state.holdList) {
       const hold = state.holdList;
-      hold.started.resolve();
-      await hold.release.promise;
+      if (!hold.accountId || url.searchParams.get('accountId') === hold.accountId) {
+        hold.started.resolve();
+        await hold.release.promise;
+      }
     }
+    if (endpoint === '/templates') state.templateReads = (state.templateReads ?? 0) + 1;
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(result));
   } catch (error) {
@@ -341,13 +385,13 @@ after(async () => {
 async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
-  muteChatA = false, archivedChatA = false, forceHidden = false,
+  muteChatA = false, archivedChatA = false, forceHidden = false, holdSettings = null, probeStatus,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
-    accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {},
+    accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {}, holdSettings, probeStatus,
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
   page.setDefaultTimeout(7000);
@@ -409,7 +453,7 @@ async function pageFor(t, {
       if (opts.pendingOpen) localStorage.setItem('wa_fixture_pending_open', opts.pendingOpen);
     }
   }, { disableClipboard: noClipboard, activeAccount, native, pendingOpen, staff, forceHidden });
-  await page.goto(base, { waitUntil: 'networkidle0' });
+  await page.goto(base, { waitUntil: holdSettings ? 'domcontentloaded' : 'networkidle0' });
   if (waitForConv) await page.waitForSelector('.conv');
   return page;
 }
@@ -426,8 +470,92 @@ const openChat = async (page, letter) => {
   await page.waitForFunction((value) => document.querySelector('.messages')?.textContent.includes(value), {}, `History ${letter}`);
 };
 
-test('disconnected account does not offer device logout', async (t) => {
+test('slow startup settings do not block the account list or opening messages', async (t) => {
+  const hold = { started: deferred(), release: deferred() };
+  t.after(() => hold.release.resolve());
+  const page = await pageFor(t, { waitForConv: false, holdSettings: hold });
+  await hold.started.promise;
+  await page.waitForSelector('.conv', { timeout: 2000 });
+  await openChat(page, 'A');
+  assert.match(await page.$eval('.messages', (el) => el.textContent), /History A/);
+});
+
+test('startup status probes do not reload templates for every offline account', async (t) => {
+  await pageFor(t, { extraAccounts: [account('account-d', 'qr'), account('account-e', 'disconnected')] });
+  assert.equal(scenario.statusRefreshes.length, 3);
+  assert.equal(scenario.templateReads, 1, 'background probes must not repeat the full startup payload');
+});
+
+test('logging in as staff after an admin logout resets the workspace role without a reload', async (t) => {
+  const page = await pageFor(t, { includeAccountB: true, activeAccount: 'account-b' });
+  await rail(page, 0);
+  await page.click('.settings-head button[title="退出登录"]');
+  await page.waitForSelector('.login');
+  await page.type('.login input[type="password"]', 'staff-fixture');
+  await page.click('.login button[type="submit"], .login .btn-primary');
+  await page.waitForSelector('.conv');
+  assert.equal(await page.$('.list-wrap .chips'), null, 'staff login must hide the admin account selector');
+  await rail(page, 0);
+  const tabs = await page.$eval('.settings-tabs', (el) => el.textContent);
+  assert.match(tabs, /我的账号/);
+  assert.doesNotMatch(tabs, /AI 翻译|员工/);
+});
+
+test('a failed message request after logout does not mark the old conversation read', async (t) => {
   const page = await pageFor(t);
+  const hold = { conversationId: 'chat-a', started: deferred(), release: deferred() };
+  scenario.holdFailMessages = hold;
+  t.after(() => hold.release.resolve());
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await hold.started.promise;
+  await rail(page, 0);
+  await page.click('.settings-head button[title="退出登录"]');
+  await page.waitForSelector('.login');
+  const readsBeforeRelease = scenario.readRequests?.length ?? 0;
+  hold.release.resolve();
+  await page.waitForNetworkIdle();
+  assert.equal(scenario.readRequests?.length ?? 0, readsBeforeRelease);
+});
+
+test('a late 401 from the previous login does not clear the current session', async (t) => {
+  const page = await pageFor(t);
+  const hold = { conversationId: 'chat-a', started: deferred(), release: deferred() };
+  scenario.holdUnauthorizedMessages = hold;
+  t.after(() => hold.release.resolve());
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await hold.started.promise;
+  await page.click('.rail-btn[title="设置"]');
+  await page.click('.settings-head button[title="退出登录"]');
+  await page.waitForSelector('.login');
+  await page.type('.login input[type="password"]', 'staff-fixture');
+  await page.click('.login button[type="submit"], .login .btn-primary');
+  await page.waitForFunction(() => localStorage.getItem('wa_token') === 'staff-fixture-token' && document.querySelector('.conv'));
+  hold.release.resolve();
+  await page.waitForNetworkIdle();
+  assert.equal(await page.evaluate(() => localStorage.getItem('wa_token')), 'staff-fixture-token');
+  assert.equal(await page.$('.login'), null);
+  assert.ok(await page.$('.conv'));
+});
+
+test('a draft stream stalled after headers times out and recovers through the plain endpoint', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdStream = hold;
+  t.after(() => hold.release.resolve());
+  await page.evaluate(() => {
+    const real = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms, ...args) => real(fn, ms === 45000 ? 200 : ms, ...args);
+  });
+  await page.type('.composer textarea', 'Translate fixture draft');
+  await page.click('[aria-label="翻译草稿"]');
+  await hold.started.promise;
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent.includes('Recovered draft translation'), { timeout: 2000 });
+  assert.equal(scenario.translateFallbackRequests, 1);
+});
+
+test('disconnected account does not offer device logout', async (t) => {
+  const page = await pageFor(t, { probeStatus: 'disconnected' });
   await rail(page, 0);
   await clickText(page, '.settings-tabs button', '账号');
   assert.equal(await page.$$eval('[title="解绑设备，保留本机聊天记录"]', (els) => els.length), 1);
@@ -531,7 +659,7 @@ test('legacy file attachments render their filename as a document card', async (
 });
 
 test('disconnected account has an offline indicator in the conversation list', async (t) => {
-  const page = await pageFor(t);
+  const page = await pageFor(t, { probeStatus: 'disconnected' });
   const chip = await page.$eval('.list-wrap .chips [title="account-a · disconnected"]', (el) => el.innerHTML);
   assert.match(chip, /dot-off/);
 });
@@ -887,6 +1015,51 @@ test('a delayed settings refresh preserves the newly selected account filter', a
   scenario.holdSettings.release.resolve();
   await page.waitForNetworkIdle();
   assert.equal(await page.$$eval('.conv', (els) => els.length), 0);
+});
+
+test('a conversation list response cannot cross into a newly selected account', async (t) => {
+  const page = await pageFor(t, { includeAccountB: true });
+  scenario.extraConversation = { ...structuredClone(conversations[0]), id: 'stale-chat-a',
+    contact: { ...conversations[0].contact, id: 'stale-contact-a', name: 'STALE ACCOUNT A ROW' } };
+  await page.evaluate(() => {
+    const nativeFetch = window.fetch.bind(window);
+    let release;
+    let started;
+    const gate = new Promise((resolve) => { release = resolve; });
+    window.__oldListStarted = new Promise((resolve) => { started = resolve; });
+    window.fetch = async (input, init) => {
+      const url = new URL(String(input), location.href);
+      if (!window.__oldListHeld && url.pathname.endsWith('/api/conversations')
+          && url.searchParams.get('accountId') === 'account-a') {
+        window.__oldListHeld = true;
+        started();
+        const response = await nativeFetch(input, init);
+        await gate;
+        window.__oldListDone = true;
+        return response;
+      }
+      return nativeFetch(input, init);
+    };
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('.list-wrap .chips button');
+      if (button?.textContent.includes('account-b')) release?.();
+    });
+  });
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.evaluate(() => window.__oldListStarted);
+  const holdB = { accountId: 'account-b', started: deferred(), release: deferred() };
+  scenario.holdList = holdB;
+  t.after(() => holdB.release.resolve());
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await holdB.started.promise;
+  await page.waitForFunction(() => window.__oldListDone);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const names = await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent));
+  assert.deepEqual(names, [], 'the previous account list must remain hidden while the selected account loads');
+  holdB.release.resolve();
+  scenario.holdList = null;
+  await page.waitForNetworkIdle();
+  assert.deepEqual(await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent)), ['Customer C']);
 });
 
 test('messages received during a refresh survive its older response', async (t) => {

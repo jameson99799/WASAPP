@@ -187,25 +187,31 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * parallel requests at the same provider and answer 429 in bursts. The queue is
  * shared by translation, streaming and speech-to-text so the limit is real.
  */
-const AI_MAX_CONCURRENCY = Math.max(1, Number(process.env.AI_CONCURRENCY ?? 4) || 4);
+const configuredConcurrency = Number(process.env.AI_CONCURRENCY ?? 4);
+const AI_MAX_CONCURRENCY = Number.isFinite(configuredConcurrency) && configuredConcurrency > 0
+    ? Math.max(1, Math.floor(configuredConcurrency))
+    : 4;
 let aiActive = 0;
 const aiWaiting = [];
-async function acquireAiSlot() {
+async function acquireAiSlot(options) {
     if (aiActive < AI_MAX_CONCURRENCY) {
         aiActive += 1;
         return;
     }
-    await new Promise((resolve) => aiWaiting.push(resolve));
-    aiActive += 1;
+    await new Promise((resolve) => aiWaiting.push({ resolve, options }));
 }
 function releaseAiSlot() {
-    aiActive -= 1;
-    const next = aiWaiting.shift();
+    // Reserve the released permit for its waiter before resolving the promise.
+    // Decrementing first lets a new arrival steal it before that waiter resumes.
+    const interactive = aiWaiting.findIndex((waiter) => waiter.options.priority !== 'background');
+    const next = aiWaiting.splice(interactive < 0 ? 0 : interactive, 1)[0];
     if (next)
-        next();
+        next.resolve();
+    else
+        aiActive -= 1;
 }
-export async function withAiSlot(fn) {
-    await acquireAiSlot();
+export async function withAiSlot(fn, options = {}) {
+    await acquireAiSlot(options);
     try {
         return await fn();
     }
@@ -275,6 +281,62 @@ function cacheKey(cfg, target, text) {
         promptFor(cfg, target), target, text,
     ])).digest('hex');
 }
+const pendingTranslations = new Map();
+const latestCacheRequest = new Map();
+function runTranslationJob(cfg, key, target, priority, share, mode, onDelta, run) {
+    // A plain fallback must never rejoin the stream it is recovering from.
+    // Both modes still share the completed cache and the global AI ceiling.
+    const pendingKey = `${key}:${mode}`;
+    const existing = share ? pendingTranslations.get(pendingKey) : undefined;
+    if (existing) {
+        // A draft/single-message caller can join an automatic request that is still
+        // queued. Promote that request so deduplication does not trap it in history.
+        if (priority !== 'background')
+            existing.options.priority = 'interactive';
+        if (onDelta) {
+            existing.listeners.add(onDelta);
+            if (existing.partial)
+                onDelta(existing.partial);
+        }
+        return existing.promise;
+    }
+    const token = {};
+    latestCacheRequest.set(key, token);
+    const job = {
+        promise: undefined,
+        options: { priority: priority ?? 'interactive' },
+        listeners: new Set(onDelta ? [onDelta] : []),
+    };
+    const emit = (partial) => {
+        job.partial = partial;
+        for (const listener of job.listeners)
+            listener(partial);
+    };
+    job.promise = (async () => {
+        try {
+            const translated = await run(job.options, emit);
+            // A force request is independent of earlier work. If it finishes first,
+            // an older response must not overwrite its freshly translated cache row.
+            if (latestCacheRequest.get(key) === token) {
+                db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')
+                    .run(key, translated, Date.now());
+            }
+            emit(translated);
+            return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target };
+        }
+        finally {
+            if (pendingTranslations.get(pendingKey) === job)
+                pendingTranslations.delete(pendingKey);
+            if (latestCacheRequest.get(key) === token)
+                latestCacheRequest.delete(key);
+            job.listeners.clear();
+        }
+    })();
+    // Forced requests bypass older work, but ordinary callers arriving after
+    // them can share the new request instead of starting an older replacement.
+    pendingTranslations.set(pendingKey, job);
+    return job.promise;
+}
 export async function translateText(input) {
     const text = (input.text ?? '').trim();
     if (!text)
@@ -290,38 +352,39 @@ export async function translateText(input) {
         if (hit)
             return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
     }
-    let lastError = null;
-    let plain = false;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-        try {
-            const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain));
-            if (!translated)
-                throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-            if (looksLikeRefusal(translated) && !plain) {
-                plain = true;
-                lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
-                await sleep(400 * attempt);
-                continue;
+    return runTranslationJob(cfg, key, input.target, input.priority, input.useCache !== false && !input.noCache, 'plain', undefined, async (options) => {
+        let lastError = null;
+        let plain = false;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+            try {
+                const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain), options);
+                if (!translated)
+                    throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+                if (looksLikeRefusal(translated) && !plain) {
+                    plain = true;
+                    lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
+                    await sleep(400 * attempt);
+                    continue;
+                }
+                return translated;
             }
-            db().prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)').run(key, translated, Date.now());
-            return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
-        }
-        catch (error) {
-            lastError = error;
-            const retryable = error?.code === 'AI_NETWORK' ||
-                error?.code === 'AI_BAD_JSON' ||
-                error?.code === 'AI_EMPTY' ||
-                error?.code === 'AI_REFUSAL' ||
-                error?.status === 429 ||
-                (Number(error?.status) >= 500 && Number(error?.status) < 600);
-            if (attempt < 3 && retryable) {
-                await sleep(600 * attempt);
-                continue;
+            catch (error) {
+                lastError = error;
+                const retryable = error?.code === 'AI_NETWORK' ||
+                    error?.code === 'AI_BAD_JSON' ||
+                    error?.code === 'AI_EMPTY' ||
+                    error?.code === 'AI_REFUSAL' ||
+                    error?.status === 429 ||
+                    (Number(error?.status) >= 500 && Number(error?.status) < 600);
+                if (attempt < 3 && retryable) {
+                    await sleep(600 * attempt);
+                    continue;
+                }
+                throw error;
             }
-            throw error;
         }
-    }
-    throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+        throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+    });
 }
 /** Streaming variant used by the draft composer (same behaviour as the browser extension). */
 export async function streamTranslateText(input, onDelta) {
@@ -344,7 +407,7 @@ export async function streamTranslateText(input, onDelta) {
     }
     const maxTokens = Math.min(1024, Math.max(180, Math.ceil(text.length * 1.2) + 64));
     /** Runs one streaming request; `plain` drops the custom prompt for refusals. */
-    const run = async (plain, withLimit) => {
+    const run = async (plain, withLimit, emit) => {
         const body = JSON.stringify({
             model: cfg.model,
             temperature: cfg.temperature ?? 0.2,
@@ -412,7 +475,7 @@ export async function streamTranslateText(input, onDelta) {
                             // once something outside the think tags exists.
                             const visible = stripThinkingContent(full);
                             if (visible)
-                                onDelta(visible);
+                                emit(visible);
                         }
                     }
                     catch {
@@ -433,19 +496,17 @@ export async function streamTranslateText(input, onDelta) {
         }
         return cleanTranslation(stripThinkingContent(full));
     };
-    let translated = await withAiSlot(() => run(false, true));
-    // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
-    if (looksLikeRefusal(translated)) {
-        await sleep(400);
-        translated = await withAiSlot(() => run(true, true));
-    }
-    if (!translated)
-        throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-    db()
-        .prepare('INSERT OR REPLACE INTO translate_cache (key, translated, created_at) VALUES (?,?,?)')
-        .run(key, translated, Date.now());
-    onDelta(translated);
-    return { text: translated, cached: false, configId: cfg.id, configName: cfg.name, target: input.target };
+    return runTranslationJob(cfg, key, input.target, input.priority, !input.noCache, 'stream', onDelta, async (options, emit) => {
+        let translated = await withAiSlot(() => run(false, true, emit), options);
+        // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
+        if (looksLikeRefusal(translated)) {
+            await sleep(400);
+            translated = await withAiSlot(() => run(true, true, emit), options);
+        }
+        if (!translated)
+            throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+        return translated;
+    });
 }
 export async function testConfig(cfg) {
     const started = Date.now();
@@ -526,7 +587,7 @@ export async function transcribeAudio(input) {
                 // Read the body inside the slot too: a slow upload/download is still an
                 // in-flight request and counts against the provider's concurrency.
                 return { res: response, raw: await response.text() };
-            });
+            }, { priority: input.priority });
             if (!res.ok) {
                 let message = `语音转文字失败 ${res.status}：${raw.slice(0, 200)}`;
                 if (res.status === 404)

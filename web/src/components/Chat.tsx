@@ -1044,9 +1044,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     };
     try {
       let streamed = false;
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 45_000);
       try {
-        const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 45_000);
         const res = await fetch(`${getApiBase()}/api/translate/stream`, {
           method: 'POST',
           headers: {
@@ -1055,7 +1055,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           },
           body: JSON.stringify({ text, target, noCache: hadPreview }),
           signal: controller.signal,
-        }).finally(() => window.clearTimeout(timer));
+        });
         if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
           throw new Error('stream unavailable');
         }
@@ -1093,6 +1093,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         // Android WebView / proxies can refuse or buffer SSE. Always fall back to the plain API.
         if (streamed) throw streamError;
         await fallback();
+      } finally {
+        window.clearTimeout(timer);
+        controller.abort();
       }
       if (hadPreview && stillHere()) onToast('ok', '已重新翻译');
     } catch (e: any) {

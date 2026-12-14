@@ -67,7 +67,8 @@
 0.9.37 加入的共享网关读取队列继续遵守 429 的完整等待时间并减少重复分页。频道 501 会显示当前连接不支持读取列表的说明。
 会话长按 3 秒（电脑右键或 Delete）可确认删除客服台本地记录；保留联系人和手机 WhatsApp 消息，后台同步不会立即恢复已删除会话。新消息或主动发起对话可重新显示。
 语音模型改为可搜索的点击选择列表；设置 → 账号的编辑按钮可修改账号备注。
-本版 APK 为 Android versionCode 111，沿用原签名覆盖安装；网页更新后按 Ctrl+F5。
+0.9.63 继续修复启动、聊天、媒体与翻译的等待：收件箱不再等待话术/设置读取完成，媒体按网关限速并合并重复请求，手动翻译优先于后台批量任务。旧登录/旧账号的迟到请求不再覆盖新工作区，员工 HTTP 与实时事件权限会随解绑或撤销立即收紧。验证结果与限制见 `docs/REVIEW.md`。
+本版 APK 为 0.9.63 / Android versionCode 112，沿用原签名覆盖安装；网页更新后按 Ctrl+F5。
 踩坑记录与验证限制见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#v0943已同步-n-条横幅彻底移除)。
 
 ## 项目结构
@@ -99,7 +100,7 @@ wa-crm/
 
 ### 直接安装现成 APK
 
-`wa-crm-debug.apk`（项目根目录，debug 签名，约 3.9 MB）。安装后：
+`wa-crm-debug.apk`（项目根目录，debug 签名，约 4.3 MiB）。安装后：
 
 1. 登录页点「服务器地址」，填 `http://<服务器IP>:8787`（同一局域网），访问密钥 `dev-key`
 2. 想公开发布请用 Android Studio 生成 release 签名包，并把服务器换成 HTTPS
@@ -121,6 +122,7 @@ $env:JAVA_HOME='<JDK 17+>'
 - 项目路径含中文时，`web/android/gradle.properties` 需要 `android.overridePathCheck=true`
 - 本机 Gradle 8.2 不支持 JDK 21，已改用 Gradle 8.7；国内网络可把 `distributionUrl` 换成腾讯镜像
 - 依赖仓库已加阿里云镜像（`web/android/build.gradle`）
+- 本次使用已缓存 Gradle 8.14.3 执行 `assembleDebug --no-daemon --refresh-dependencies`，`GRADLE_USER_HOME` 指向原用户 `.gradle`；AGP 保持 8.2.1，wrapper 配置不变。构建后复制 `app/build/outputs/apk/debug/app-debug.apk` 到仓库根目录 `wa-crm-debug.apk`，核对签名证书、版本和包内网页哈希后提交。
 - APK 为局域网测试开启了明文 HTTP（`usesCleartextTraffic`）；正式环境请用 HTTPS
 
 ## 接入真实 WhatsApp（OpenWA）

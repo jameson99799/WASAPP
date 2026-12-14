@@ -2,7 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, revokeStaffSessions } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
 import { accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, getStatusDetail, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
@@ -131,18 +131,18 @@ export async function registerRoutes(app) {
      * may be unset until the staff member creates their own WhatsApp account.
      */
     function authOf(req) {
-        // The global guard (index.ts) rejects invalid tokens with 401 before any
-        // route runs; direct callers without a header are treated as admin, the
-        // pre-staff behaviour, so test harnesses that register routes alone keep
-        // working.
-        return authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token) ?? { role: 'admin', accountId: null, staffUserId: null };
+        const context = authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token);
+        if (!context)
+            throw Object.assign(new Error('unauthorized'), { statusCode: 401 });
+        return context;
     }
     function isStaff(req) {
         return authOf(req).role === 'staff';
     }
-    /** The staff member's bound WhatsApp account (null while unbound). */
+    /** undefined is admin; null is staff without an account and grants no scope. */
     function staffAccountId(req) {
-        return isStaff(req) ? authOf(req).accountId : null;
+        const auth = authOf(req);
+        return auth.role === 'staff' ? auth.accountId : undefined;
     }
     const ADMIN_ONLY = '仅管理员账号可以执行此操作';
     function denyStaff(reply) {
@@ -171,7 +171,7 @@ export async function registerRoutes(app) {
     }
     /** 404 (not 403) so foreign ids cannot be probed through the error. */
     function scopedConversation(reply, conv, own) {
-        if (own && (!conv || conv.account_id !== own)) {
+        if (own !== undefined && (!own || !conv || conv.account_id !== own)) {
             reply.code(404).send({ error: '会话不存在' });
             return false;
         }
@@ -251,7 +251,7 @@ export async function registerRoutes(app) {
             if (account_id !== row.account_id) {
                 // A changed binding must not leave the old device scoped to the
                 // previous account; revoke its sessions so they log in again.
-                revokeStaffSessions(row.account_id);
+                revokeStaffSessions(row.account_id, row.id);
             }
         }
         getDb().prepare('UPDATE staff_users SET label = ?, login_key = ?, account_id = ? WHERE id = ?').run(label, login_key, account_id, row.id);
@@ -264,8 +264,7 @@ export async function registerRoutes(app) {
         if (!row)
             return reply.code(404).send({ error: '员工不存在' });
         getDb().prepare('DELETE FROM staff_users WHERE id = ?').run(row.id);
-        if (row.account_id)
-            revokeStaffSessions(row.account_id);
+        revokeStaffSessions(row.account_id, row.id);
         return { ok: true };
     });
     /**
@@ -295,9 +294,11 @@ export async function registerRoutes(app) {
     app.get('/api/overview', async (req) => {
         const db = getDb();
         const own = staffAccountId(req);
+        if (own === null)
+            return { accounts: 0, conversations: 0, unread: 0 };
         const scope = own ? 'WHERE account_id = ?' : '';
         const params = own ? [own] : [];
-        const accounts = db.prepare(`SELECT COUNT(*) AS n FROM accounts ${scope}`).get(...params).n;
+        const accounts = db.prepare(`SELECT COUNT(*) AS n FROM accounts ${own ? 'WHERE id = ?' : ''}`).get(...params).n;
         const conversations = db.prepare(`SELECT COUNT(*) AS n FROM conversations ${scope}`).get(...params).n;
         const unread = db.prepare(`SELECT COALESCE(SUM(unread),0) AS n FROM conversations ${scope}`).get(...params).n;
         return { accounts, conversations, unread };
@@ -370,7 +371,7 @@ export async function registerRoutes(app) {
     });
     app.post('/api/accounts/:id/connect', async (req, reply) => {
         const own = staffAccountId(req);
-        if (own && own !== String(req.params.id))
+        if (own !== undefined && own !== String(req.params.id))
             return denyStaff(reply);
         try {
             return await connectAccount(req.params.id);
@@ -381,7 +382,7 @@ export async function registerRoutes(app) {
     });
     app.get('/api/accounts/:id/qr', async (req, reply) => {
         const own = staffAccountId(req);
-        if (own && own !== String(req.params.id))
+        if (own !== undefined && own !== String(req.params.id))
             return denyStaff(reply);
         try {
             return await accountQr(req.params.id);
@@ -392,7 +393,7 @@ export async function registerRoutes(app) {
     });
     app.post('/api/accounts/:id/pairing-code', async (req, reply) => {
         const own = staffAccountId(req);
-        if (own && own !== String(req.params.id))
+        if (own !== undefined && own !== String(req.params.id))
             return denyStaff(reply);
         try {
             const body = (req.body ?? {});
@@ -406,7 +407,7 @@ export async function registerRoutes(app) {
     });
     app.post('/api/accounts/:id/status', async (req, reply) => {
         const own = staffAccountId(req);
-        if (own && own !== String(req.params.id))
+        if (own !== undefined && own !== String(req.params.id))
             return denyStaff(reply);
         try {
             return await refreshAccountStatus(req.params.id);
@@ -417,7 +418,7 @@ export async function registerRoutes(app) {
     });
     app.post('/api/accounts/:id/sync-history', async (req, reply) => {
         const own = staffAccountId(req);
-        if (own && own !== String(req.params.id))
+        if (own !== undefined && own !== String(req.params.id))
             return denyStaff(reply);
         try {
             const body = (req.body ?? {});
@@ -481,7 +482,7 @@ export async function registerRoutes(app) {
     });
     app.post('/api/accounts/:id/logout', async (req, reply) => {
         const own = staffAccountId(req);
-        if (own && own !== String(req.params.id))
+        if (own !== undefined && own !== String(req.params.id))
             return denyStaff(reply);
         try {
             const id = String(req.params.id);
@@ -675,7 +676,17 @@ export async function registerRoutes(app) {
             inserted: 0,
         };
     });
-    app.get('/api/sync-jobs', async () => listSyncJobs());
+    app.get('/api/sync-jobs', async (req) => {
+        const own = staffAccountId(req);
+        if (own === undefined)
+            return listSyncJobs();
+        if (!own)
+            return [];
+        return listSyncJobs().filter((job) => {
+            const conv = getDb().prepare('SELECT account_id FROM conversations WHERE id = ?').get(job.conversationId);
+            return conv?.account_id === own;
+        });
+    });
     app.post('/api/sync-all', async (req, reply) => {
         try {
             const accountId = scopedAccountId(req, reply, req.body?.accountId);
@@ -689,7 +700,11 @@ export async function registerRoutes(app) {
             return fail(reply, e);
         }
     });
-    app.get('/api/sync-all/status', async () => getGlobalSyncJob() ?? { running: false, total: 0, completed: 0, messages: 0 });
+    app.get('/api/sync-all/status', async (req) => {
+        const own = staffAccountId(req);
+        const job = getGlobalSyncJob();
+        return (own === undefined || (own && job?.accountId === own) ? job : null) ?? { running: false, total: 0, completed: 0, messages: 0 };
+    });
     app.post('/api/sync-all/reset', async (req, reply) => {
         try {
             const accountId = scopedAccountId(req, reply, req.body?.accountId);
@@ -929,8 +944,7 @@ export async function registerRoutes(app) {
     });
     /** Single-use ticket so the WebSocket URL does not carry the bearer token. */
     app.post('/api/ws-ticket', async (req) => {
-        const header = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
-        const bearer = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
+        const bearer = tokenFromRequest(req.headers, req.query?.token);
         return { ticket: issueWsTicket(bearer) };
     });
     app.get('/api/conversations/:id/search', async (req, reply) => {
@@ -1147,7 +1161,7 @@ export async function registerRoutes(app) {
     app.get('/api/ai-configs', async (req, reply) => {
         // Staff devices never see the admin's AI configuration; the UI hides the
         // panel, and the app's startup fetch receives an empty list.
-        if (staffAccountId(req))
+        if (isStaff(req))
             return [];
         return listConfigs().map(aiDto);
     });
@@ -2001,6 +2015,9 @@ export async function registerRoutes(app) {
     });
     // ---------- rich messages / group management / labels ----------
     app.post('/api/conversations/:id/location', async (req, reply) => {
+        const dto = conversationDto(req.params.id);
+        if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req)))
+            return reply;
         try {
             const b = (req.body ?? {});
             return await sendLocation(req.params.id, {
@@ -2015,6 +2032,9 @@ export async function registerRoutes(app) {
         }
     });
     app.post('/api/conversations/:id/contact', async (req, reply) => {
+        const dto = conversationDto(req.params.id);
+        if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req)))
+            return reply;
         try {
             const b = (req.body ?? {});
             return await sendContactCard(req.params.id, { name: String(b.name), number: String(b.number) });
@@ -2024,6 +2044,9 @@ export async function registerRoutes(app) {
         }
     });
     app.post('/api/conversations/:id/poll', async (req, reply) => {
+        const dto = conversationDto(req.params.id);
+        if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req)))
+            return reply;
         try {
             const b = (req.body ?? {});
             return await sendPoll(req.params.id, {
@@ -2037,6 +2060,9 @@ export async function registerRoutes(app) {
         }
     });
     app.post('/api/conversations/:id/sticker', async (req, reply) => {
+        const dto = conversationDto(req.params.id);
+        if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req)))
+            return reply;
         try {
             const b = (req.body ?? {});
             return await sendSticker(req.params.id, {
@@ -2050,6 +2076,9 @@ export async function registerRoutes(app) {
         }
     });
     app.post('/api/conversations/:id/album', { bodyLimit: 160 * 1024 * 1024 }, async (req, reply) => {
+        const dto = conversationDto(req.params.id);
+        if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req)))
+            return reply;
         try {
             let items = [];
             if (req.isMultipart()) {
@@ -2079,7 +2108,10 @@ export async function registerRoutes(app) {
     app.post('/api/groups', async (req, reply) => {
         try {
             const b = (req.body ?? {});
-            return await createGroupConversation(String(b.accountId), String(b.name), Array.isArray(b.participants) ? b.participants.map(String) : []);
+            const accountId = scopedAccountId(req, reply, b.accountId);
+            if (accountId === STAFF_DENIED)
+                return reply;
+            return await createGroupConversation(accountId, String(b.name), Array.isArray(b.participants) ? b.participants.map(String) : []);
         }
         catch (e) {
             return fail(reply, e);
@@ -3197,7 +3229,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.62',
+        version: '0.9.63',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

@@ -83,8 +83,8 @@ const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 // user is actively waiting for (status, channels, catalog, search, QR polling)
 // used to be parked behind all of them — the "正在读取动态…" spinner that never
 // finished during a sync. Interactive reads use the fast lane; both lanes still
-// share `nextAt` and `blockedUntil`, so at most one read is in flight, the
-// configured interval is honored and a 429 cooldown blocks everything as before.
+// share `nextAt` and `blockedUntil`, so request starts honor the configured
+// interval and a 429 cooldown blocks every lane as before.
 const gatewayReads = new Map();
 function retryDelay(res, fallback) {
     const value = res.headers.get('retry-after');
@@ -114,12 +114,23 @@ function scheduledRead(account, path, timeoutMs, attempt, lane = 'sync') {
     const queue = state;
     const previous = lane === 'fast' ? queue.fastTail : lane === 'probe' ? queue.probeTail : queue.syncTail;
     const run = previous.catch(() => { }).then(async () => {
-        const wait = Math.max(queue.nextAt, queue.blockedUntil) - Date.now();
-        if (wait > 0)
-            await sleep(wait);
         const configured = Number(process.env.OPENWA_READ_INTERVAL_MS ?? 750);
         const interval = Number.isFinite(configured) && configured >= 0 ? configured : 750;
-        queue.nextAt = Date.now() + interval;
+        // Each lane has its own tail. If several lanes sleep until the same
+        // nextAt/cooldown deadline, they must recheck after waking: otherwise all
+        // of them start together and bypass the shared gateway pacing.
+        while (true) {
+            const wait = Math.max(queue.nextAt, queue.blockedUntil) - Date.now();
+            if (wait > 0) {
+                await sleep(wait);
+                continue;
+            }
+            const now = Date.now();
+            if (Math.max(queue.nextAt, queue.blockedUntil) > now)
+                continue;
+            queue.nextAt = now + interval;
+            break;
+        }
         const res = await fetch(`${base(account)}${path}`, { headers: headers(account), signal: AbortSignal.timeout(timeoutMs) });
         const delay = retryDelay(res, Math.min(1000 * 2 ** attempt, 30_000));
         if (res.status === 429)
@@ -640,13 +651,25 @@ export const openWaProvider = {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接（缺少 sessionId）');
-        const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/media`, { headers: { 'X-API-Key': String(account.config.apiKey ?? '') }, signal: AbortSignal.timeout(120_000) });
-        const bytes = await res.arrayBuffer();
-        return {
-            status: res.status,
-            contentType: res.headers.get('content-type') ?? 'application/octet-stream',
-            bytes,
-        };
+        try {
+            const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/media`, { headers: { 'X-API-Key': String(account.config.apiKey ?? '') }, signal: AbortSignal.timeout(30_000) });
+            const bytes = await res.arrayBuffer();
+            return {
+                status: res.status,
+                contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+                bytes,
+                retryAfterMs: res.status === 429 || res.status === 503 ? retryDelay(res, 1500) : undefined,
+            };
+        }
+        catch (error) {
+            const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+            const bytes = Buffer.from(timeout ? 'WhatsApp 媒体下载超时，请重试' : 'WhatsApp 媒体下载连接失败，请重试');
+            return {
+                status: timeout ? 504 : 502,
+                contentType: 'text/plain; charset=utf-8',
+                bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+            };
+        }
     },
     async getContact(account, contactId) {
         const sessionId = String(account.config.sessionId ?? '');

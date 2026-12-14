@@ -22,12 +22,14 @@ const app = require('fastify')();
 const { registerRoutes } = await import('../server/dist/routes.js');
 const service = await import('../server/dist/service.js');
 const { getDb } = await import('../server/dist/db.js');
+const { issueToken } = await import('../server/dist/auth.js');
 await registerRoutes(app);
 await app.ready();
 const db = getDb();
 after(async () => { await app.close(); db.close(); });
 
-const inject = (method, url, payload, remoteAddress) => app.inject({ method, url, payload, remoteAddress });
+const headers = { authorization: `Bearer ${issueToken()}` };
+const inject = (method, url, payload, remoteAddress) => app.inject({ method, url, payload, remoteAddress, headers });
 const login = (ip, key = 'wrong') => inject('POST', '/api/auth/login', { key }, ip);
 const account = service.createAccount({ name: 'Audit Mock', provider: 'mock', config: {} });
 const offline = service.createAccount({ name: 'Offline Gateway', provider: 'openwa', config: { baseUrl: 'http://127.0.0.1:1', sessionId: 'audit-session' } });

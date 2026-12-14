@@ -421,7 +421,7 @@ export function conversationDto(id) {
     if (!contact)
         return null;
     const last = db
-        .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
+        .prepare('SELECT id, text, translation, direction, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
         .get(id);
     return dtoFrom(conv, contact, last);
 }
@@ -458,7 +458,7 @@ export function listConversations(accountId) {
         const chunk = lastIds.slice(i, i + 500);
         const placeholders = chunk.map(() => '?').join(',');
         const list = db
-            .prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`)
+            .prepare(`SELECT id, text, translation, direction, created_at FROM messages WHERE id IN (${placeholders})`)
             .all(...chunk);
         for (const row of list)
             lastById.set(row.id, row);
@@ -561,7 +561,11 @@ export function listMessages(conversationId, limit = 2000) {
     // whole conversation — clamp instead of trusting the query string.
     const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || 2000), 1), 5000);
     const rows = db
-        .prepare('SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC')
+        .prepare(`SELECT * FROM (SELECT id, conversation_id, wa_message_id, direction, type, text,
+        translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json,
+        reaction, filename, mimetype, transcript, transcript_translation, starred, pinned,
+        forwarded, status, created_at
+        FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC`)
         .all(conversationId, safeLimit);
     const conv = db.prepare('SELECT account_id, is_group FROM conversations WHERE id = ?').get(conversationId);
     let sessionId = '';
@@ -705,6 +709,21 @@ function isTranslatable(text, type) {
         return false;
     return t === 'text' && !/^\[[^\]]{1,12}\]$/.test(body);
 }
+const messageTranslationRequests = new Map();
+function beginMessageTranslation(messageId, source, opts = {}) {
+    const token = { source, forced: Boolean(opts.noCache), priority: opts.priority ?? 'interactive' };
+    const current = messageTranslationRequests.get(messageId);
+    // A later cache read or automatic task must not displace a forced request
+    // that is still fetching its fresh result. Two forced requests use the last.
+    if (!current || current.source !== source || ((!current.forced || token.forced) && (current.priority === 'background' || token.priority === 'interactive'))) {
+        messageTranslationRequests.set(messageId, token);
+    }
+    return token;
+}
+function finishMessageTranslation(messageId, token) {
+    if (messageTranslationRequests.get(messageId) === token)
+        messageTranslationRequests.delete(messageId);
+}
 /** OpenWA sometimes tags generic files as voice notes; trust filename/caption/MIME. */
 function normalizedEventType(event) {
     let type = normalizedMediaType(event.type ?? 'text', event.filename, event.mimetype, event.text);
@@ -820,16 +839,22 @@ export function ingest(accountId, event, opts = {}) {
         isTranslatable(event.text, eventType) &&
         getSetting('auto_translate_inbound', '1') === '1' &&
         conv.target_lang) {
-        void translateText({ text: event.text, target: conv.target_lang })
+        const request = beginMessageTranslation(id, JSON.stringify([eventType, event.text, conv.target_lang]), { priority: 'background' });
+        void translateText({ text: event.text, target: conv.target_lang, priority: 'background' })
             .then((result) => {
-            db.prepare('UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(result.text, result.target, id);
+            if (messageTranslationRequests.get(id) !== request)
+                return;
+            const write = db.prepare("UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ? AND text = ? AND type = 'text'").run(result.text, result.target, id, event.text);
+            if (!write.changes)
+                return;
             const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
             broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
             broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
         })
             .catch((error) => {
             broadcast({ type: 'translate.error', conversationId: conv.id, messageId: id, error: error?.message ?? String(error) });
-        });
+        })
+            .finally(() => finishMessageTranslation(id, request));
     }
     if (!opts.silent && !existed && !deletion && accountRow(accountId)?.provider === 'openwa') {
         scheduleAutoSync(conv.id);
@@ -841,7 +866,7 @@ export function ingest(accountId, event, opts = {}) {
         // unrelated and used to silently disable transcription for everyone.
         getSetting('asr_config_id', '')) {
         setTimeout(() => {
-            void transcribeMessage(id).catch(() => { });
+            void transcribeMessage(id, { priority: 'background' }).catch(() => { });
         }, 3000);
     }
     return messageDto(row);
@@ -1578,15 +1603,49 @@ export async function markConversationRead(conversationId) {
     }
     return { ok: true };
 }
-/** Serializes OpenWA media downloads so auto-loading a chat cannot trip its 10 req/s limit. */
-let mediaGate = Promise.resolve();
+const mediaInFlight = new Map();
+/** Pace request starts per gateway; an unfinished video must not block every image or account. */
+const mediaGates = new Map();
 function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
-function withMediaSlot(task) {
-    const run = mediaGate.then(task, task);
-    mediaGate = run.then(() => delay(120), () => delay(120));
-    return run;
+function withMediaSlot(gateway, task) {
+    let state = mediaGates.get(gateway);
+    if (!state) {
+        state = { tail: Promise.resolve(), active: 0, nextAt: 0, blockedUntil: 0, waiters: [] };
+        mediaGates.set(gateway, state);
+    }
+    const gate = state;
+    const start = gate.tail.catch(() => { }).then(async () => {
+        if (gate.active >= 4)
+            await new Promise((resolve) => { gate.waiters.push(resolve); });
+        while (true) {
+            const wait = Math.max(gate.nextAt, gate.blockedUntil) - Date.now();
+            if (wait > 0) {
+                await delay(wait);
+                continue;
+            }
+            const now = Date.now();
+            if (Math.max(gate.nextAt, gate.blockedUntil) > now)
+                continue;
+            gate.nextAt = now + 120;
+            break;
+        }
+        gate.active += 1;
+    });
+    gate.tail = start;
+    return start.then(task).then((result) => {
+        const response = result;
+        if (response?.status === 429 || response?.status === 503) {
+            const retryAfter = Number(response.retryAfterMs);
+            const cooldown = Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : 1500;
+            gate.blockedUntil = Math.max(gate.blockedUntil, Date.now() + cooldown);
+        }
+        return result;
+    }).finally(() => {
+        gate.active -= 1;
+        gate.waiters.shift()?.();
+    });
 }
 /** Returns stored media bytes for a message (proxied from OpenWA, with a local disk cache). */
 export async function getMessageMedia(messageId) {
@@ -1594,15 +1653,13 @@ export async function getMessageMedia(messageId) {
     const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
     if (!m)
         throw new Error('消息不存在');
+    const unavailable = { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0), detail: '' };
+    if (m.type === 'revoked')
+        return unavailable;
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(m.conversation_id);
     const account = accountRow(m.account_id);
     if (!account)
         throw new Error('账号不存在');
-    const provider = await providerFor(toProviderAccount(account));
-    if (!provider.getMedia)
-        throw new Error('该账号类型不支持媒体下载');
-    if (!m.wa_message_id)
-        throw new Error('这条消息缺少 WhatsApp ID');
     const cacheDir = path.join(config.dataDir, 'media-cache');
     if (!existsSync(cacheDir))
         mkdirSync(cacheDir, { recursive: true });
@@ -1624,73 +1681,100 @@ export async function getMessageMedia(messageId) {
             /* fall through to OpenWA */
         }
     }
-    const digits = String(conv.wa_chat_id).replace(/@.*$/, '');
-    const candidates = [
-        m.wa_chat_id,
-        conv.wa_chat_id,
-        digits ? `${digits}@c.us` : '',
-        digits ? `${digits}@s.whatsapp.net` : '',
-        digits ? `${digits}@lid` : '',
-    ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
-    let last = null;
-    const pa = toProviderAccount(account);
-    const waMessageId = lookupStoredMessageId(String(pa.config.sessionId ?? ''), m.wa_message_id) ?? m.wa_message_id;
-    const getMedia = provider.getMedia;
-    for (const chatId of candidates) {
-        const result = await withMediaSlot(async () => {
-            for (let attempt = 0; attempt < 3; attempt += 1) {
-                const attemptResult = await getMedia(pa, chatId, waMessageId);
-                if (attemptResult.status === 429 && attempt < 2) {
-                    await delay(1500 * (attempt + 1));
-                    continue;
+    if (Number(account.archived) === 1)
+        return unavailable;
+    if (!m.wa_message_id)
+        throw new Error('这条消息缺少 WhatsApp ID');
+    const pending = mediaInFlight.get(messageId);
+    if (pending)
+        return pending;
+    const stillReadable = () => Boolean(db.prepare(`SELECT 1 FROM messages m JOIN accounts a ON a.id = m.account_id
+     WHERE m.id = ? AND m.type != 'revoked' AND COALESCE(a.archived, 0) = 0`).get(messageId));
+    const load = async () => {
+        const pa = toProviderAccount(account);
+        const provider = await providerFor(pa);
+        if (!provider.getMedia)
+            throw new Error('该账号类型不支持媒体下载');
+        const phone = /^(\d+)@(c\.us|s\.whatsapp\.net)$/.exec(conv.wa_chat_id);
+        const candidates = [
+            m.wa_chat_id,
+            conv.wa_chat_id,
+            phone ? `${phone[1]}@${phone[2] === 'c.us' ? 's.whatsapp.net' : 'c.us'}` : '',
+        ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+        let last = null;
+        const waMessageId = lookupStoredMessageId(String(pa.config.sessionId ?? ''), m.wa_message_id) ?? m.wa_message_id;
+        const gateway = account.provider === 'openwa' ? new URL(String(pa.config.baseUrl || 'http://localhost:2785/api')).origin : account.id;
+        const getMedia = provider.getMedia;
+        for (const chatId of candidates) {
+            const result = await (async () => {
+                for (let attempt = 0; attempt < 3; attempt += 1) {
+                    const attemptResult = await withMediaSlot(gateway, () => stillReadable() ? getMedia(pa, chatId, waMessageId) : Promise.resolve(unavailable));
+                    if ((attemptResult.status === 429 || attemptResult.status === 503) && attempt < 2) {
+                        const wait = attemptResult.retryAfterMs ?? 1500 * (attempt + 1);
+                        if (wait > 5000)
+                            return attemptResult;
+                        await delay(wait);
+                        continue;
+                    }
+                    return attemptResult;
                 }
-                return attemptResult;
+                return { status: 429, contentType: 'text/plain', bytes: new ArrayBuffer(0) };
+            })();
+            if (!stillReadable())
+                return unavailable;
+            if (result.status === 200) {
+                try {
+                    const sniffed = sniffContentType(Buffer.from(result.bytes), result.contentType);
+                    writeFileSync(cacheBin, Buffer.from(result.bytes));
+                    writeFileSync(cacheMeta, JSON.stringify({ contentType: sniffed, at: Date.now() }));
+                }
+                catch {
+                    /* cache is best effort */
+                }
+                return { ...result, contentType: sniffContentType(Buffer.from(result.bytes), result.contentType) };
             }
-            return { status: 429, contentType: 'text/plain', bytes: new ArrayBuffer(0) };
-        });
-        if (result.status === 200) {
+            let detail = '';
             try {
-                const sniffed = sniffContentType(Buffer.from(result.bytes), result.contentType);
-                writeFileSync(cacheBin, Buffer.from(result.bytes));
-                writeFileSync(cacheMeta, JSON.stringify({ contentType: sniffed, at: Date.now() }));
+                detail = Buffer.from(result.bytes).toString('utf8').slice(0, 200);
             }
             catch {
-                /* cache is best effort */
+                detail = '';
             }
-            return { ...result, contentType: sniffContentType(Buffer.from(result.bytes), result.contentType) };
+            last = { ...result, detail };
+            // A different chat spelling cannot fix authentication, throttling or a failed transfer.
+            if (result.status !== 404)
+                return last;
         }
-        let detail = '';
-        try {
-            detail = Buffer.from(result.bytes).toString('utf8').slice(0, 200);
-        }
-        catch {
-            detail = '';
-        }
-        last = { ...result, detail };
-    }
-    // OpenWA stores no bytes for history media, but Baileys kept the raw message (URL + mediaKey)
-    // in baileys_stored_messages. Re-download and decrypt from there as a last resort.
-    if (account.provider === 'openwa') {
-        const shortId = String(m.wa_message_id).split('_').pop() || '';
-        const recovered = await recoverOpenwaMedia(String(pa.config.sessionId ?? ''), [m.wa_message_id, shortId, m.wa_message_id.includes('@') ? String(m.wa_message_id).replace(/@.*$/, '') : ''], m.created_at);
-        if (recovered) {
-            const sniffed = sniffContentType(Buffer.from(recovered.bytes), recovered.contentType);
-            try {
-                writeFileSync(cacheBin, recovered.bytes);
-                writeFileSync(cacheMeta, JSON.stringify({ contentType: sniffed, at: Date.now() }));
+        // History media may have no stored bytes, but Baileys kept the raw message (URL + mediaKey).
+        if (account.provider === 'openwa') {
+            const recovered = await recoverOpenwaMedia(String(pa.config.sessionId ?? ''), [waMessageId, m.wa_message_id], m.created_at);
+            if (!stillReadable())
+                return unavailable;
+            if (recovered) {
+                const sniffed = sniffContentType(Buffer.from(recovered.bytes), recovered.contentType);
+                try {
+                    writeFileSync(cacheBin, recovered.bytes);
+                    writeFileSync(cacheMeta, JSON.stringify({ contentType: sniffed, at: Date.now() }));
+                }
+                catch {
+                    /* cache is best effort */
+                }
+                return {
+                    status: 200,
+                    contentType: sniffed,
+                    bytes: recovered.bytes.buffer.slice(recovered.bytes.byteOffset, recovered.bytes.byteOffset + recovered.bytes.byteLength),
+                    detail: 'openwa-store',
+                };
             }
-            catch {
-                /* cache is best effort */
-            }
-            return {
-                status: 200,
-                contentType: sniffed,
-                bytes: recovered.bytes.buffer.slice(recovered.bytes.byteOffset, recovered.bytes.byteOffset + recovered.bytes.byteLength),
-                detail: 'openwa-store',
-            };
         }
-    }
-    return last ?? { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0), detail: '' };
+        return last ?? unavailable;
+    };
+    const run = load().finally(() => {
+        if (mediaInFlight.get(messageId) === run)
+            mediaInFlight.delete(messageId);
+    });
+    mediaInFlight.set(messageId, run);
+    return run;
 }
 /** Deletes one message (locally and on WhatsApp). */
 export async function deleteMessageById(messageId, forEveryone = true) {
@@ -4376,7 +4460,7 @@ export async function getMessageReceipts(messageId) {
 }
 const transcribing = new Set();
 /** Voice message → transcript. Translation is a separate, retryable operation. */
-export async function transcribeMessage(messageId) {
+export async function transcribeMessage(messageId, opts = {}) {
     if (transcribing.has(messageId))
         throw new Error('该语音正在转写中');
     transcribing.add(messageId);
@@ -4400,6 +4484,7 @@ export async function transcribeMessage(messageId) {
             filename: 'voice.ogg',
             configId: getSetting('asr_config_id', '') || undefined,
             model: getSetting('asr_model', 'whisper-1'),
+            priority: opts.priority,
         });
         db.prepare('UPDATE messages SET transcript = ?, transcript_translation = CASE WHEN transcript = ? THEN transcript_translation ELSE NULL END WHERE id = ?')
             .run(result.text, result.text, messageId);
@@ -4577,21 +4662,43 @@ export async function translateConversationMessages(conversationId, limit = 200)
     let translated = 0;
     let failed = 0;
     let firstError = null;
-    // Newest first: the messages the operator is actually looking at finish
-    // translating before the deep history does.
-    for (let i = 0; i < rows.length; i += 8) {
-        await Promise.all(rows.slice(i, i + 8).map(async (m) => {
+    // Keep eight workers in newest-first order. Refill each free worker instead
+    // of waiting for the slowest member of every group of eight. The shared AI
+    // limiter still caps actual requests and gives drafts/single clicks priority.
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(8, rows.length) }, async () => {
+        while (next < rows.length) {
+            const m = rows[next++];
+            // The batch query is a snapshot. An edit can happen while an earlier
+            // worker is still running; never let that stale row take ownership of
+            // the message's newer source revision when its turn arrives.
+            const current = db.prepare(`SELECT m.text, m.type, c.target_lang FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id WHERE m.id = ? AND m.conversation_id = ?`).get(m.id, conversationId);
+            if (!current || current.text !== m.text || current.type !== m.type ||
+                (current.target_lang || getSetting('default_lang', 'zh')) !== target)
+                continue;
+            const request = beginMessageTranslation(m.id, JSON.stringify([m.type, m.text, target]), { priority: 'background' });
             try {
-                const r = await translateText({ text: m.text, target });
-                db.prepare('UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(r.text, r.target, m.id);
-                translated += 1;
+                const r = await translateText({ text: m.text, target, priority: 'background' });
+                if (messageTranslationRequests.get(m.id) === request) {
+                    const saved = db.prepare(`UPDATE messages SET translation = ?, translated_lang = ?
+            WHERE id = ? AND text = ? AND type = 'text'
+              AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = ?
+                AND COALESCE(NULLIF(c.target_lang, ''), ?) = ?)`)
+                        .run(r.text, r.target, m.id, m.text, conversationId, getSetting('default_lang', 'zh'), target);
+                    if (saved.changes)
+                        translated += 1;
+                }
             }
             catch (e) {
                 failed += 1;
                 firstError ??= e;
             }
-        }));
-    }
+            finally {
+                finishMessageTranslation(m.id, request);
+            }
+        }
+    }));
     if (rows.length > 0 && translated === 0 && firstError) {
         throw firstError;
     }
@@ -4612,11 +4719,22 @@ export async function translateMessage(messageId, opts = {}) {
         throw new Error('请先将语音转写为文字，再翻译');
     if (!voice && !isTranslatable(text, m.type))
         throw new Error('这条消息没有可翻译的文字');
-    const r = await translateText({ text, target, noCache: Boolean(opts.noCache) });
-    db.prepare(voice
-        ? 'UPDATE messages SET transcript_translation = ?, translated_lang = ? WHERE id = ?'
-        : 'UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ?').run(r.text, r.target, m.id);
+    const request = beginMessageTranslation(m.id, JSON.stringify([m.type, text, target]), opts);
+    try {
+        const r = await translateText({ text, target, noCache: Boolean(opts.noCache) });
+        if (messageTranslationRequests.get(m.id) === request) {
+            db.prepare(voice
+                ? 'UPDATE messages SET transcript_translation = ?, translated_lang = ? WHERE id = ? AND transcript = ? AND type = ?'
+                : 'UPDATE messages SET translation = ?, translated_lang = ? WHERE id = ? AND text = ? AND type = ?')
+                .run(r.text, r.target, m.id, voice ? m.transcript : m.text, m.type);
+        }
+    }
+    finally {
+        finishMessageTranslation(m.id, request);
+    }
     const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(m.id);
+    if (!updated)
+        throw new Error('消息不存在');
     broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
     return messageDto(updated);
 }
