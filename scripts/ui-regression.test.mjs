@@ -97,6 +97,7 @@ const server = createServer(async (req, res) => {
       .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
       .map((c) => ({ ...c, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}),
+        ...(state.unreadIds?.[c.id] !== undefined ? { unread: state.unreadIds[c.id] } : {}),
         muted: state.mutedIds ? state.mutedIds.has(c.id) : c.muted,
         archived: state.archivedIds ? state.archivedIds.has(c.id) : c.archived,
         contact: { ...c.contact,
@@ -388,12 +389,13 @@ after(async () => {
 async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
-  muteChatA = false, archivedChatA = false, forceHidden = false, holdSettings = null, probeStatus,
+  muteChatA = false, archivedChatA = false, unreadChatA = 0, forceHidden = false, holdSettings = null, probeStatus,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
+    unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
     accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {}, holdSettings, probeStatus,
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
@@ -1959,6 +1961,33 @@ test('muted conversations never raise notifications', async (t) => {
   assert.ok(log.every((t) => !t.includes('Customer A')), JSON.stringify(log));
 });
 
+test('muted and archived chats keep the 静音/归档 tag but no unread count', async (t) => {
+  const page = await pageFor(t, { muteChatA: true, unreadChatA: 4 });
+  await page.waitForFunction(() => document.querySelector('.conv.muted-chat'));
+  const muted = await page.$eval('.conv.muted-chat', (el) => ({
+    badge: el.querySelector('.badge') ? el.querySelector('.badge').textContent : null,
+    text: el.textContent || '',
+  }));
+  assert.equal(muted.badge, null, 'a muted chat shows no unread count');
+  assert.match(muted.text, /静音/, 'the mute tag stays');
+  assert.deepEqual(
+    await page.evaluate(() => [...document.querySelectorAll('.nav-badge')].map((el) => el.textContent)),
+    [],
+    'muted unread messages do not inflate the navigation badge',
+  );
+});
+
+test('an archived chat with unread messages shows no count in the 归档 tab', async (t) => {
+  const page = await pageFor(t, { archivedChatA: true, unreadChatA: 3 });
+  await clickText(page, '.filter-tab', '归档');
+  await page.waitForFunction(() => document.querySelector('.conv .conv-name-text')?.textContent === 'Customer A');
+  const row = await page.$eval('.conv', (el) => ({
+    badge: el.querySelector('.badge') ? el.querySelector('.badge').textContent : null,
+    text: el.textContent || '',
+  }));
+  assert.equal(row.badge, null, 'an archived chat shows no unread count');
+  assert.match(row.text, /归档/, 'the archived tag stays');
+});
 test('archived conversations hide from the main list and live under the 归档 filter', async (t) => {
   const page = await pageFor(t, { archivedChatA: true });
   await page.waitForFunction(() => {

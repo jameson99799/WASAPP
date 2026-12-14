@@ -1381,7 +1381,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     );
   }, [conversations, query]);
 
-  const unreadTotal = useMemo(() => conversations.reduce((n, c) => n + c.unread, 0), [conversations]);
+  // Muted and archived chats do not raise notifications, so they must not
+  // inflate the nav badge either (their rows show no count by design).
+  const unreadTotal = useMemo(
+    () => conversations.reduce((n, c) => n + (c.muted || c.archived ? 0 : c.unread), 0),
+    [conversations],
+  );
   const canSimulate = useMemo(() => accounts.some((a) => a.provider === 'mock'), [accounts]);
 
   function startResize(event: ReactPointerEvent<HTMLDivElement>) {

@@ -360,7 +360,12 @@ export function ConversationList(props: Props) {
                   </span>
                   <span className="conv-meta">
                     {last?.translation && <span className="mini-tag">译</span>}
-                    {c.unread > 0 && <span className="badge">{c.unread > 99 ? '99+' : c.unread}</span>}
+                    {/* Muted / archived chats keep the 静音 · 归档 tag but no
+                        numeric badge: WhatsApp hides the count there too, and a
+                        muted night of messages must not look like a backlog. */}
+                    {c.unread > 0 && !c.muted && !c.archived && (
+                      <span className="badge">{c.unread > 99 ? '99+' : c.unread}</span>
+                    )}
                   </span>
                 </div>
               </div>

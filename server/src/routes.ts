@@ -147,6 +147,8 @@ import {
   translateConversationMessages,
   translateMessage,
   updateAccountConfig,
+  applyAccountStatus,
+  resetAccountStatusHistory,
   updateGroupInfo,
   updateGroupSettings,
 } from './service.js';
@@ -651,6 +653,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     try {
       const id = String((req.params as any).id);
       await logoutAccount(id);
+      // Explicit unlink: the next QR must show 等待扫码, not the smoothed
+      // "连接中" used for transient drops of a linked account.
+      resetAccountStatusHistory(id);
       getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', id);
       return { ok: true, status: 'disconnected' };
     } catch (e) {
@@ -2036,6 +2041,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const payload = req.body as any;
     const eventName = String(payload?.event ?? '');
+    // Engine identity of the delivery. A session that was replaced (re-scan,
+    // leftover duplicate) keeps sending session.status forever; letting it
+    // write the account status is one way a healthy account "flaps".
+    const eventSessionId = String(
+      (payload as any)?.sessionId ?? (payload as any)?.data?.sessionId ?? '',
+    ).trim();
+    const storedSessionId = (() => {
+      try {
+        return String(JSON.parse(account.config_json || '{}').sessionId ?? '').trim();
+      } catch {
+        return '';
+      }
+    })();
+    // Messages from a stale engine are still ingested (idempotent, useful),
+    // but only status events are withheld: a wrong session identity must not
+    // be able to paint 在线/离线.
+    const staleSession = Boolean(eventSessionId && storedSessionId && eventSessionId !== storedSessionId);
 
     // ---- message.edited: the text of an existing message changed ----------
     if (eventName === 'message.edited') {
@@ -2083,6 +2105,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const known = ['created', 'initializing', 'qr_ready', 'authenticating', 'ready', 'connected',
         'disconnected', 'action_required', 'failed', 'online', 'open', 'authenticated'];
       if (!known.includes(status)) return { ok: true, ignored: true };
+      if (staleSession) {
+        // This delivery comes from a session the account no longer uses.
+        return { ok: true, ignored: true, staleSession: true };
+      }
       // A transient `qr_ready` for an account that is currently online is the
       // gateway restarting its engine, not a lost pairing. Verify against the
       // gateway before downgrading the chip to "等待扫码".
@@ -2093,8 +2119,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         return { ok: true, verified: true };
       }
       // Goes through the same writer as probes/connect so a late probe cannot
-      // undo this newer observation, and the transition is logged/broadcast.
-      updateAccountConfig(accountId, {}, status, Date.now());
+      // undo this newer observation; a short socket drop is reported as
+      // 连接中 instead of flipping the chip to 离线.
+      applyAccountStatus(accountId, status, Date.now());
       return { ok: true };
     }
 
@@ -3475,7 +3502,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.73',
+    version: '0.9.74',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

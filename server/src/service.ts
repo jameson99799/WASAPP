@@ -138,6 +138,7 @@ export function archiveAccount(id: string) {
   const row = accountRow(id);
   if (!row) throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
   if (Number((row as any).archived) === 1) return;
+  resetAccountStatusHistory(id);
   db.prepare('UPDATE accounts SET archived = 1, archived_at = ?, status = ? WHERE id = ?').run(Date.now(), 'archived', id);
   // An archived account must not keep a live WhatsApp device or receive
   // webhooks; ingest() also guards on the archived flag.
@@ -151,6 +152,7 @@ export function archiveAccount(id: string) {
 export function restoreAccount(id: string) {
   const row = getDb().prepare('SELECT * FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id) as any;
   if (!row) throw Object.assign(new Error('归档账号不存在'), { code: 'NOT_FOUND' });
+  resetAccountStatusHistory(id);
   getDb().prepare("UPDATE accounts SET archived = 0, archived_at = NULL, status = 'disconnected' WHERE id = ?").run(id);
 }
 
@@ -380,6 +382,77 @@ const ONLINE_STATES = new Set(['connected', 'ready', 'authenticated', 'online', 
 // A session that is already coming up must be left alone: starting it again
 // resets the engine and the account never finishes connecting.
 const CONNECTING_STATES = new Set(['initializing', 'authenticating']);
+// WhatsApp closes and re-opens the socket by itself (phone sleeping, network
+// handover, gateway hiccup). Painting 在线 → 离线 → 在线 for every one of those
+// blips is what made one linked account look like it "frequently drops" while
+// the other two looked stable. A short drop is shown as 连接中; the real
+// offline state only appears after it has persisted.
+const lastOnlineAt = new Map<string, number>();
+const offlineSince = new Map<string, number>();
+const OFFLINE_STATES = new Set(['disconnected', 'qr_ready', 'action_required', 'failed']);
+
+function offlineGraceMs(): number {
+  const raw = Number(process.env.ACCOUNT_OFFLINE_GRACE_MS ?? 90_000);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 90_000;
+}
+
+/** How long this account has been continuously observed offline (0 if online). */
+export function offlineForMs(id: string): number {
+  const since = offlineSince.get(id);
+  return since ? Date.now() - since : 0;
+}
+
+/** Clears the "this account was online" memory (explicit unlink/archive). */
+export function resetAccountStatusHistory(id: string): void {
+  lastOnlineAt.delete(id);
+  offlineSince.delete(id);
+  statusWrittenAt.delete(id);
+}
+
+export function isOnlineStatus(status: string | null | undefined): boolean {
+  return ONLINE_STATES.has(String(status ?? '').trim().toLowerCase());
+}
+
+/**
+ * Single writer for statuses observed from the gateway (probes and webhooks).
+ *
+ * - online: applied immediately, clears the offline clock.
+ * - offline-ish: if the account was linked/online, the first grace window
+ *   (ACCOUNT_OFFLINE_GRACE_MS, default 90 s) is reported as "连接中" instead of
+ *   离线, so a two-second reconnect never looks like a disconnect. After the
+ *   grace it becomes the real state.
+ * - a never-linked account (fresh scan) keeps its real state immediately.
+ */
+export function applyAccountStatus(id: string, status: string, startedAt = Date.now()): void {
+  const normalized = String(status ?? '').trim().toLowerCase();
+  const row = accountRow(id);
+  if (!row) return;
+  if (ONLINE_STATES.has(normalized)) {
+    offlineSince.delete(id);
+    lastOnlineAt.set(id, Date.now());
+    updateAccountConfig(id, {}, normalized, startedAt);
+    return;
+  }
+  if (normalized === 'archived') {
+    offlineSince.delete(id);
+    updateAccountConfig(id, {}, normalized, startedAt);
+    return;
+  }
+  const grace = offlineGraceMs();
+  const linkedBefore = isOnlineStatus(row.status) || lastOnlineAt.has(id);
+  if (!OFFLINE_STATES.has(normalized) || !linkedBefore || grace <= 0) {
+    if (OFFLINE_STATES.has(normalized)) offlineSince.delete(id);
+    updateAccountConfig(id, {}, normalized, startedAt);
+    return;
+  }
+  const since = offlineSince.get(id) ?? Date.now();
+  offlineSince.set(id, since);
+  if (Date.now() - since < grace) {
+    updateAccountConfig(id, {}, 'initializing', startedAt);
+    return;
+  }
+  updateAccountConfig(id, {}, normalized, startedAt);
+}
 
 export async function recoverOfflineAccount(id: string): Promise<void> {
   const row = accountRow(id);
@@ -394,7 +467,7 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
   const status = String(live.session?.status ?? '').trim().toLowerCase();
   if (!status) return;
   if (ONLINE_STATES.has(status)) {
-    updateAccountConfig(id, {}, status, startedAt);
+    applyAccountStatus(id, status, startedAt);
     return;
   }
   if (CONNECTING_STATES.has(status)) {
@@ -411,16 +484,21 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
   const wasLinked = Boolean(linkedPhone) || Boolean(live.session?.connectedAt) || storedOnline;
   if (!wasLinked) {
     // Nothing to recover from: this account really waits for a scan.
-    updateAccountConfig(id, {}, status, startedAt);
+    applyAccountStatus(id, status, startedAt);
     return;
   }
   // While a linked session sits at qr_ready the gateway usually still has the
   // credentials; a start brings it back. Starting it too often is what made the
-  // chip flap between 在线/等待扫码, so retry at most every 15 minutes. Other
-  // offline states get a quicker 2-minute cadence.
-  const recoveryWindow = status === 'qr_ready' ? 15 * 60_000 : RECOVERY_INTERVAL_MS;
+  // chip flap between 在线/等待扫码, so retry at most every 15 minutes. A plain
+  // disconnect is usually Baileys reconnecting: give it a full minute before
+  // intervening, and at most one restart every 5 minutes.
+  const recoveryWindow = status === 'qr_ready' ? 15 * 60_000 : 5 * 60_000;
   const last = recoveryAt.get(id) ?? 0;
-  if (Date.now() - last < recoveryWindow) {
+  // A plain disconnect is usually Baileys reconnecting; wait a minute before
+  // touching the engine. qr_ready means the engine is up but unlinked, which
+  // waiting cannot fix.
+  const minOffline = status === 'qr_ready' ? 0 : Number(process.env.ACCOUNT_RECOVERY_MIN_OFFLINE_MS ?? 60_000);
+  if (Date.now() - last < recoveryWindow || offlineForMs(id) < minOffline) {
     // Never paint "等待扫码" for a session that is linked: show "connecting".
     updateAccountConfig(id, {}, 'initializing', startedAt);
     return;
@@ -450,10 +528,10 @@ export async function recoverOfflineAccount(id: string): Promise<void> {
   // A linked session must never be displayed as "等待扫码"; if it did not come
   // back it is a connection problem, not a pairing problem.
   if (afterStatus === 'qr_ready') afterStatus = 'initializing';
-  if (afterStatus) updateAccountConfig(id, {}, afterStatus, Date.now());
+  if (afterStatus) applyAccountStatus(id, afterStatus, Date.now());
 }
 
-export function startAccountStatusMonitor(intervalMs = 20_000): void {
+export function startAccountStatusMonitor(intervalMs = 20_000): () => void {
   const tick = () => {
     try {
       // A sync job that never settles must not keep the workspace "同步中".
@@ -474,6 +552,10 @@ export function startAccountStatusMonitor(intervalMs = 20_000): void {
   first.unref?.();
   const timer = setInterval(tick, intervalMs);
   timer.unref?.();
+  return () => {
+    clearTimeout(first);
+    clearInterval(timer);
+  };
 }
 
 export function refreshAccountStatus(id: string) {
@@ -486,7 +568,7 @@ export function refreshAccountStatus(id: string) {
     const pa = toProviderAccount(row);
     const provider = await providerFor(pa);
     const status = await provider.status(pa);
-    updateAccountConfig(id, {}, status, startedAt);
+    applyAccountStatus(id, status, startedAt);
     return { status };
   })();
 }

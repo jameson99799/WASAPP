@@ -179,10 +179,16 @@ test('an inbound delivery repairs a stale offline status', async () => {
 test('the status monitor reconciles without any client read', async () => {
   const account = openwaAccount('monitor', 'sess-monitor');
   getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', account.id);
-  service.startAccountStatusMonitor(40);
-  for (let i = 0; i < 150; i += 1) {
-    if (getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status === 'ready') break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  const stopMonitor = service.startAccountStatusMonitor(40);
+  try {
+    for (let i = 0; i < 150; i += 1) {
+      if (getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status === 'ready') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    // A leaked 40 ms monitor would keep probing every account for the rest of
+    // the file and make the status assertions below race it.
+    stopMonitor();
   }
   assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
 });
@@ -254,14 +260,85 @@ function insertOutbound(convId, accountId, waId, status = 'sent') {
   ).run('msg-' + waId, convId, accountId, waId, '15550002222@c.us', 'out', 'text', 'sent text', status, Date.now());
 }
 
-async function webhook(accountId, event, data) {
+async function webhook(accountId, event, data, sessionId) {
   return app.inject({
     method: 'POST',
     url: `/api/webhooks/openwa/${accountId}?secret=${encodeURIComponent(String(process.env.WEBHOOK_SECRET))}`,
-    payload: { event, data },
+    payload: sessionId ? { event, data, sessionId } : { event, data },
   });
 }
 
+const statusOf = (id) => getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(id).status;
+
+test('a brief socket drop is shown as 连接中, not 离线', async () => {
+  const account = openwaAccount('blip', 'sess-blip');
+  service.applyAccountStatus(account.id, 'connected');
+  assert.equal(statusOf(account.id), 'connected');
+  const dropped = await webhook(account.id, 'session.disconnected', { sessionId: 'sess-blip' });
+  assert.equal(dropped.statusCode, 200);
+  assert.equal(statusOf(account.id), 'initializing', 'a single close must not paint 离线');
+  await webhook(account.id, 'session.authenticated', { sessionId: 'sess-blip' });
+  assert.equal(statusOf(account.id), 'connected');
+});
+
+test('a drop that persists past the grace window becomes 离线', async () => {
+  const account = openwaAccount('long-drop', 'sess-longdrop');
+  service.applyAccountStatus(account.id, 'connected');
+  process.env.ACCOUNT_OFFLINE_GRACE_MS = '40';
+  try {
+    await webhook(account.id, 'session.disconnected', { sessionId: 'sess-longdrop' });
+    assert.equal(statusOf(account.id), 'initializing');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await webhook(account.id, 'session.disconnected', { sessionId: 'sess-longdrop' });
+    assert.equal(statusOf(account.id), 'disconnected');
+  } finally {
+    delete process.env.ACCOUNT_OFFLINE_GRACE_MS;
+  }
+});
+
+test('after an explicit unlink the next QR shows 等待扫码 immediately', async () => {
+  const account = openwaAccount('relink', 'sess-relink');
+  service.applyAccountStatus(account.id, 'connected');
+  // The operator unlinks the device: history is forgotten, status disconnected.
+  service.resetAccountStatusHistory(account.id);
+  service.updateAccountConfig(account.id, {}, 'disconnected');
+  await webhook(account.id, 'session.status', { status: 'qr_ready', sessionId: 'sess-relink' });
+  assert.equal(statusOf(account.id), 'qr_ready', 'a fresh scan is not smoothed into 连接中');
+});
+test('status deliveries from a replaced engine are ignored', async () => {
+  const account = openwaAccount('stale-engine', 'sess-current');
+  service.applyAccountStatus(account.id, 'connected');
+  const stale = await webhook(account.id, 'session.disconnected', { sessionId: 'sess-old' }, 'sess-old');
+  assert.equal(stale.statusCode, 200);
+  assert.equal(statusOf(account.id), 'connected', 'an old session must not repaint the account');
+  // The current engine still writes normally.
+  await webhook(account.id, 'session.disconnected', { sessionId: 'sess-current' }, 'sess-current');
+  assert.equal(statusOf(account.id), 'initializing');
+});
+
+test('recovery leaves a fresh blip alone but restarts a long outage', async () => {
+  const account = openwaAccount('recovery-gate', 'sess-gate');
+  sessions.get('sess-gate').status = 'disconnected';
+  sessions.get('sess-gate').phone = '15550001111';
+  service.applyAccountStatus(account.id, 'connected');
+  service.applyAccountStatus(account.id, 'disconnected');
+  await service.recoverOfflineAccount(account.id);
+  assert.equal(
+    sessions.get('sess-gate').hits.filter((hit) => hit.action === 'start-count').length,
+    0,
+    'a drop younger than a minute must not restart the engine',
+  );
+  process.env.ACCOUNT_RECOVERY_MIN_OFFLINE_MS = '0';
+  try {
+    await service.recoverOfflineAccount(account.id);
+  } finally {
+    delete process.env.ACCOUNT_RECOVERY_MIN_OFFLINE_MS;
+  }
+  assert.ok(
+    sessions.get('sess-gate').hits.some((hit) => hit.action === 'start-count'),
+    'a sustained outage is still recovered',
+  );
+});
 test('chat.update mirrors a mute/archive made on the phone', async () => {
   const account = openwaAccount('chat-update', 'sess-chatupdate');
   const conv = service.ensureConversation(account.id, '15550002222@c.us', 'Chat update contact');
