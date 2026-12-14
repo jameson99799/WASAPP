@@ -611,13 +611,23 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     红线：**bulk 端点必须带 owner 过滤**（员工越权 id 要 404 而不是静默成功）；批量操作后记得 `await onChanged()` 刷新列表；CSS 移动端操作条吸底（sticky bottom）。
     验证：136 项服务端 + 76 项浏览器回归（话术列表/分组管理/导入导出三子页、员工话术同步开关位置）全部通过；APK 0.9.59 / code 108。
 
-92. **员工连接的账号在管理员端一直显示"等待扫码"**（0.9.60）：用户截图确认。根因链：员工扫码成功瞬间，其手机上的二维码轮询可能已停止（App 切后台/关闭，或用了配对码路径——配对码后没有轮询），此时 WhatsApp 网关会话已是 connected，但 CRM 的 `accounts.status` 仍停在 `qr/等待扫码`。0.9.57 的登录探测（前端每次登录一轮）能缓解，但管理员**保持登录**期间员工才连上的场景仍然覆盖不到。修复：`GET /api/accounts` 触发 `healStaleAccountStatuses()`——对列表里的 openwa 账号做**节流探测**（每账号 30 秒最多一次，内存 Map，走 fast 车道），`refreshAccountStatus` 经 `updateAccountConfig` 写库，且**状态变化时通过 WebSocket 广播 `account.updated`**——管理员/员工的已打开界面实时刷新，无需任何手动操作。`updateAccountConfig` 现在在状态变化时统一广播（connect/qr 轮询/状态刷新三条路径都受益）。
+92. **员工连接的账号在管理员端一直显示"等待扫码"**（0.9.60）：用户截图确认。根因链：员工扫码成功瞬间，其手机上的二维码轮询可能已停止（App 切后台/关闭，或用了配对码路径——配对码后没有轮询），此时 WhatsApp 网关会话已是 connected，但 CRM 的 `accounts.status` 仍停在 `qr/等待扫码`。0.9.57 的登录探测（前端每次登录一轮）能缓解，但管理员**保持登录**期间员工才连上的场景仍然覆盖不到。修复：`GET /api/accounts` 触发 `healStaleAccountStatuses()`——对列表里的 openwa 账号做**节流探测**（每账号 30 秒最多一次，内存 Map；0.9.62 起走独立 **probe 车道**，见第 95 条），`refreshAccountStatus` 经 `updateAccountConfig` 写库，且**状态变化时通过 WebSocket 广播 `account.updated`**——管理员/员工的已打开界面实时刷新，无需任何手动操作。`updateAccountConfig` 现在在状态变化时统一广播（connect/qr 轮询/状态刷新三条路径都受益）。
     红线：**节流 Map 是内存级的**（重启清零即可，勿持久化）；探测只对未归档账号（列表本身已过滤）；不要把节流间隔调到 0（每次列表读都打网关）。
     验证：136 项服务端 + 76 项浏览器回归全部通过；APK 0.9.60 / code 109。
 
 93. **静音/归档没有作用**（0.9.61）：用户反馈个人和群组对话都一样。此前静音/归档只是存标志加个小标签——通知照弹、列表照常显示。修复：① **静音**：App.tsx 的通知路径对 muted 会话直接跳过（覆盖 WebView 弹通知的 App 活着场景），并且**把静音会话清单同步进 Android 前台服务**——新增 KeepAlive 插件方法 `setMutedConversations({ids})`（写入 SharedPreferences `muted_conversations`），`KeepAliveService.handleFrame` 对静音会话不弹原生通知（覆盖进程被杀、手机重启后服务自弹通知的场景），App 在静音集合变化时自动同步；列表徽章对 muted 会话显示为灰色（`.conv.muted-chat .badge`），不再抢注意力。② **归档**：会话筛选新增「归档」标签页；主列表（全部/未读/群组筛选）默认**排除归档会话**，归档的只出现在「归档」筛选里；取消归档即回到主列表。仅前端筛选，服务端数据不动（备份与员工隔离语义不受影响）。
     红线：**通知有两条链路**（WebView alive 时 WebView 弹 / 进程被杀后原生服务弹），任何通知过滤必须同时改两处；App 的静音清单同步 effect 依赖 `mutedKey`（会话 id 逗号串），避免每次渲染都调插件。测试里 `forceHidden` 会覆盖 `document.hidden`（Stub Notification 记录到 `window.__notifLog`），仅用于通知断言的测试。
     验证：136 项服务端 + 78 项浏览器回归（新增：静音会话不弹通知且徽章灰、归档会话隐藏并出现在归档筛选）全部通过；APK 0.9.61 / code 110。
+
+94. **发送消息先显示 2 条再合并成 1 条**（0.9.62）：用户报告。三个竞态叠加，都是「真实行先于发送的 HTTP 响应到达」造成的：
+    ① 网关在**受理发送的瞬间**就回 `message.sent` webhook，服务端立即广播 `message.new`（echo）——此时前端 POST 还没返回，旧 WS 处理器只按 id 去重（temp id ≠ 服务端 id），把真实行**追加**到仍在的乐观气泡后面 → 两条；POST 返回后 `onReplaceMessage` 删掉 temp 才合并成一条。② 拉取快照同理：webhook echo 已入库，6 秒轮询/重开会话拉到的快照**含真实行**，合并逻辑无条件保留 pending 气泡 → 两条。③ webhook 直发（WhatsApp Web 上自己发的）没有 clientRef，无法按 temp id 对上。
+    修复：① 服务端 `sendMessage`/`sendMediaMessage` 的 `message.new` 广播**带 `clientRef`（即请求里的 clientId/tempId）**；WS 处理器先按 `clientRef` 精确替换 pending 气泡。② 合并快照时，**每条「baseline 之外新出现」的 out 行按相同文本认领至多一条 pending 气泡**（认领制：同一条真实行不能吞掉第二条相同文本的 pending——连发两条相同内容不会丢气泡；baseline 判定天然排除"一小时前的旧消息认领新气泡"）。③ 无 clientRef 的 WS 广播退回「direction=out + 文本相同 + pending + waMessageId 为空」匹配。三条路径都有回归测试，且在旧代码上验证过**确实失败**。
+    红线：**乐观气泡的收敛必须考虑"真实行先到"的全部三条通道**（WS echo、拉取快照、HTTP 响应），只处理其中一条都会复发双条；`clientRef` 广播字段是三条通道的粘合剂，删掉任何一端都会退化。
+
+95. **加载消息很慢**（0.9.62）：用户报告。会话消息路由本身一直是纯 SQLite + gzip（见九点一），真正的放大器有四个：
+    ① **WS `history.synced` / `messages.translated` 无差别刷新**：全量同步时每个会话都广播一次 `history.synced`，前端对每个事件都**重拉当前会话 200 条消息**——300 个会话的账号在同步期间，用户正在看的聊天被重拉几百次，与 6 秒轮询/存在感请求抢浏览器的连接池。修复：只在事件的 `conversationId` 等于当前会话（或事件无会话 id）时刷新。② **状态自愈探测占了 fast 车道**：0.9.60 把 `readSessionStatus` 放进 fast 车道，多账号前台刷新时探测与交互读抢车道。修复：新增 **probe 车道**（三条车道仍共享 nextAt/blockedUntil，网关限流行为不变）。③ **打开会话的交互读排队在同步车道**：presence、回执、表情、群信息、群头像、联系人、联系人手机号、批量头像这些打开会话/资料页要用的读，原来排在 sync 车道（可能被历史同步压几十秒）。修复：全部移到 **fast 车道**。④ **1:1 会话的 `/details` 同步等网关**：联系人面板每次打开都 await 一轮联系刷新（20s×2 重试，还在 sync 车道）。修复：1:1 的 details 改为**本地立即返回 + 后台刷新**（与群会话同款模式），`?refresh=1` 才触发后台刷新。
+    红线：**新增 WS 事件若要触发当前会话刷新，必须先比对事件的 conversationId**；网关读进哪条车道要按"用户是否正在等它"决定（交互=fast，历史/批量=sync，状态探测=probe）；**不要把首屏消息窗口改回 200 以上**（九点一）。
+    验证：137 项服务端 + 80 项浏览器回归（新增：WS 抢先到达仍单气泡、快照已含 echo 行仍单气泡、send 广播带 clientRef）+ 冒烟全部通过；APK 0.9.62 / code 111。
 
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 

@@ -108,11 +108,11 @@ function scheduledRead(account, path, timeoutMs, attempt, lane = 'sync') {
     const key = new URL(base(account)).origin;
     let state = gatewayReads.get(key);
     if (!state) {
-        state = { syncTail: Promise.resolve(), fastTail: Promise.resolve(), nextAt: 0, blockedUntil: 0 };
+        state = { syncTail: Promise.resolve(), fastTail: Promise.resolve(), probeTail: Promise.resolve(), nextAt: 0, blockedUntil: 0 };
         gatewayReads.set(key, state);
     }
     const queue = state;
-    const previous = lane === 'fast' ? queue.fastTail : queue.syncTail;
+    const previous = lane === 'fast' ? queue.fastTail : lane === 'probe' ? queue.probeTail : queue.syncTail;
     const run = previous.catch(() => { }).then(async () => {
         const wait = Math.max(queue.nextAt, queue.blockedUntil) - Date.now();
         if (wait > 0)
@@ -129,6 +129,8 @@ function scheduledRead(account, path, timeoutMs, attempt, lane = 'sync') {
     });
     if (lane === 'fast')
         queue.fastTail = run.catch(() => { });
+    else if (lane === 'probe')
+        queue.probeTail = run.catch(() => { });
     else
         queue.syncTail = run.catch(() => { });
     return run;
@@ -174,7 +176,7 @@ async function apiGet(account, path, timeoutMs = 30_000, retries = 5, lane = 'sy
 }
 /** Reads the session's current status from OpenWA. */
 export async function readSessionStatus(account, sessionId) {
-    const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'fast');
+    const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}`, 15_000, 0, 'probe');
     if (!res.ok)
         return res.status === 404 ? 'disconnected' : 'error';
     return String(data.status ?? data.state ?? 'unknown');
@@ -391,7 +393,7 @@ export async function getProfilePictures(account, sessionId, ids) {
     const pictures = {};
     const read = async (batch) => {
         const qs = new URLSearchParams({ ids: batch.join(',') });
-        const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`, 30_000, 2);
+        const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/profile-pictures?${qs}`, 30_000, 2, 'fast');
         for (const id of batch) {
             if (!Object.prototype.hasOwnProperty.call(data?.pictures ?? {}, id))
                 continue;
@@ -419,7 +421,7 @@ export async function getProfilePicture(account, sessionId, id) {
 /** Single contact lookup (name, pushName, verifiedName, avatar). */
 export async function getContactById(account, sessionId, contactId) {
     try {
-        return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}`, 20_000, 2);
+        return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}`, 20_000, 2, 'fast');
     }
     catch {
         return null;
@@ -657,7 +659,7 @@ export const openWaProvider = {
         if (!sessionId)
             return null;
         try {
-            const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}/phone`, 20_000, 2);
+            const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}/phone`, 20_000, 2, 'fast');
             const phone = String(data?.phone ?? '').replace(/\D/g, '');
             return phone || null;
         }
@@ -683,7 +685,7 @@ export const openWaProvider = {
         if (!sessionId)
             return null;
         try {
-            return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}`, 30_000, 2);
+            return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/groups/${encodeURIComponent(groupId)}`, 30_000, 2, 'fast');
         }
         catch {
             return null;
@@ -713,7 +715,7 @@ export const openWaProvider = {
         if (!sessionId)
             return null;
         try {
-            return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/presence/${encodeURIComponent(chatId)}`, 15_000, 1);
+            return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/presence/${encodeURIComponent(chatId)}`, 15_000, 1, 'fast');
         }
         catch {
             return null;
@@ -724,7 +726,7 @@ export const openWaProvider = {
         if (!sessionId)
             return null;
         try {
-            return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/receipts`, 20_000, 1);
+            return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/receipts`, 20_000, 1, 'fast');
         }
         catch {
             return null;
@@ -906,7 +908,7 @@ export const openWaProvider = {
         if (!sessionId)
             return [];
         try {
-            const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/reactions`, 15_000, 1);
+            const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/reactions`, 15_000, 1, 'fast');
             return Array.isArray(data) ? data : [];
         }
         catch {

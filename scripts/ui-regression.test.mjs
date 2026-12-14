@@ -1531,6 +1531,73 @@ test('settings gains a dedicated script-management tab for admin and staff', asy
   assert.ok(await staffPage.$('.script-manage'), 'staff script management lives in settings too');
 });
 
+test('an outgoing send stays a single bubble when the WS broadcast beats the response', async (t) => {
+  const page = await pageFor(t);
+  // Hold the POST open: this is exactly the window where the gateway's
+  // message.new broadcast (with clientRef) lands before the HTTP response.
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false };
+  t.after(() => scenario.holdSend?.release.resolve());
+  await openChat(page, 'A');
+  await page.type('.composer textarea', 'Single bubble test');
+  await page.keyboard.press('Enter');
+  await scenario.holdSend.started.promise;
+  const tempId = await page.$eval('.messages [data-mid^="temp-"]', (el) => el.getAttribute('data-mid'));
+  assert.ok(tempId, 'the optimistic bubble carries the temp id');
+  // The gateway broadcasts the exact server row (same id the POST returns)
+  // the moment it lands — before the HTTP response resolves.
+  for (const socket of ws.clients) socket.send(JSON.stringify({
+    type: 'message.new',
+    conversationId: 'chat-a',
+    clientRef: tempId,
+    message: { ...message('chat-a', 'Single bubble test', 'sent-a'), direction: 'out', status: 'sent' },
+  }));
+  // Reconciled by clientRef while the POST is still pending: exactly one bubble.
+  await page.waitForFunction(() => {
+    const bubbles = [...document.querySelectorAll('.messages [data-mid]')].filter((el) => el.textContent.includes('Single bubble test'));
+    return bubbles.length === 1;
+  }, { timeout: 5000 });
+  // The HTTP response then confirms the same row: still exactly one bubble.
+  scenario.holdSend.release.resolve();
+  await page.waitForNetworkIdle();
+  assert.equal(await page.evaluate(() => {
+    const bubbles = [...document.querySelectorAll('.messages [data-mid]')].filter((el) => el.textContent.includes('Single bubble test'));
+    return bubbles.length;
+  }), 1);
+});
+
+test('a snapshot that already contains the echoed send never shows two bubbles', async (t) => {
+  const page = await pageFor(t);
+  // Hold the send POST open: the gateway echo ingests the real row before the
+  // HTTP response resolves, and the next snapshot fetch picks that row up.
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false };
+  t.after(() => scenario.holdSend?.release.resolve());
+  await openChat(page, 'A');
+  await page.type('.composer textarea', 'Claim test');
+  await page.keyboard.press('Enter');
+  await scenario.holdSend.started.promise;
+  scenario.messages['chat-a'].push({ ...message('chat-a', 'Claim test', 'sent-a'), direction: 'out', status: 'sent', createdAt: Date.now() });
+  // Re-open the chat: the open refresh must claim the pending bubble with the
+  // fresh row instead of rendering both.
+  await openChat(page, 'B');
+  const refreshP = page.waitForResponse((r) => r.url().includes('/chat-a/messages?limit=200'));
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
+  await refreshP;
+  assert.equal(await page.evaluate(() => {
+    const bubbles = [...document.querySelectorAll('.messages [data-mid]')].filter((el) => el.textContent.includes('Claim test'));
+    return bubbles.length;
+  }), 1);
+  scenario.holdSend.release.resolve();
+  await page.waitForFunction(() => {
+    const bubbles = [...document.querySelectorAll('.messages [data-mid]')].filter((el) => el.textContent.includes('Claim test'));
+    return bubbles.length === 1;
+  }, { timeout: 5000 });
+  assert.equal(await page.evaluate(() => {
+    const bubbles = [...document.querySelectorAll('.messages [data-mid]')].filter((el) => el.textContent.includes('Claim test'));
+    return bubbles.length;
+  }), 1);
+});
+
 test('muted conversations never raise notifications', async (t) => {
   const page = await pageFor(t, { muteChatA: true, forceHidden: true });
   await page.waitForFunction(() => document.querySelector('.conv.muted-chat'), 'muted chip style applied');

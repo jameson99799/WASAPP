@@ -1528,6 +1528,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         conversationId: conv.id,
         accountId: conv.account_id,
         contactName: conversationSnapshot?.contact?.name ?? null,
+        clientRef: file.clientId ?? null,
         message: messageDto(row),
     });
     broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
@@ -3910,8 +3911,25 @@ export async function getConversationDetails(conversationId, force = false) {
     const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
     if (!conv)
         throw new Error('会话不存在');
-    if (!conv.is_group)
-        return refreshConversationDetails(conversationId);
+    if (!conv.is_group) {
+        // 1:1 chats used to AWAIT a gateway contact refresh on every open — with a
+        // busy sync queue the chat header/avatar lagged behind the messages. Return
+        // local details instantly and refresh in the background instead.
+        if (force) {
+            void refreshConversationContact(conversationId).catch(() => { });
+        }
+        const fresh = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) ?? conv;
+        return {
+            isGroup: false,
+            contact: conversationDto(conversationId)?.contact ?? null,
+            starredCount: getDb().prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND starred = 1').get(conversationId).n,
+            mediaCount: getDb()
+                .prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND type IN ('image','video')")
+                .get(conversationId).n,
+            participants: [],
+            group: null,
+        };
+    }
     const key = `groupDetails:${conv.account_id}:${conv.id}`;
     let state = groupDetailsCache.get(key);
     if (!state) {
@@ -4680,6 +4698,7 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
         conversationId: conv.id,
         accountId: conv.account_id,
         contactName: conversationSnapshot?.contact?.name ?? null,
+        clientRef: opts.clientId ?? null,
         message: messageDto(finalRow),
     });
     broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });

@@ -407,9 +407,29 @@ export default function App() {
       const olderThanWindow = list.length >= 200 ? list[0].createdAt : -Infinity;
       // A response is a snapshot taken before later WS edits, new messages or
       // optimistic sends. Preserve those changes when applying that snapshot.
+      // A fetch snapshot may already contain the real row of a send whose
+      // POST response is still in flight (the gateway echo ingests it first).
+      // Preserving the pending bubble next to that row rendered two bubbles
+      // that only merged when the response finally resolved. Let each fresh
+      // out-row (one that was absent from the pre-request baseline) claim its
+      // pending bubble by identical text — at most one row per bubble, so a
+      // quick double-send of the same text keeps both bubbles.
+      const claimed = new Set<string>();
       for (const m of current) {
         const editedDuringRequest = baseline.get(m.id) !== m && !messageSnapshots.current.has(m);
-        if (editedDuringRequest || m.status === 'pending' || m.createdAt < olderThanWindow) fresh.set(m.id, m);
+        if (editedDuringRequest || m.status === 'pending' || m.createdAt < olderThanWindow) {
+          if (m.status === 'pending' && m.direction === 'out') {
+            const match = list.find(
+              (r) => !claimed.has(r.id) && !baseline.has(r.id)
+                && r.direction === 'out' && r.status !== 'pending' && r.text === m.text,
+            );
+            if (match) {
+              claimed.add(match.id);
+              continue;
+            }
+          }
+          fresh.set(m.id, m);
+        }
       }
       for (const id of baseline.keys()) if (!currentIds.has(id)) fresh.delete(id);
       return Array.from(fresh.values()).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
@@ -641,13 +661,34 @@ export default function App() {
           const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
           if (belongsToActive || messagesCache.current.has(conversationId)) {
             updateConversationMessages(conversationId, (prev) => {
-              return (
-                evt.type === 'message.updated'
-                  ? prev.map((m) => (m.id === msg.id ? scopedMessage : m))
-                  : prev.some((m) => m.id === msg.id)
-                    ? prev
-                    : [...prev, scopedMessage]
-              );
+              if (evt.type === 'message.updated') {
+                return prev.map((m) => (m.id === msg.id ? scopedMessage : m));
+              }
+              // The server broadcasts the send the moment it lands, which races
+              // ahead of the HTTP response: reconcile the optimistic bubble by
+              // the clientRef (temp id) instead of showing two bubbles.
+              const clientRef = String((evt as any).clientRef ?? '');
+              if (clientRef) {
+                const pendingIndex = prev.findIndex((m) => m.id === clientRef);
+                if (pendingIndex >= 0) {
+                  const next = [...prev];
+                  next[pendingIndex] = scopedMessage;
+                  return next;
+                }
+              }
+              // Webhook-driven sends carry no clientRef: fall back to matching
+              // the pending optimistic bubble by direction + identical text.
+              if (msg.direction === 'out') {
+                const pendingIndex = prev.findIndex(
+                  (m) => m.status === 'pending' && m.direction === 'out' && m.text === msg.text && (m.waMessageId == null),
+                );
+                if (pendingIndex >= 0) {
+                  const next = [...prev];
+                  next[pendingIndex] = scopedMessage;
+                  return next;
+                }
+              }
+              return prev.some((m) => m.id === msg.id) ? prev : [...prev, scopedMessage];
             });
           }
           if (evt.type === 'message.new' && document.hidden && msg.direction !== 'out') {
@@ -672,7 +713,11 @@ export default function App() {
           debouncedRefreshList();
         } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
           debouncedRefreshList();
-          void refreshActiveMessages().catch(() => {});
+          const evtConv = String((evt as any).conversationId ?? '');
+          const activeId = activeRef.current?.id ?? '';
+          if (!evtConv || !activeId || evtConv === activeId) {
+            void refreshActiveMessages().catch(() => {});
+          }
         } else if (evt.type === 'sync.progress') {
           debouncedRefreshList();
           if (evt.job?.status === 'done' && activeRef.current?.id === evt.job.conversationId) {

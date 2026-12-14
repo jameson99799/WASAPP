@@ -435,3 +435,21 @@ test('message.new identifies its account and contact for background notification
     client.readyState = 3;
   }
 });
+
+test('the send broadcast carries clientRef so the web app can reconcile the optimistic bubble', async () => {
+  const f = fixture();
+  const events = [];
+  const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+  addClient(client);
+  try {
+    const message = await service.sendMessage(f.account.id, f.conv.id, `Echo reconcile ${++serial}`, {
+      clientId: `temp-client-${serial}`,
+    });
+    const event = events.find((item) => item.type === 'message.new' && item.message?.id === message.id);
+    assert.ok(event, 'message.new was broadcast');
+    assert.equal(event.clientRef, `temp-client-${serial}`);
+    assert.equal(event.message.id, message.id);
+  } finally {
+    client.readyState = 3;
+  }
+});
