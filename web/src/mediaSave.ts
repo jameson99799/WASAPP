@@ -131,9 +131,27 @@ export async function saveMedia(
     canShare?: (data: { files: File[] }) => boolean;
     share?: (data: { files: File[]; title?: string }) => Promise<void>;
   };
-  if (nav.canShare?.({ files: [file] }) && nav.share) {
+  // On desktop, "share" opens a Windows/macOS sheet that does not put the file
+  // in the download folder — operators read that as "保存没反应". Only touch
+  // devices get the share sheet; desktop always downloads.
+  // lib.dom types declare share() unconditionally, so read it through an
+  // optional function value rather than testing the property.
+  const shareFn = (nav as any).share as
+    | ((data: { files: File[]; title?: string }) => Promise<void>)
+    | undefined;
+  const touch = typeof window !== 'undefined'
+    && (window.matchMedia?.('(pointer: coarse)').matches || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
+  let canShare = false;
+  if (touch && shareFn) {
     try {
-      await nav.share({ files: [file], title: filename });
+      canShare = Boolean(nav.canShare?.({ files: [file] }));
+    } catch {
+      canShare = false;
+    }
+  }
+  if (canShare && shareFn) {
+    try {
+      await shareFn({ files: [file], title: filename });
       return { result: 'shared' };
     } catch (error: any) {
       if (/abort|cancel/i.test(String(error?.name ?? error?.message ?? ''))) return { result: 'cancelled' };

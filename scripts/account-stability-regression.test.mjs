@@ -339,6 +339,26 @@ test('recovery leaves a fresh blip alone but restarts a long outage', async () =
     'a sustained outage is still recovered',
   );
 });
+test('a file we sent is served from local cache, never from the gateway', async () => {
+  const account = openwaAccount('sent-media', 'sess-sentmedia');
+  const conv = service.ensureConversation(account.id, '15550002222@c.us', 'Sent media contact');
+  const bytes = Buffer.from('%PDF-1.4\nfixture quote bytes', 'utf8');
+  const sent = await service.sendMediaMessage(account.id, conv.id, {
+    buffer: bytes,
+    mimetype: 'application/pdf',
+    filename: '报价单.pdf',
+  });
+  assert.equal(sent.type, 'document');
+  assert.equal(sent.filename, '报价单.pdf');
+  const state = sessions.get('sess-sentmedia');
+  const before = state.hits.length;
+  const media = await service.getMessageMedia(sent.id);
+  assert.equal(media.status, 200);
+  assert.equal(media.detail, 'cache', 'the uploaded bytes are reused');
+  assert.match(media.contentType, /application\/pdf/);
+  assert.deepEqual(Buffer.from(media.bytes), bytes);
+  assert.equal(state.hits.length, before, 'opening our own file must not hit the gateway');
+});
 test('chat.update mirrors a mute/archive made on the phone', async () => {
   const account = openwaAccount('chat-update', 'sess-chatupdate');
   const conv = service.ensureConversation(account.id, '15550002222@c.us', 'Chat update contact');

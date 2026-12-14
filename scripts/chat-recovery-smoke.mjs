@@ -139,7 +139,9 @@ try {
   await page.click(`[data-mid="${voice.id}"] .msg-trans`);
   await page.waitForSelector(`[data-mid="${voice.id}"] .bubble-trans`);
   await page.click(`[data-mid="${zip.id}"] .file-card`);
-  await page.waitForSelector('.media-viewer-file');
+  // The viewer opens immediately (spinner), then swaps in the file card once
+  // the bytes are read; wait for the name instead of the container.
+  await page.waitForFunction(() => /photo\.zip/.test(document.querySelector('.media-viewer-file')?.textContent ?? ''));
   assert.match(await page.$eval('.media-viewer-file', (el) => el.textContent), /photo\.zip/);
   assert.equal(await page.$('.media-viewer audio'), null);
   await page.screenshot({ path: path.join(output, 'desktop-zip-viewer.png') });

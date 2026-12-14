@@ -13,6 +13,7 @@ const puppeteer = require(process.env.PUPPETEER_MODULE || 'puppeteer-core');
 const serverRequire = createRequire(new URL('../server/package.json', import.meta.url));
 const { WebSocketServer } = serverRequire('ws');
 const dist = fileURLToPath(new URL('../web/dist/', import.meta.url));
+const FIXTURE_FILE = Buffer.from('PK\u0005\u0006' + 'fixture document bytes', 'binary');
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const account = (id, status) => ({ id, name: id, provider: 'openwa', status, config: {
   baseUrl: 'http://gateway.invalid', sessionId: id, phoneNumberId: '', apiVersion: '',
@@ -255,6 +256,17 @@ const server = createServer(async (req, res) => {
       result = state.failSave ? { error: 'Fixture save failed' } : {};
       if (!state.failSave) (state.contents ??= {})[input.accountId] = input;
     }
+    else if (/^\/messages\/[^/]+\/media$/.test(endpoint) && req.method === 'GET') {
+      state.mediaReads = (state.mediaReads ?? 0) + 1;
+      if (state.mediaFailure) {
+        status = 502;
+        result = { error: '媒体不可用', detail: 'fixture: media copy missing' };
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(FIXTURE_FILE.length) });
+        res.end(FIXTURE_FILE);
+        return;
+      }
+    }
     else if (endpoint.endsWith('/media')) {
       state.holdMedia.started.resolve();
       await state.holdMedia.release.promise;
@@ -390,12 +402,14 @@ async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
   muteChatA = false, archivedChatA = false, unreadChatA = 0, forceHidden = false, holdSettings = null, probeStatus,
+  holdMediaRead = null,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
+    holdMediaRead,
     accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {}, holdSettings, probeStatus,
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
@@ -663,6 +677,51 @@ test('legacy file attachments render their filename as a document card', async (
   assert.match(await page.$eval('[data-mid="zip"] .file-card', (el) => el.textContent), /photo.zip/);
 });
 
+test('clicking a document opens the viewer immediately, then the file', async (t) => {
+  const hold = deferred();
+  const page = await pageFor(t, { holdMediaRead: hold });
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'doc-view'), type: 'document', filename: '报价单.pdf', mimetype: 'application/pdf' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="doc-view"] .file-card');
+  await page.click('[data-mid="doc-view"] .file-card');
+  // The viewer must exist before the bytes arrive: that is the "click does
+  // nothing" complaint (a slow/404 request used to leave the screen unchanged).
+  await page.waitForSelector('.media-viewer');
+  assert.match(await page.$eval('.media-viewer', (el) => el.textContent), /正在读取文件|报价单\.pdf/);
+  assert.equal(await page.$eval('.media-viewer-save', (el) => el.disabled), true);
+  hold.resolve();
+  await page.waitForFunction(() => !document.querySelector('.media-viewer-save')?.disabled);
+  assert.match(await page.$eval('.media-viewer', (el) => el.textContent), /报价单\.pdf/);
+  // 保存 uses the fetched blob, not a possibly-revoked object URL.
+  await page.evaluate(() => {
+    window.__downloads = [];
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download) window.__downloads.push(this.download);
+      else click.call(this);
+    };
+  });
+  await page.evaluate(() => [...document.querySelectorAll('.media-viewer-save')].find((el) => el.textContent === '保存').click());
+  await page.waitForFunction(() => (window.__downloads || []).length > 0);
+  assert.deepEqual(await page.evaluate(() => window.__downloads), ['报价单.pdf']);
+  assert.equal(scenario.mediaReads, 1, 'saving must not download the file again');
+});
+
+test('a document whose media is missing explains itself and can be retried', async (t) => {
+  const page = await pageFor(t);
+  scenario.mediaFailure = true;
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'doc-missing'), type: 'document', filename: 'archive.zip' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="doc-missing"] .file-card');
+  await page.click('[data-mid="doc-missing"] .file-card');
+  await page.waitForSelector('.media-viewer-error');
+  assert.match(await page.$eval('.media-viewer-error', (el) => el.textContent), /媒体不可用|media copy missing/);
+  scenario.mediaFailure = false;
+  await page.evaluate(() => [...document.querySelectorAll('.media-viewer-error button')].find((el) => el.textContent.includes('重试')).click());
+  await page.waitForFunction(() => !document.querySelector('.media-viewer-save')?.disabled);
+  assert.equal(await page.$('.media-viewer-error'), null);
+  assert.match(await page.$eval('.media-viewer', (el) => el.textContent), /archive\.zip/);
+});
 test('disconnected account has an offline indicator in the conversation list', async (t) => {
   const page = await pageFor(t, { probeStatus: 'disconnected' });
   const chip = await page.$eval('.list-wrap .chips [title="account-a · disconnected"]', (el) => el.innerHTML);

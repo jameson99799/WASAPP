@@ -2137,6 +2137,11 @@ export async function sendMediaMessage(
     : db.prepare('SELECT * FROM messages WHERE id = ?').get(id)) as unknown as MessageRow | undefined;
   if (!row) row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow | undefined;
   if (!row) throw new Error('消息已发送，但本地记录写入失败');
+  // The bytes we just uploaded are the only copy we are sure of: OpenWA often
+  // refuses to re-serve media for a message it has just accepted (and CDN links
+  // expire), so opening our own sent file used to end in 404. Keeping the upload
+  // on disk makes every later click a local read.
+  storeCachedMedia(row.id, file.buffer, file.mimetype);
   if (quotedWaId) {
     let quotedText = '';
     try {

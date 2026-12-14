@@ -76,7 +76,18 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const [replyTo, setReplyTo] = useState<{ id: string; waMessageId: string; text: string } | null>(null);
   const [reactFor, setReactFor] = useState<string | null>(null);
   const [syncJob, setSyncJob] = useState<SyncJobInfo | null>(null);
-  const [mediaView, setMediaView] = useState<{ url: string; blob: Blob; type: string; name: string; kind: 'image' | 'video' | 'audio' | 'file' } | null>(null);
+  // The viewer opens first and fills in when the bytes arrive: a click must
+  // always show something, even if the gateway 404s or takes 30 seconds.
+  const [mediaView, setMediaView] = useState<{
+    message: Message;
+    url: string;
+    blob?: Blob;
+    type: string;
+    name: string;
+    kind: 'image' | 'video' | 'audio' | 'file';
+    loading: boolean;
+    error: string;
+  } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [transcribing, setTranscribing] = useState<string[]>([]);
   const [menuMsg, setMenuMsg] = useState<Message | null>(null);
@@ -1329,36 +1340,60 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
   }
 
-  async function openMedia(message: Message) {
+  /** Opens the viewer for a media message, then loads the bytes inside it. */
+  function openMedia(message: Message) {
+    // The document's real filename (with extension) beats the caption text;
+    // placeholder texts like "[文件]" become a dated, still-usable name.
+    const placeholder = /^\[[^\]]{1,12}\]$/.test(String(message.text ?? ''));
+    const name =
+      message.filename ||
+      (placeholder ? `file-${new Date(message.createdAt || Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '')}` : message.text) ||
+      'file';
+    // Decide the viewer by the message's own classification: a document whose
+    // bytes were served with an audio MIME (OpenWA does that for XLSX) must
+    // never open a voice player.
+    const kind = mediaKind(message);
+    const type =
+      kind === 'image'
+        ? 'image/jpeg'
+        : kind === 'video'
+          ? 'video/mp4'
+          : kind === 'audio'
+            ? 'audio/ogg'
+            : 'application/octet-stream';
+    setMediaView({ message, name, kind, type, url: '', blob: undefined, loading: true, error: '' });
+    void loadMediaView(message, name, kind, type);
+  }
+
+  /**
+   * Fetches the bytes for the open viewer. Never revokes the blob URL: it
+   * belongs to the shared MediaInline cache and is still referenced by the
+   * inline <img>/<video> in the chat.
+   */
+  async function loadMediaView(
+    message: Message,
+    name: string,
+    kind: 'image' | 'video' | 'audio' | 'file',
+    fallbackType: string,
+  ) {
+    setMediaView((prev) =>
+      prev && prev.message.id === message.id ? { ...prev, loading: true, error: '' } : prev,
+    );
     try {
       const blob = await fetchMediaBlob(message.id);
-      // Never revoke here: blob.url belongs to the shared MediaInline cache and
-      // is still referenced by the inline <img>/<video> in the chat. Revoking
-      // it broke every previously-seen thumbnail (cracked images).
-      // The document's real filename (with extension) beats the caption text;
-      // placeholder texts like "[文件]" become a dated, still-usable name.
-      const placeholder = /^\[[^\]]{1,12}\]$/.test(String(message.text ?? ''));
-      const name =
-        message.filename ||
-        (placeholder ? `file-${new Date(message.createdAt || Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '')}` : message.text) ||
-        'file';
-      // Decide the viewer by the message's own classification: a document whose
-      // bytes were served with an audio MIME (OpenWA does that for XLSX) must
-      // never open a voice player.
-      const kind = mediaKind(message);
-      const type =
-        kind === 'audio' || kind === 'image' || kind === 'video'
-          ? /^(audio|image|video)\//i.test(blob.type)
-            ? blob.type
-            : kind === 'image'
-              ? 'image/jpeg'
-              : kind === 'video'
-                ? 'video/mp4'
-                : 'audio/ogg'
-          : 'application/octet-stream';
-      setMediaView({ url: blob.url, blob: blob.blob, type, name, kind });
+      const type = /^(audio|image|video)\//i.test(blob.type) ? blob.type : fallbackType;
+      setMediaView((prev) =>
+        prev && prev.message.id === message.id
+          ? { ...prev, url: blob.url, blob: blob.blob, type, name: prev.name || name, loading: false, error: '' }
+          : prev,
+      );
     } catch (e: any) {
-      onToast('err', e.message);
+      const detail = String(e?.message ?? '').trim();
+      setMediaView((prev) =>
+        prev && prev.message.id === message.id
+          ? { ...prev, loading: false, error: detail || '文件读取失败，请重试' }
+          : prev,
+      );
     }
   }
 
@@ -1379,20 +1414,27 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }, [mediaView]);
 
   async function saveView() {
-    if (!mediaView) return;
+    const view = mediaView;
+    if (!view) return;
+    if (view.loading) { onToast('ok', '文件还在读取，请稍候'); return; }
+    if (!view.blob && !view.url) {
+      void loadMediaView(view.message, view.name, view.kind, view.type);
+      onToast('err', '文件还没读到，正在重试');
+      return;
+    }
     try {
-      const saved = await saveMedia(mediaView.url, mediaView.name, mediaView.type);
+      const saved = await saveMedia(view.blob ?? view.url, view.name, view.type);
       if (saved.result === 'saved') {
         onToast('ok', '已保存到手机“下载”目录');
         // 保存后直接调用系统应用打开查看（WPS/播放器…，系统会记住默认应用）。
         try {
-          await openSaved(saved, mediaView.type, mediaView.name);
+          await openSaved(saved, view.type, view.name);
         } catch (openErr: any) {
           if (!/没有能打开/i.test(String(openErr?.message ?? ''))) {
             onToast('err', openErr?.message ?? '打开失败');
           }
         }
-      } else if (saved.result === 'downloaded') onToast('ok', '已开始下载');
+      } else if (saved.result === 'downloaded') onToast('ok', '已开始下载，可在浏览器下载列表里打开');
       else if (saved.result === 'shared') onToast('ok', '已打开保存/分享面板');
     } catch (e: any) {
       onToast('err', e.message ?? '保存失败');
@@ -1401,16 +1443,23 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   /** 查看器上的"打开"：手机=存到下载目录后调用本机应用；电脑=浏览器直接预览/下载。 */
   async function openView() {
-    if (!mediaView) return;
+    const view = mediaView;
+    if (!view) return;
+    if (view.loading) { onToast('ok', '文件还在读取，请稍候'); return; }
+    if (!view.blob && !view.url) {
+      void loadMediaView(view.message, view.name, view.kind, view.type);
+      onToast('err', '文件还没读到，正在重试');
+      return;
+    }
     try {
       if (Capacitor.isNativePlatform()) {
-        const saved = await saveMedia(mediaView.blob ?? mediaView.url, mediaView.name, mediaView.type);
+        const saved = await saveMedia(view.blob ?? view.url, view.name, view.type);
         if (saved.result !== 'saved') {
           onToast('ok', saved.result === 'shared' ? '已打开保存/分享面板' : '已开始下载');
           return;
         }
         try {
-          await openSaved(saved, mediaView.type, mediaView.name);
+          await openSaved(saved, view.type, view.name);
         } catch (openErr: any) {
           onToast('err', openErr?.message ?? '手机上没有能打开这种文件的应用');
         }
@@ -1418,15 +1467,15 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       }
       // 桌面浏览器：浏览器能显示的类型（PDF/图片/文本/视频/音频）直接新标签打开，
       // 用浏览器内置查看器；其他类型（zip/rar/docx…浏览器不解析）走下载。
-      const url = URL.createObjectURL(mediaView.blob);
-      if (/^(application\/pdf|text\/|image\/|video\/|audio\/)/i.test(mediaView.type)) {
+      const url = URL.createObjectURL(view.blob!);
+      if (/^(application\/pdf|text\/|image\/|video\/|audio\/)/i.test(view.type)) {
         window.open(url, '_blank');
         onToast('ok', '已在新标签页打开');
         setTimeout(() => URL.revokeObjectURL(url), 60_000);
       } else {
         const anchor = document.createElement('a');
         anchor.href = url;
-        anchor.download = mediaView.name;
+        anchor.download = view.name;
         anchor.rel = 'noopener';
         document.body.appendChild(anchor);
         anchor.click();
@@ -3020,16 +3069,37 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               ✕
             </button>
             <span className="media-viewer-title">{mediaView.name}</span>
-            <button className="media-viewer-save" onClick={() => void openView()} title="用本机应用打开">
+            <button
+              className="media-viewer-save"
+              disabled={mediaView.loading}
+              onClick={() => void openView()}
+              title="用本机应用打开"
+            >
               打开
             </button>
-            <button className="media-viewer-save" onClick={() => void saveView()}>
+            <button className="media-viewer-save" disabled={mediaView.loading} onClick={() => void saveView()}>
               保存
             </button>
           </div>
           <div className="media-viewer-body" onClick={closeMedia}>
             <div className="media-viewer-stage" onClick={(e) => e.stopPropagation()}>
-              {mediaView.kind === 'image' ? (
+              {mediaView.loading ? (
+                <div className="media-viewer-file media-viewer-loading">
+                  <span className="spinner" />
+                  <span>正在读取文件…</span>
+                </div>
+              ) : mediaView.error && !mediaView.url ? (
+                <div className="media-viewer-file media-viewer-error">
+                  <div>📄 {mediaView.name}</div>
+                  <p>{mediaView.error}</p>
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => void loadMediaView(mediaView.message, mediaView.name, mediaView.kind, mediaView.type)}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : mediaView.kind === 'image' ? (
                 <img src={mediaView.url} alt={mediaView.name} />
               ) : mediaView.kind === 'video' ? (
                 <video src={mediaView.url} controls playsInline autoPlay />
@@ -3039,7 +3109,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   <audio src={mediaView.url} controls autoPlay />
                 </div>
               ) : (
-                <div className="media-viewer-file">📄 {mediaView.name}</div>
+                <div className="media-viewer-file">
+                  <div>📄 {mediaView.name}</div>
+                  <p className="media-viewer-hint">点「保存」存到下载目录，再用 WPS / 解压工具打开；点「打开」直接调用本机应用。</p>
+                </div>
               )}
             </div>
           </div>
