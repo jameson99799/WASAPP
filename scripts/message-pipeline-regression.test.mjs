@@ -554,7 +554,7 @@ test('a real Ogg recording stays a voice note even without the converter', async
     voice: true,
   });
   const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
-  assert.equal(sendCall.body.mimetype, 'audio/ogg');
+  assert.equal(sendCall.body.mimetype, 'audio/ogg; codecs=opus');
   assert.equal(sendCall.body.ptt, true);
   assert.equal(sent.voiceNote, true);
 });
@@ -569,7 +569,7 @@ test('an on-device Ogg/Opus recording bypasses the gateway transcoder', async ()
   });
   assert.equal(f.state.voiceConversions ?? 0, 0, 'no ffmpeg round trip for ready Ogg/Opus');
   const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
-  assert.equal(sendCall.body.mimetype, 'audio/ogg');
+  assert.equal(sendCall.body.mimetype, 'audio/ogg; codecs=opus', 'ptt needs the Opus codec parameter');
   assert.equal(sendCall.body.ptt, true);
   assert.equal(sent.filename, 'voice-2026.ogg');
   assert.equal(sent.voiceNote, true);

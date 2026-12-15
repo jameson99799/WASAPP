@@ -2165,6 +2165,12 @@ export async function sendMediaMessage(
       else sendName = 'voice-' + Date.now() + '.' + ext;
       voiceNote = /^audio\/(ogg|opus)\b/i.test(sendMime) && isOgg && headBytes.includes('OpusHead');
     }
+    if (voiceNote) {
+      // OpenWA forwards this mimetype verbatim; WhatsApp needs the codec
+      // parameter for ptt, otherwise the message is accepted but unusable.
+      sendMime = 'audio/ogg; codecs=opus';
+      if (!sendName || !/\.ogg$/i.test(sendName)) sendName = 'voice.ogg';
+    }
   }
   const sent = await provider.sendMedia(toProviderAccount(account), conv.wa_chat_id, {
     kind,
