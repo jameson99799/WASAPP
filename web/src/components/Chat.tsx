@@ -1676,20 +1676,22 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         body: form,
         signal: AbortSignal.timeout(120_000),
       });
-      if (!res.ok) {
-        let detail = '语音发送失败';
-        try {
-          const payload = await res.json();
-          detail = payload?.error || detail;
-        } catch {
-          /* ignore */
-        }
-        throw new Error(detail);
+      let payload: any = null;
+      try {
+        payload = await res.json();
+      } catch {
+        /* empty body */
       }
+      if (!res.ok) throw new Error(String(payload?.error ?? '语音发送失败'));
       if (reply) setReplyTo(null);
       await onRefreshMessages();
       scrollToLatest('auto');
-      onToast('ok', '语音已发送');
+      onToast(
+        'ok',
+        payload?.voiceNote === false
+          ? '已作为普通音频发送（网关未开语音转换；开启 MEDIA_CONVERSION_ENABLED=true 后发送的是 WhatsApp 语音气泡）'
+          : '语音已发送',
+      );
     } catch (e: any) {
       onToast('err', e?.message ?? '语音发送失败');
     } finally {

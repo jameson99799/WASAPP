@@ -758,6 +758,14 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ④ **手机端按钮溢出**：`.composer-input` 是 flex 子项但没有 `min-width:0`，内部 `textarea` 的固有宽度（约 20 列）把 `.send-btn`（麦克风/发送）挤出屏幕右侧；电脑宽屏看不出来。修复：`.composer-row/.composer-input/textarea` 全部 `min-width:0`，窄屏（≤520px）下 `.composer` 右内边距 14px、间距 6px、按钮 40px，新增 360px 视口回归测试断言按钮右边缘在屏幕内且不与输入框重叠。
     红线：**安全响应头里用不到的权限可以写 `()`，但业务要用的必须写 `(self)`**；**Android 上 WebView 的 getUserMedia 需要同时满足 Capacitor 的权限清单**；**flex 容器里的输入框一定要 `min-width:0`，否则会把尾部按钮挤出去**。
     验证：浏览器 **105/105**（新增：360px 手机视口下麦克风按钮不超出屏幕且不重叠），服务端 242 项与冒烟通过（冒烟新增 `Permissions-Policy: microphone=(self)` 断言）。 APK 0.9.79 / code 128；包内 16 个网页文件与 `web/dist` 一致，合并后的 Manifest 含 RECORD_AUDIO + MODIFY_AUDIO_SETTINGS，根 APK SHA-256：`93C2FB279A8EEDEE77375F0D2751BE360D11382F719D688F7F7BE17B6D2AA745`。
+115. **录音发送后变成「OGG 文件」卡、点不开/听不了、对方 WhatsApp Web 收不到**（0.9.80）：
+    ① **根因**：Android WebView（以及部分 Chromium）的 `MediaRecorder` 会选择 `audio/ogg;codecs=opus` 并声称支持，但实际写出的容器是 **WebM**。0.9.78 的服务端按 `file.mimetype` 判断「已经是 Ogg，无需转换」，于是跳过网关转码，把 WebM 字节以 `mimetype: audio/ogg` + `ptt: true` 发给 WhatsApp：对端收到的是损坏/不可播放的语音气泡（表现为收不到或空白），而客服台缓存里的真实字节被 `sniffContentType` 识别为 `video/webm`，前端 `audioMislabel` 判定「不是 audio/*」，把语音渲染成文件卡。
+    ② **修复**：`sendMediaMessage` 对 `voice` 录音**不再相信浏览器声明的 mimetype**：先按魔数识别 Ogg(`OggS`)/WebM(`1A45DFA3`)/MP4(`ftyp`)，网关支持转码时**无条件**调用 `POST /sessions/:id/media/convert/voice` 转成 Ogg/Opus 再发 `ptt:true`；转码不可用（503/未开启）时按真实容器发送普通音频（`audio/webm`/`audio/mp4`），文件名扩展名同步修正，且**只有真实 `OggS` 字节才允许 ptt**，避免对端收到无法播放的语音气泡。返回值新增 `voiceNote`，前端据此提示「语音已发送」或「已作为普通音频发送（网关未开语音转换）」。
+    ③ **前端**：`MediaInline` 的 `audioMislabel` 现在只把真正的文档容器当误标；`audio/*`、`application/ogg`、`video/webm`、`video/mp4`、`video/quicktime` 以及 `application/octet-stream` 都继续渲染 `<audio>`；解码失败（`onError`）才回退文件卡并提示用其他应用打开。Sniff 对 WebM 增加 `current` 判断：缓存的 WebM 音频不会再被标成 `video/webm` 而变文件卡。
+    ④ **旧消息**：升级后旧的「OGG 文件」卡如果字节是 WebM，会重新显示为可播放音频；如果字节本身损坏，会显示文件卡并提示保存后用其他应用打开。
+    ⑤ **建议配置**：OpenWA `.env` 设置 `MEDIA_CONVERSION_ENABLED=true`（官方 Docker 镜像自带 ffmpeg）后才能发送 WhatsApp 原生语音气泡；未开启时本版会以普通音频发送，对方能收到并播放。可用 `GET /api/sessions/{id}/media/convert` 返回 `{available:true}` 确认。
+    红线：**永远不要相信客户端/网关声明的媒体类型，必须用字节魔数判断**；**ptt 只允许 Ogg/Opus**；**媒体缓存的内容类型要保留音频语义，否则前端会把播放器换成文件卡**。
+    验证：服务端 **245/245**（新增：声称 ogg 实为 WebM 仍转码、无转码时按真实容器发普通音频且不带 ptt、真实 Ogg 无转码仍发语音气泡），浏览器 **106/106**（新增：octet-stream 音频仍显示播放器而非文件卡），冒烟通过。 APK 0.9.80 / code 129；包内 16 个网页文件与 `web/dist` 一致，根 APK SHA-256：`99CAF29B0770A9A66B559C8E263E49D3CBAC0AE94AB9D7E63D006251A0E682FD`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

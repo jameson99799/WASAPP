@@ -1467,7 +1467,10 @@ function sniffContentType(bytes: ArrayBuffer | Buffer, current: string): string 
     if (head[0] === 0xff && head[1] === 0xd8) return 'image/jpeg';
     if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) return 'image/gif';
     if (head[0] === 0x42 && head[1] === 0x4d) return 'image/bmp';
-    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'video/webm';
+    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
+      // WebM carries both; an audio-only recording must not become a file card.
+      return /^audio\//i.test(current) ? current : 'video/webm';
+    }
     if (head.toString('ascii', 4, 8) === 'ftyp') {
       // .m4a and an MP4 video share the same container; keep an explicit audio
       // content type instead of turning a voice note into a video element.
@@ -2094,27 +2097,63 @@ export async function sendMediaMessage(
         ? 'audio'
         : 'document';
   const quotedWaId = String(file.replyToWaId ?? '').trim();
-  // A microphone recording from the browser is WebM/Opus (or MP4 on Safari);
-  // WhatsApp only renders a real voice-note bubble for Ogg/Opus. Use OpenWA's
-  // optional transcoder when the gateway offers it, otherwise send the plain
-  // audio file so it still plays.
+  // A microphone recording from the browser is WebM/Opus (or MP4 on Safari).
+  // Android WebView sometimes CLAIMS audio/ogg while handing us WebM bytes, so
+  // the browser's mimetype is never trusted: WhatsApp only renders a voice note
+  // for real Ogg/Opus, and a WebM payload labelled audio/ogg arrives as an
+  // unplayable/blank bubble on the other side. Sniff the bytes and always use
+  // the gateway transcoder for voice when it is available.
   let sendBuffer = file.buffer;
   let sendMime = file.mimetype;
   let sendName = file.filename;
-  if (kind === 'audio' && file.voice && !/^audio\/(ogg|opus)\b/i.test(file.mimetype) && account.provider === 'openwa') {
-    const pa = toProviderAccount(account);
-    const sessionId = String(pa.config.sessionId ?? '');
-    let converted: any = null;
-    if (sessionId && provider.convertVoice) {
-      converted = await provider.convertVoice(pa, file.buffer.toString('base64')).catch(() => null);
-    }
-    if (converted?.base64) {
-      const bytes = Buffer.from(converted.base64, 'base64');
-      if (bytes.length > 0) {
-        sendBuffer = bytes;
-        sendMime = converted.mimetype || 'audio/ogg; codecs=opus';
-        sendName = 'voice.ogg';
+  let voiceNote = false;
+  if (kind === 'audio' && file.voice) {
+    const sniffed = sniffContentType(file.buffer, file.mimetype);
+    const actualAudio = /^audio\//i.test(sniffed) || sniffed === 'video/webm' || sniffed === 'video/mp4';
+    if (account.provider === 'openwa' && provider.convertVoice) {
+      const pa = toProviderAccount(account);
+      const sessionId = String(pa.config.sessionId ?? '');
+      if (sessionId) {
+        const converted = await provider.convertVoice(pa, file.buffer.toString('base64')).catch(() => null);
+        const bytes = converted?.base64 ? Buffer.from(converted.base64, 'base64') : Buffer.alloc(0);
+        if (bytes.length > 0) {
+          sendBuffer = bytes;
+          sendMime = converted?.mimetype || 'audio/ogg; codecs=opus';
+          sendName = 'voice.ogg';
+          voiceNote = /^audio\/(ogg|opus)\b/i.test(sendMime);
+        }
       }
+    }
+    if (!voiceNote) {
+      // No converter (or it refused): send the real container as a plain audio
+      // file — deliverable and playable everywhere — and only claim a voice
+      // note when the bytes genuinely are Ogg.
+      const head = sendBuffer.subarray(0, 12);
+      const actual =
+        head.toString('ascii', 0, 4) === 'OggS'
+          ? 'audio/ogg'
+          : head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3
+            ? 'audio/webm'
+            : head.toString('ascii', 4, 8) === 'ftyp'
+              ? 'audio/mp4'
+              : sniffContentType(sendBuffer, file.mimetype);
+      const mime =
+        actual === 'video/webm' ? 'audio/webm'
+          : actual === 'video/mp4' ? 'audio/mp4'
+            : actual.startsWith('audio/') ? actual
+              : file.mimetype;
+      if (actualAudio || actual.startsWith('audio/')) sendMime = mime;
+      const ext =
+        /ogg|opus/i.test(sendMime) ? 'ogg'
+          : /webm/i.test(sendMime) ? 'webm'
+            : /mp4|m4a|aac/i.test(sendMime) ? 'm4a'
+              : /mpeg|mp3/i.test(sendMime) ? 'mp3'
+                : 'webm';
+      const originalName = String(file.filename ?? '').trim();
+      if (originalName && new RegExp('\\.' + ext + '$', 'i').test(originalName)) sendName = originalName;
+      else if (originalName) sendName = originalName.replace(/\.[A-Za-z0-9]{1,8}$/, '') + '.' + ext;
+      else sendName = 'voice-' + Date.now() + '.' + ext;
+      voiceNote = /^audio\/(ogg|opus)\b/i.test(sendMime);
     }
   }
   const sent = await provider.sendMedia(toProviderAccount(account), conv.wa_chat_id, {
@@ -2222,10 +2261,10 @@ export async function sendMediaMessage(
     message: messageDto(row),
   });
   broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
-  return messageDto(row);
+  return { ...messageDto(row), voiceNote };
 }
 
-/** Adds/removes a reaction on one message. */
+/** Adds/removes a reaction on one message */
 export async function reactToMessage(messageId: string, emoji: string) {
   const db = getDb();
   const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow | undefined;

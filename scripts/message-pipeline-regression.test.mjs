@@ -511,6 +511,53 @@ test('a browser voice recording is converted into an Ogg/Opus voice note', async
   assert.equal(sent.filename, 'voice.ogg');
 });
 
+test('a recording mislabelled audio/ogg is still converted from its real WebM bytes', async () => {
+  const f = fixture({});
+  const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(24)]);
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: webm,
+    mimetype: 'audio/ogg',
+    filename: 'voice-2026.ogg',
+    voice: true,
+  });
+  assert.equal(f.state.voiceConversions, 1, 'the bytes decided, not the claimed mimetype');
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.equal(sendCall.body.mimetype, 'audio/ogg; codecs=opus');
+  assert.equal(sendCall.body.ptt, true);
+  assert.equal(sent.filename, 'voice.ogg');
+  assert.equal(sent.voiceNote, true);
+});
+
+test('without conversion a mislabelled recording is sent as the real playable audio type', async () => {
+  const f = fixture({ voiceConvertDisabled: true });
+  const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(24)]);
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: webm,
+    mimetype: 'audio/ogg',
+    filename: 'voice-2026.ogg',
+    voice: true,
+  });
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.equal(sendCall.body.mimetype, 'audio/webm', 'the real container, not the claimed ogg');
+  assert.equal(sendCall.body.ptt, undefined, 'never send WebM as a voice-note bubble');
+  assert.equal(sent.filename, 'voice-2026.webm');
+  assert.equal(sent.voiceNote, false);
+});
+
+test('a real Ogg recording stays a voice note even without the converter', async () => {
+  const f = fixture({ voiceConvertDisabled: true });
+  const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(24)]);
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: ogg,
+    mimetype: 'audio/ogg',
+    filename: 'voice.ogg',
+    voice: true,
+  });
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.equal(sendCall.body.mimetype, 'audio/ogg');
+  assert.equal(sendCall.body.ptt, true);
+  assert.equal(sent.voiceNote, true);
+});
 test('with gateway conversion disabled the recording still sends as plain audio', async () => {
   const f = fixture({ voiceConvertDisabled: true });
   const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {

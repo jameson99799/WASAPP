@@ -258,6 +258,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   );
   const [error, setError] = useState<string>(failures.get(message.id) ?? '');
   const [loading, setLoading] = useState(false);
+  const [playFailed, setPlayFailed] = useState(false);
   // 播放中的音频/视频滚出可视区后自动暂停（也覆盖切换会话/向上翻历史）。
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -304,6 +305,10 @@ export function MediaInline({ message, auto, onOpen }: Props) {
 
   // Hold the blob URL for as long as this bubble renders it.
   useEffect(() => {
+    setPlayFailed(false);
+  }, [media?.url]);
+
+  useEffect(() => {
     const url = media?.url;
     if (!url) return;
     retainMediaUrl(url);
@@ -311,9 +316,14 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   }, [media?.url]);
 
   let body: ReactNode;
-  // OpenWA/Baileys sometimes labels documents as voice notes. When the actual
-  // bytes say otherwise, trust the bytes and fall back to the file card.
-  const audioMislabel = wantedAudio && media ? !/^audio\//i.test(media.type) : false;
+  // OpenWA/Baileys sometimes labels documents as voice notes. A recording can
+  // also arrive with a video/webm or application/octet-stream content type while
+  // being perfectly playable audio — those must keep the player, not a file
+  // card. Only a real document container is a mislabel.
+  const audioContainer = /^(audio\/|application\/ogg$|video\/webm$|video\/mp4$|video\/quicktime$)/i;
+  const audioMislabel =
+    wantedAudio && media ? !audioContainer.test(media.type) && media.type !== 'application/octet-stream' : false;
+  const audioBroken = Boolean(wantedAudio && media && (audioMislabel || playFailed));
   // Documents never fetch a blob here, but openMedia() does — its blob sits in
   // the shared cache keyed by message id. Rendering by "media is present"
   // turned every clicked document into an <audio> after revisiting the chat,
@@ -354,11 +364,23 @@ export function MediaInline({ message, auto, onOpen }: Props) {
       </button>
     );
   } else if (wantedAudio) {
-    body = media && !audioMislabel ? (
-      <audio ref={audioRef} className="media-audio" src={media.url} controls preload="metadata" />
-    ) : media && audioMislabel ? (
-      // The bytes are a document (gateway mislabel) — show the file card.
-      <FileCard message={message} error={error} onOpen={onOpen} />
+    body = media && !audioBroken ? (
+      <audio
+        ref={audioRef}
+        className="media-audio"
+        src={media.url}
+        controls
+        preload="metadata"
+        onError={() => setPlayFailed(true)}
+      />
+    ) : media && audioBroken ? (
+      // A real document mislabelled as voice, or bytes this browser cannot
+      // decode — offer the file card (open/save) instead of a dead player.
+      <FileCard
+        message={message}
+        error={audioMislabel ? error : '无法在浏览器播放，可点击保存后用其他应用打开'}
+        onOpen={onOpen}
+      />
     ) : loading ? (
       <div className="media-inline-loading"><span className="spinner small" /><span>{pending}</span></div>
     ) : auto && !visible ? (

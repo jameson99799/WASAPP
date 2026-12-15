@@ -415,7 +415,7 @@ async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
   muteChatA = false, archivedChatA = false, unreadChatA = 0, forceHidden = false, holdSettings = null, probeStatus,
-  holdMediaRead = null,
+  holdMediaRead = null, settings: settingsPatch = null,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
@@ -423,7 +423,7 @@ async function pageFor(t, {
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
     holdMediaRead,
-    accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: {}, holdSettings, probeStatus,
+    accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: settingsPatch ?? {}, holdSettings, probeStatus,
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
   page.setDefaultTimeout(7000);
@@ -775,6 +775,35 @@ test('on a narrow phone the mic/send button stays inside the screen', async (t) 
   });
   assert.ok(box.right <= box.width - 4, `button must stay inside the viewport (${JSON.stringify(box)})`);
   assert.ok(box.inputRight <= box.right, 'input and button do not overlap');
+});
+function buildWavBody() {
+  const samples = 800;
+  const data = Buffer.alloc(samples * 2);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(8000, 24);
+  header.writeUInt32LE(16000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
+test('an audio message served as octet-stream still shows the player, not a file card', async (t) => {
+  const page = await pageFor(t, { settings: { autoLoadAudio: true } });
+  scenario.mediaPayloads = { 'voice-octet': { bytes: buildWavBody(), type: 'application/octet-stream' } };
+  scenario.messages['chat-a'].push({ ...message('chat-a', '语音', 'voice-octet'), type: 'audio', filename: 'voice.ogg', mimetype: 'audio/ogg' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="voice-octet"] audio', { timeout: 10000 });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(await page.$('[data-mid="voice-octet"] .file-card'), null, 'not a file card');
 });
 test('the mic button records and sends a voice message', async (t) => {
   const page = await pageFor(t);
