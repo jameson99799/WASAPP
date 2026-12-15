@@ -926,3 +926,89 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 
 - 编译级：Java 编译 + Gradle 离线构建 + 全套回归（服务端/浏览器/HTTP 冒烟）+ APK 签名与包内网页哈希校验。
 - 真机清单：① App 活着收消息（页面隐藏）弹通知；② 划掉后台收消息 1~3 秒弹通知、点击直达；③ 手机重启后不打开 App 收消息仍弹；④ 通知正文为消息内容（非 "null"、非占位符堆栈）；⑤ 悬浮横幅在亮屏时弹出。
+
+
+---
+
+## 十三、语音消息（录音发送）：实现地图、注意事项与红线
+
+> 0.9.78 首次实现，0.9.80–0.9.85 连续修复 6 轮后于 2026-12-15 真机确认：手机 APK 与电脑浏览器均可录音发送，对方 WhatsApp / WhatsApp Web 可收到并正常播放。
+> 关联踩坑条目：113（首版与上滑/群组/文档一起）、114（麦克风权限 + 手机按钮溢出）、115（WebM 冒充 Ogg 变文件卡）、116（网关转码开关与 API）、117（PTT MIME 缺 codecs）、118（44.1 kHz 采集）、119/120（16 kHz + WhatsApp vendor、CSP 拦 WebAssembly、气泡多余文字）。
+>
+> **一句话结论：** WhatsApp 语音气泡（PTT）不是"任意 Ogg + ptt:true"就能播。最终可用的链路 = 浏览器/WebView 录音 → 服务端用本机 ffmpeg 统一转成 **Ogg/Opus、单声道、16 kHz 输入采样率、OpusTags vendor 为 `WhatsApp`** → 按 `audio/ogg; codecs=opus` + `ptt:true` 发到 OpenWA `send-audio` → 同时把原始字节缓存到本地（客服台自己的播放器直接读缓存）。
+
+### 13.1 实现地图（这个功能由哪些部分组成）
+
+**前端录音 UI（`web/src/components/Chat.tsx`）**
+- 输入框右侧按钮按 WhatsApp 规则切换：**有文字（或译文预览）时显示发送箭头，空输入时显示麦克风**（`.mic-btn`）。
+- 点麦克风：先做权限检查（见下）→ 录音中把输入区替换成录音条 `.recording-row`（红点闪烁 + `mm:ss` 计时 + 左侧取消 `.rec-cancel` + 右侧发送 `.rec-send`）。
+- 录音上限 5 分钟（300 秒自动停止发送）；短于 0.6 秒提示"录音太短"；切换会话/组件卸载时停止音轨并 `stop()` 编码器释放麦克风。
+- 发送：`FormData` POST 到现有 `/api/conversations/:id/media`，字段 `file`、`clientId`、`voice=1`，回复时带 `replyToWaId`；成功后刷新消息并滚到底部，提示「语音已发送」（若服务端回 `voiceNote:false` 则明确提示"已作为普通音频发送"）。
+
+**前端录音引擎（`web/src/voice.ts` + `opus-recorder@8.0.5`）**
+- 首选 `opus-recorder`（WebAssembly 编码器，worker 文件 `web/public/encoderWorker.min.js` → 打包后 `web/dist/encoderWorker.min.js`，运行时以 `/encoderWorker.min.js` 加载）：在设备本地直接产出 **Ogg/Opus**，不依赖网关 ffmpeg。
+  - 参数：`numberOfChannels: 1`、`encoderSampleRate: 48000`、`encoderFrameSize: 20`、`encoderApplication: 2048`（VOIP）、`streamPages: false`（停止时一次给完整 Blob）、`mediaTrackConstraints` 显式 `sampleRate: 48000, channelCount: 1` + 降噪/回声消除，失败降级为 `{audio:true}`。
+  - 启动用 `Promise.race([rec.start(), 4 秒超时])`：worker 起不来（老 WebView、CSP 禁止 wasm、缺少 worker 文件）时释放半启动的编码器并**降级到 `MediaRecorder`**，不会卡住没反应。
+- 降级 `MediaRecorder`：按 `pickVoiceMime()` 选容器（Chromium 一般 `audio/webm;codecs=opus`），上传时文件名扩展名按真实容器（`webm/m4a/ogg`）。
+- Android 权限：`web/src/voice.ts` 通过 `Capacitor.Plugins.KeepAlive.requestMicrophone()` 申请 `RECORD_AUDIO`（`KeepAlivePlugin.java` 的 `@Permission(RECORD_AUDIO)` + `requestMicrophone()`/`microphoneCallback()`）；**不要**在这里 `registerPlugin('KeepAlive')`，会覆盖 App.tsx 使用的原生桥与测试夹具，导致通知直达（见第十二节）失效。
+- 权限/错误诊断：`microphonePermissionState()` 用 `navigator.permissions.query({name:'microphone'})` 区分 `granted/prompt/denied`；`describeMicError()` 对「已禁止」「未弹提示（系统隐私开关）」「非 HTTPS」「无设备」「被占用」「参数不支持」给出可操作的中文提示。
+
+**服务端（`server/src/service.ts` 的 `sendMediaMessage` + `server/src/voice-normalize.ts`）**
+- 路由：`POST /api/conversations/:id/media` 接收 multipart 或 JSON，多传一个 `voice=1/true` 标记（`server/src/routes.ts`）。
+- `sendMediaMessage` 对 `kind==='audio' && file.voice`：
+  1. **本地规范化（首选）**：`normalizeVoiceForWhatsApp(buffer)` 用服务器本机 ffmpeg（顺序找 `FFMPEG_PATH` → `/usr/bin/ffmpeg` → `/usr/local/bin/ffmpeg` → PATH 里的 `ffmpeg`，30 秒超时）转码：
+     `-vn -map 0:a:0 -c:a libopus -b:a 24k -ar 16000 -ac 1 -application voip -f ogg`；
+     再用 `patchOggOpusForWhatsApp()` 在 Ogg 字节层改写：**OpusHead 输入采样率写 16000**、**OpusTags 页重写为 vendor=`WhatsApp`、comments=0**（重建 lacing/页码/CRC-32，其余音频页原样保留）。失败或没有 ffmpeg 返回 `null`。
+  2. **网关转码（其次）**：若本地失败且 `provider.convertVoice` 存在，调 OpenWA `POST /sessions/:id/media/convert/voice`（需要网关 `.env` 的 `MEDIA_CONVERSION_ENABLED=true` + ffmpeg；`GET /sessions/:id/media/convert` 返回 `{"available":true}` 才算可用）。
+  3. **回退**：以上都不行时按字节魔数（`OggS`/WebM `1A45DFA3`/MP4 `ftyp`）判断真实容器；只有真实 `OggS + OpusHead` 才允许 `ptt:true`，否则按真实容器作普通音频发送（`audio/webm`/`audio/mp4`，扩展名同步修正）。
+- 最终确定语音气泡时**强制 MIME 为 `audio/ogg; codecs=opus`**、文件名 `.ogg`，调用 `provider.sendMedia`（OpenWA `send-audio`，`ptt:true`；`server/src/providers/openwa.ts` 的 `sendMedia` 用显式 `media.ptt ?? (Ogg/Opus 自动判断)`）。
+- 落库：`messages.type='audio'`、`text='[语音]'`（占位符，前端不显示 caption）、`filename='voice.ogg'`、`mimetype='audio/ogg; codecs=opus'`；**转换后的字节**同时 `storeCachedMedia` 写入本地媒体缓存（之后查看/播放/保存都不再依赖网关）。
+- 返回值附带 `voiceNote` 布尔（是否真的以语音气泡发出），前端据此显示提示。
+
+**OpenWA 网关侧（外部依赖，不改源码）**
+- 发送接口：`POST /api/sessions/:sessionId/messages/send-audio`，扁平 body `{ chatId, base64, mimetype, filename, ptt: true }`；`ptt` 需 OpenWA **≥ v0.7.17**。
+- 网关会为 ptt 计算时长/波形（ffmpeg），并把消息存成 `type: "voice"`。
+- 官方转码接口：`GET /api/sessions/:id/media/convert` 查可用性、`POST /api/sessions/:id/media/convert/voice` 转码；由 `MEDIA_CONVERSION_ENABLED=true` 控制（默认关）。**注意官方转码是 48 kHz + vendor `Lavf…`，不符合 WhatsApp 的 16 kHz + `WhatsApp` 要求，所以只作为本地 ffmpeg 不可用时的兜底。**
+- 服务端部署在 Ubuntu 非 Docker 时：`wasapp-openwa.service`（`EnvironmentFile=/home/ubuntu/WASAPP/OpenWA/.env`），`apt-get install -y ffmpeg`，`.env` 追加 `MEDIA_CONVERSION_ENABLED=true` 与 `FFMPEG_PATH=/usr/bin/ffmpeg`，`systemctl restart wasapp-openwa`；用 `/proc/$(systemctl show -p MainPID --value wasapp-openwa)/environ` 确认变量真的进了进程。
+- CRM 服务端（`wasapp-api.service`）只需要系统里有 `ffmpeg`（`/usr/bin/ffmpeg` 或设置 `FFMPEG_PATH`）即可本地规范化，不依赖网关转码开关。
+
+**消息渲染（`web/src/components/MediaInline.tsx` + `MessageList.tsx`）**
+- 语音消息渲染 `<audio controls>`；`audioMislabel` 只把真正的文档容器当误标：`audio/*`、`application/ogg`、`video/webm`、`video/mp4`、`video/quicktime`、`application/octet-stream` 都保留播放器；只有 `<audio onError>` 真解码失败才回退文件卡并提示。
+- 占位符规则：`placeholderText` 认 `[xxx]` 形式，并且对音频类型的旧数据里裸的 `语音`/`语音消息` 也视为占位符——语音气泡下不会出现多余的"语音"文字。
+- 缓存内容类型 `sniffContentType` 对 WebM 音频保留 `audio/*`（旧代码一律返回 `video/webm`，会让语音变文件卡）。
+
+### 13.2 注意事项（以后改这块逐条核对）
+
+1. **不要相信 MIME/浏览器声明，必须看字节魔数**：Android WebView 的 `MediaRecorder` 会声称 `audio/ogg;codecs=opus` 实际产 WebM（条目 115）；浏览器麦克风默认 44.1 kHz 采集（条目 118）。判断 Ogg 要同时看 `OggS` 与 `OpusHead`；判断语音气泡要 `OggS + OpusHead`（必要时要求 `OpusHead` 字样）。
+2. **WhatsApp PTT 的完整硬性要求**（缺一项就可能"发送成功但对方收不到/播不了/显示下载箭头"）：
+   - `mimetype` 必须是 **`audio/ogg; codecs=opus`**（只写 `audio/ogg` 会被网关受理但客户端无法当语音处理，条目 117）；
+   - 容器内 **OpusHead 输入采样率 16 kHz、单声道**，**OpusTags vendor=`WhatsApp`**（48k 或 vendor `Lavf…`/`RecorderJS` 会被移动端/桌面端判损坏，条目 119）；
+   - 只有真实 Ogg/Opus 才能 `ptt:true`；WebM/MP4 绝不加 ptt（否则对方气泡空白/不可播放，条目 115）；
+   - 网关返回 201 只是"受理"，不代表送达（OpenWA 文档明确说明）。
+3. **改写 Ogg 页必须重算 CRC-32、页码、lacing**；只改 OpusHead 的 12–15 字节和 OpusTags 页，音频页原样复制；遇到非标准布局（OpusTags 页里还塞了音频包、包跨页）就放弃改写返回原文件，绝不允许产出坏流（`patchOggOpusForWhatsApp` 已这样处理）。
+4. **CSP 与 WebAssembly**：`opus-recorder` 编码器需要 wasm，服务端 CSP 的 `script-src` 必须含 `'wasm-unsafe-eval'`，否则 Chromium 拦掉编译、录音按钮没反应（手机 APK 加载本地资源不受 CSP 影响，条目 120）。同时前端对 `rec.start()` 必须有超时兜底并降级 MediaRecorder。
+5. **麦克风权限**：
+   - 服务端 `Permissions-Policy` 必须是 `microphone=(self)`（写成 `microphone=()` 时浏览器直接拒绝且不弹框，条目 114）；
+   - Android Manifest 必须同时有 `RECORD_AUDIO` 和 `MODIFY_AUDIO_SETTINGS`（Capacitor `BridgeWebChromeClient` 对 `AUDIO_CAPTURE` 两个都要，缺一个就 deny，条目 114）；
+   - 仅 HTTPS/localhost 可用 `getUserMedia`；不要用同名 `registerPlugin('KeepAlive')` 覆盖原生桥；
+   - `getUserMedia` 的采集约束（`sampleRate:48000, channelCount:1`）不被设备支持时要降级 `{audio:true}`，不能直接报错。
+6. **服务端转码后的字节要一路用到底**：发送、落库 `filename/mimetype`、`storeCachedMedia` 缓存、WebSocket/HTTP 返回都用转换后的 buffer（历史教训：归一化块曾用原始 `file.*` 把转换结果覆盖回 WebM，条目 115）。
+7. **语音没有 caption**：`messages.text` 存占位符 `[语音]`，否则气泡下会多一行文字（条目 120）；修改 `placeholderForType` 或 `placeholderText` 时保持语音类型不显示正文。
+8. **本地播放器兼容**：服务端媒体接口的 `Content-Type` 要保留 `audio/*` 语义；`sniffContentType` 对 WebM 不能无脑返回 `video/webm`；`MediaInline` 只在真正的文档容器或 `onError` 时才回退文件卡。
+9. **降级链顺序不能乱**：本机 ffmpeg 规范化（16k/WhatsApp vendor）→ 网关 `/media/convert/voice` → 真实 Ogg/Opus 原样 → 真实容器普通音频（`ptt:false`）。任何一层失败都必须有明确日志/提示，不能假装成功。
+10. **服务器依赖**：CRM 服务端所在机器需要 `ffmpeg`（`/usr/bin/ffmpeg` 或 `FFMPEG_PATH`）；OpenWA 是 systemd 源码部署时没有 Docker，改 `.env` 后必须 `systemctl restart wasapp-openwa`，并用 `/proc/<MainPID>/environ` 核实环境变量。
+
+### 13.3 红线（以后不能修改的地方）
+
+1. **绝不把 WebM/MP4 标成 `audio/ogg` 发 `ptt:true`**；绝不把 `audio/ogg` 当 PTT 的 MIME（必须带 `codecs=opus`）。
+2. **绝不跳过本地规范化直接发送浏览器原始录音**（除非本机 ffmpeg 与网关转码都不可用）。
+3. **不要在 CSP 里去掉 `'wasm-unsafe-eval'`**；不要在 `voice.ts` 里重复注册 KeepAlive 插件；不要删掉 Android `RECORD_AUDIO`/`MODIFY_AUDIO_SETTINGS`。
+4. **不要删除 `sendMediaMessage` 的 `storeCachedMedia(row.id, sendBuffer, sendMime)`**（否则自己发的语音打不开、对方是否可播无法自测）。
+5. **不要把语音消息的 `text` 写成非占位符正文**。
+6. **不要相信网关 201 / 客户端"已发送"**：要验证对方真实收到并播放，至少用一种真机 + 电脑端各测一次。
+
+### 13.4 验证方式
+
+- 自动化：服务端 `message-pipeline-regression.test.mjs` 覆盖：语音经网关转换/本机 Ogg 路径、伪造 MIME 的 WebM、无 OpusHead 的 Ogg 不发 ptt、Ogg 页重写（OpusHead 16000、OpusTags vendor WhatsApp、0 注释）；浏览器 `ui-regression.test.mjs` 覆盖：假麦克风录音上传 `.ogg`、生产 CSP（含 `'wasm-unsafe-eval'`）下录音仍走本机 Ogg、octet-stream 语音仍显示播放器、360px 窄屏按钮不溢出；冒烟断言 `Permissions-Policy: microphone=(self)` 与 CSP `wasm-unsafe-eval`。
+- 真机清单：① 手机 APK 录 2–3 秒发送，对方 WhatsApp 手机与 WhatsApp Web/桌面版都能看到时长并播放；② 电脑浏览器（Ctrl+F5 后）录一条，同上；③ 气泡只显示播放器、无"语音"文字；④ 带网络/网关抖动时失败有明确错误，不会静默；⑤ `journalctl -u wasapp-api` 无 ffmpeg/转码异常。
+
