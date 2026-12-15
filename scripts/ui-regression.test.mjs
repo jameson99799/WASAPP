@@ -176,6 +176,22 @@ const server = createServer(async (req, res) => {
         result = { code: 'GATEWAY_UNSUPPORTED', error: '当前 WhatsApp 连接不支持读取频道列表，请在手机 WhatsApp 查看频道。' };
       }
     }
+    else if (/^\/conversations\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
+      const id = endpoint.split('/')[2];
+      (state.conversationPatches ??= []).push({ id, input });
+      const baseConv = fixtureConversations(state).find((c) => c.id === id);
+      result = baseConv
+        ? { ...baseConv, draftLang: input.draftLang !== undefined ? (input.draftLang || null) : baseConv.draftLang,
+            contact: { ...baseConv.contact, ...(input.language ? { language: input.language } : {}) } }
+        : { ok: true };
+    }
+    else if (/^\/conversations\/[^/]+\/detect-language$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      (state.langDetectCalls ??= []).push({ id, force: Boolean(input?.force) });
+      const baseConv = fixtureConversations(state).find((c) => c.id === id);
+      const language = state.detectedLanguage || null;
+      result = { language, contact: baseConv ? { ...baseConv.contact, ...(language ? { language } : {}) } : null };
+    }
     else if (/^\/conversations\/[^/]+$/.test(endpoint) && req.method === 'DELETE') {
       state.deleteRequests.push({ id: endpoint.split('/')[2], localOnly: url.searchParams.get('localOnly') });
       if (state.failDelete) { status = 502; result = { error: 'Fixture delete failed' }; }
@@ -823,6 +839,21 @@ test('voice recording still starts under the production CSP (wasm-unsafe-eval)',
   assert.ok(scenario.lastMediaUpload, 'an upload was sent under CSP');
   assert.match(scenario.lastMediaUpload.raw, /name="file"; filename="voice-\d+\.ogg"/, 'the on-device Ogg encoder ran under CSP');
   assert.ok(!errors.some((line) => /wasm|WebAssembly|Content Security Policy/i.test(line)), JSON.stringify(errors));
+});
+test('choosing 跟随对方 detects the customer language and translates into it', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['contact', 'en', 'zh', 'pt'] } });
+  scenario.detectedLanguage = 'pt';
+  await openChat(page, 'A');
+  await page.select('.lang-select', 'contact');
+  await page.waitForFunction(() => (window.__toasts || []).length >= 0);
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('跟随对方'));
+  assert.deepEqual(scenario.langDetectCalls, [{ id: 'chat-a', force: true }]);
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /葡萄牙语/);
+  await page.type('.composer-input textarea', '你好，请问什么时候发货？');
+  const translation = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/translate' && req.method() === 'POST');
+  await page.click('.composer-input .btn-translate, .composer-input .icon-btn.accent');
+  const request = await translation;
+  assert.equal(JSON.parse(request.postData() || '{}').target, 'pt', 'the draft translates into the detected customer language');
 });
 test('the mic button records and sends a voice message', async (t) => {
   const page = await pageFor(t);

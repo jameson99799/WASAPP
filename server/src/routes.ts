@@ -18,6 +18,7 @@ import {
   healStaleAccountStatuses,
   forceKillAccount,
   invalidateGroupDetails,
+  detectContactLanguage,
   createAccount,
   createConversationForContact,
   createGroupConversation,
@@ -1040,6 +1041,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  /** Infers the contact's language from their past messages ("跟随对方"). */
+  app.post('/api/conversations/:id/detect-language', async (req, reply) => {
+    const { id } = req.params as any;
+    const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any;
+    if (!conv) return reply.code(404).send({ error: '会话不存在' });
+    if (!scopedConversation(reply, { account_id: conv.account_id }, staffAccountId(req))) return reply;
+    try {
+      if (conv.is_group) return { language: null, contact: null, group: true };
+      const language = await detectContactLanguage(conv.contact_id, { force: Boolean((req.body as any)?.force) });
+      const dto = conversationDto(id);
+      return { language: language ?? null, contact: dto?.contact ?? null };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
   app.patch('/api/conversations/:id', async (req, reply) => {
     const { id } = req.params as any;
     const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(id) as any;
@@ -1068,9 +1085,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (body.draftLang === null || typeof body.draftLang === 'string') {
       getDb().prepare('UPDATE conversations SET draft_lang = ? WHERE id = ?').run(body.draftLang || null, id);
+      if (body.draftLang === 'contact' && !conv.is_group) {
+        void detectContactLanguage(conv.contact_id).catch(() => {});
+      }
     }
     if (typeof body.language === 'string' && body.language) {
-      getDb().prepare('UPDATE contacts SET language = ? WHERE id = ?').run(body.language, conv.contact_id);
+      // An explicit choice in 编辑联系人资料 is authoritative: auto-detection
+      // must never overwrite it afterwards.
+      getDb().prepare("UPDATE contacts SET language = ?, language_source = 'manual' WHERE id = ?").run(body.language, conv.contact_id);
     }
     if (typeof body.name === 'string' && body.name.trim()) {
       // A name typed by the operator is a saved contact: without this flag the
@@ -2346,7 +2368,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const impl = await providerFor(toProviderAccount(account));
       const event = impl.parseWebhook(toProviderAccount(account), req.body);
       if (!event) return { ok: true, ignored: true };
-      const message = ingest(accountId, event);
+      // detectLanguage: live deliveries feed the contact's language inference
+      // ("跟随对方"); history/backfill ingest keeps the default to stay quiet.
+      const message = ingest(accountId, event, { detectLanguage: true });
       // Receiving a delivery proves the gateway session is alive: reconcile a
       // stale "offline" chip in the background (throttled per account).
       healStaleAccountStatuses([{ id: accountId, provider: String(account.provider) }]);
@@ -3507,7 +3531,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.85',
+    version: '0.9.86',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

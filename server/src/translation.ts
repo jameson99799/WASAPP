@@ -402,6 +402,97 @@ function runTranslationJob(
   return job.promise;
 }
 
+/**
+ * Script-only language guess for messages written in a distinctive writing
+ * system. Returns null for Latin-script text (English/Portuguese/Spanish/…),
+ * which needs the AI detector below.
+ */
+export function detectLanguageByScript(input: string): string | null {
+  const text = String(input ?? '');
+  if (!text) return null;
+  const count = (re: RegExp) => (text.match(re) ?? []).length;
+  const letters = count(/\p{L}/gu);
+  if (letters === 0) return null;
+  const han = count(/[\u3400-\u4dbf\u4e00-\u9fff]/g);
+  const kana = count(/[\u3040-\u30ff]/g);
+  const hangul = count(/[\uac00-\ud7af\u1100-\u11ff]/g);
+  const arabic = count(/[\u0600-\u06ff\u0750-\u077f]/g);
+  const cyrillic = count(/[\u0400-\u04ff]/g);
+  const devanagari = count(/[\u0900-\u097f]/g);
+  const thai = count(/[\u0e00-\u0e7f]/g);
+  const hebrew = count(/[\u0590-\u05ff]/g);
+  const greek = count(/[\u0370-\u03ff]/g);
+  if (kana >= 2) return 'ja';
+  if (hangul >= 2 && hangul >= letters * 0.4) return 'ko';
+  if (han >= 2 && han >= letters * 0.4 && kana === 0) return 'zh';
+  if (arabic >= 3 && arabic >= letters * 0.4) return 'ar';
+  if (cyrillic >= 3 && cyrillic >= letters * 0.4) return 'ru';
+  if (devanagari >= 3 && devanagari >= letters * 0.4) return 'hi';
+  if (thai >= 3 && thai >= letters * 0.4) return 'th';
+  if (hebrew >= 3 && hebrew >= letters * 0.4) return 'he';
+  if (greek >= 3 && greek >= letters * 0.4) return 'el';
+  return null;
+}
+
+const LANGUAGE_ALIASES: Record<string, string> = {
+  eng: 'en', por: 'pt', spa: 'es', fra: 'fr', fre: 'fr', deu: 'de', ger: 'de',
+  ita: 'it', nld: 'nl', dut: 'nl', pol: 'pl', tur: 'tr', vie: 'vi', ind: 'id',
+  in: 'id', msa: 'ms', may: 'ms', fil: 'fil', tl: 'fil', ara: 'ar', rus: 'ru',
+  zho: 'zh', chi: 'zh', cmn: 'zh', jpn: 'ja', kor: 'ko', hin: 'hi', tha: 'th',
+  urd: 'ur', fas: 'fa', per: 'fa', heb: 'he', iw: 'he', ell: 'el', gre: 'el',
+};
+
+export function normalizeLanguageCode(raw: string): string | null {
+  const value = String(raw ?? '').trim().toLowerCase().replace(/_/g, '-');
+  const match = /^([a-z]{2,3})(?:-[a-z0-9]{2,8})?$/.exec(value);
+  if (!match) return null;
+  const code = LANGUAGE_ALIASES[match[1]] ?? match[1];
+  return /^[a-z]{2,3}$/.test(code) ? code : null;
+}
+
+/**
+ * Ask the configured AI model which language a (Latin-script) message is in.
+ * Best effort: returns null when no AI config exists or the answer is unusable.
+ */
+export async function detectLanguageByAi(text: string, configId?: string): Promise<string | null> {
+  const sample = String(text ?? '').trim().slice(0, 600);
+  if (!sample) return null;
+  const cfg = pickConfig(configId);
+  if (!cfg || !cfg.url || !cfg.model) return null;
+  try {
+    const res = await withAiSlot(
+      () =>
+        fetch(chatUrl(cfg.url), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
+          body: JSON.stringify({
+            model: cfg.model,
+            temperature: 0,
+            max_tokens: 16,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You identify the language of the user message. Reply with ONLY the ISO 639-1 code of the main language (two lowercase letters, e.g. en, pt, es, fr, id, tr, vi, ar, zh). If the message is too short or unclear, reply unknown.',
+              },
+              { role: 'user', content: sample },
+            ],
+          }),
+          signal: AbortSignal.timeout(20_000),
+        }),
+      { priority: 'background' },
+    );
+    if (!res.ok) return null;
+    const json: any = await res.json();
+    const content = String(json?.choices?.[0]?.message?.content ?? json?.output_text ?? '');
+    const cleaned = content.replace(/[`'"\.\s]/g, '').toLowerCase();
+    if (!/^[a-z]{2,3}$/.test(cleaned)) return null;
+    return normalizeLanguageCode(cleaned);
+  } catch {
+    return null;
+  }
+}
+
 export async function translateText(input: {
   text: string;
   target: string;

@@ -137,6 +137,33 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   );
   const [memberView, setMemberView] = useState<GroupParticipant | null>(null);
   const [memberQuery, setMemberQuery] = useState('');
+
+  useEffect(() => {
+    // Older contacts all start as 'en'. When the operator opens a chat set to
+    // "跟随对方" (or auto) for such a contact, ask the server once to infer the
+    // language from the customer's past messages. The server caches the result
+    // for 24h and never touches manually chosen languages.
+    if (conversation.isGroup) return;
+    const configured = conversation.draftLang || '';
+    if (configured !== 'contact' && configured !== 'auto') return;
+    if (conversation.contact.language && conversation.contact.language !== 'en') return;
+    let cancelled = false;
+    void post<{ language?: string | null; contact?: any }>(`/conversations/${conversation.id}/detect-language`, {})
+      .then((detected) => {
+        if (!cancelled && detected?.contact && detected?.language && detected.language !== conversation.contact.language) {
+          void onConversationUpdated({ ...conversation, contact: detected.contact });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // Only when the chat is opened: switching the dropdown to 跟随对方 is
+    // handled by changeDraftLang (which also asks for a forced re-check).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversation.id]);
+
+
   const [memberSearchOpen, setMemberSearchOpen] = useState(false);
   const [groupAddOpen, setGroupAddOpen] = useState(false);
   const [receiptView, setReceiptView] = useState<{ status: string; receipts: any } | null>(null);
@@ -1102,6 +1129,36 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     });
   }
 
+  /**
+   * Switches the draft translation language. Choosing "跟随对方" asks the
+   * server to infer the customer's language from what they actually wrote
+   * (script detection, plus the AI model for Latin-script languages) —
+   * contacts used to keep the default 'en' forever, so follow-contact always
+   * translated into English.
+   */
+  async function changeDraftLang(value: string) {
+    try {
+      const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
+      await onConversationUpdated(updated);
+      if (value === 'contact' && !conversation.isGroup) {
+        const detected = await post<{ language?: string | null; contact?: any }>(
+          `/conversations/${conversation.id}/detect-language`,
+          { force: true },
+        ).catch(() => null);
+        if (detected?.contact) {
+          await onConversationUpdated({ ...updated, contact: detected.contact });
+        }
+        if (detected?.language) {
+          onToast('ok', `已设为跟随对方（${langZh(detected.language)}）`);
+        } else {
+          onToast('err', '未能识别对方的语言，请先在联系人资料里手动选择对方语言');
+        }
+      }
+    } catch (err: any) {
+      onToast('err', err.message);
+    }
+  }
+
   function draftTarget(): string {
     const configured = conversation.draftLang || '';
     if (configured === 'contact') return conversation.contact.language || 'en';
@@ -1126,7 +1183,24 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const setPreviewSafe = (value: string) => {
       if (stillHere()) setPreview(value);
     };
-    const target = draftTarget();
+    let target = draftTarget();
+    // "跟随对方": confirm the contact's language before translating when the
+    // stored value may still be the legacy default 'en'.
+    if ((conversation.draftLang || '') === 'contact' && !conversation.isGroup && (!conversation.contact.language || conversation.contact.language === 'en')) {
+      try {
+        const detected = await post<{ language?: string | null; contact?: any }>(
+          `/conversations/${conversation.id}/detect-language`,
+          {},
+        );
+        if (detected?.contact) {
+          await onConversationUpdated({ ...conversation, contact: detected.contact });
+        }
+        if (detected?.language) target = detected.language;
+      } catch {
+        /* keep the stored/default target */
+      }
+      if (!stillHere()) return;
+    }
     const fallback = async () => {
       const result = await post<{ text: string }>('/translate', {
         text,
@@ -2247,15 +2321,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             title="草稿翻译语言（右上角下拉可切换）"
             aria-label="草稿翻译语言"
             value={currentDraft}
-            onChange={async (e) => {
-              const value = e.target.value;
-              try {
-                const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
-                await onConversationUpdated(updated);
-              } catch (err: any) {
-                onToast('err', err.message);
-              }
-            }}
+            onChange={(e) => void changeDraftLang(e.target.value)}
           >
             <option value="">自动</option>
             {draftChoices.map((code) => (
@@ -2536,15 +2602,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               title="翻译草稿的目标语言"
               aria-label="草稿翻译语言"
               value={conversation.draftLang ?? ''}
-              onChange={async (e) => {
-                const value = e.target.value;
-                try {
-                  const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
-                  await onConversationUpdated(updated);
-                } catch (err: any) {
-                  onToast('err', err.message);
-                }
-              }}
+              onChange={(e) => void changeDraftLang(e.target.value)}
             >
               <option value="">自动</option>
               {draftChoices.map((code) => (

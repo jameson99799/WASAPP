@@ -278,6 +278,17 @@ function migrate(db: DatabaseSync): void {
   add('contacts', 'about', 'TEXT');
   add('contacts', 'is_my_contact', 'INTEGER NOT NULL DEFAULT 0');
   add('contacts', 'lid', 'TEXT');
+  // v0.9.86: contact language auto-detection. 'auto' rows follow the language
+  // the customer writes in; editing the contact language marks it 'manual'.
+  add('contacts', 'language_source', "TEXT NOT NULL DEFAULT 'auto'");
+  add('contacts', 'language_checked_at', 'INTEGER');
+  try {
+    // Contacts that already had a non-default language before this column
+    // existed were set by hand; never overwrite those automatically.
+    db.exec("UPDATE contacts SET language_source = 'manual' WHERE language IS NOT NULL AND language != '' AND language != 'en'");
+  } catch {
+    /* migration is best effort */
+  }
   add('messages', 'sender_phone', 'TEXT');
   add('messages', 'mentions_json', 'TEXT');
   add('messages', 'pinned', 'INTEGER NOT NULL DEFAULT 0');

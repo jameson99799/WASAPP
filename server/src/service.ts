@@ -1,6 +1,6 @@
 import { getDb, hasFts, uid } from './db.js';
 import { providerFor, type ProviderAccount } from './providers/index.js';
-import { transcribeAudio, translateText, type AiPriority } from './translation.js';
+import { detectLanguageByAi, detectLanguageByScript, normalizeLanguageCode, transcribeAudio, translateText, type AiPriority } from './translation.js';
 import { broadcast, setConversationAccountResolver } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSender, lookupStoredSenders } from './openwa-media.js';
@@ -1211,10 +1211,96 @@ function normalizedEventType(event: IncomingEvent): string {
   return type;
 }
 
+/** Per-contact AI detection dedupe: one in-flight request per contact. */
+const languageDetectInFlight = new Map<string, Promise<string | null>>();
+const LANGUAGE_RECHECK_MS = 24 * 60 * 60_000;
+
+/**
+ * Infers a 1:1 contact's language from what they actually write and stores it
+ * on contacts.language (when language_source is 'auto'). Script-based detection
+ * is free; Latin-script languages ask the AI model, at most once per contact
+ * per 24 h unless forced (operator picked "跟随对方").
+ */
+export async function detectContactLanguage(
+  contactId: string,
+  opts: { text?: string; force?: boolean } = {},
+): Promise<string | null> {
+  const db = getDb();
+  const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactId) as unknown as ContactRow | undefined;
+  if (!contact) return null;
+  const current = String(contact.language ?? '').trim().toLowerCase();
+  if (contact.language_source === 'manual') return current || null;
+
+  let sample = String(opts.text ?? '').trim();
+  if (!sample) {
+    const conv = db
+      .prepare('SELECT id FROM conversations WHERE contact_id = ? AND is_group = 0 ORDER BY last_message_at DESC LIMIT 1')
+      .get(contactId) as { id?: string } | undefined;
+    if (conv?.id) {
+      const rows = db
+        .prepare(
+          "SELECT text FROM messages WHERE conversation_id = ? AND direction = 'in' AND type = 'text' AND text IS NOT NULL AND text NOT LIKE '[%]' ORDER BY created_at DESC LIMIT 12",
+        )
+        .all(conv.id) as { text: string }[];
+      sample = rows
+        .map((r) => String(r.text ?? '').trim())
+        .filter(Boolean)
+        .reverse()
+        .join('\n')
+        .trim();
+    }
+  }
+  if (!sample) return current || null;
+
+  const now = Date.now();
+  const checkedAt = Number(contact.language_checked_at ?? 0);
+  let detected: string | null = detectLanguageByScript(sample);
+  if (!detected) {
+    const letters = (sample.match(/\p{L}/gu) ?? []).length;
+    if (letters < 6) return current || null;
+    if (!opts.force && checkedAt && now - checkedAt < LANGUAGE_RECHECK_MS) return current || null;
+    const inflightKey = contactId;
+    let job = languageDetectInFlight.get(inflightKey);
+    if (!job) {
+      job = detectLanguageByAi(sample).finally(() => languageDetectInFlight.delete(inflightKey));
+      languageDetectInFlight.set(inflightKey, job);
+    }
+    detected = await job;
+    try {
+      db.prepare('UPDATE contacts SET language_checked_at = ? WHERE id = ?').run(now, contactId);
+    } catch {
+      /* best effort */
+    }
+  } else {
+    try {
+      db.prepare('UPDATE contacts SET language_checked_at = ? WHERE id = ?').run(now, contactId);
+    } catch {
+      /* best effort */
+    }
+  }
+  const code = detected ? normalizeLanguageCode(detected) : null;
+  if (!code) return current || null;
+  const fresh = db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactId) as unknown as ContactRow | undefined;
+  if (!fresh || fresh.language_source === 'manual') return String(fresh?.language ?? code);
+  if (fresh.language !== code) {
+    db.prepare("UPDATE contacts SET language = ?, language_source = 'auto' WHERE id = ?").run(code, contactId);
+    const convs = db.prepare('SELECT id FROM conversations WHERE contact_id = ?').all(contactId) as { id: string }[];
+    for (const c of convs) {
+      try {
+        const snap = conversationDto(c.id);
+        if (snap) broadcast({ type: 'conversation.updated', conversation: snap });
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+  return code;
+}
+
 export function ingest(
   accountId: string,
   event: IncomingEvent,
-  opts: { silent?: boolean; translate?: boolean; history?: boolean } = {},
+  opts: { silent?: boolean; translate?: boolean; history?: boolean; detectLanguage?: boolean } = {},
 ) {
   const db = getDb();
   // An archived (backed-up) account has no live device: webhooks that still
@@ -1333,6 +1419,12 @@ export function ingest(
   }
 
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as MessageRow;
+
+  // Live 1:1 inbound text: infer the customer's language so "跟随对方" in the
+  // composer translates into what they actually speak (not the default 'en').
+  if (opts.detectLanguage && direction === 'in' && !opts.silent && !opts.history && !conv.is_group && eventType === 'text' && event.text && !/^\[/.test(event.text)) {
+    void detectContactLanguage(conv.contact_id, { text: event.text }).catch(() => {});
+  }
 
   // The gateway inlines inbound media into the webhook (up to its inline cap).
   // Caching those bytes now makes the first view instant; larger or omitted

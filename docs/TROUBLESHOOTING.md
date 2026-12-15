@@ -799,6 +799,17 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **气泡下方「语音」文字**：0.9.78–0.9.84 发送语音时把 `messages.text` 写成裸 `语音`，前端 `placeholderText` 只认 `[xxx]` 形式，于是把它当 caption 渲染在播放器下面。现在发送时改存 `placeholderForType(kind)`（`[语音]`），前端对音频类型里旧的裸 `语音`/`语音消息` 也按占位符隐藏。
     红线：**CSP 限制 WebAssembly 时必须显式加 `'wasm-unsafe-eval'`，并给异步启动加超时兜底**；**语音没有 caption，text 必须存占位符格式**。
     验证：服务端 **248/248**，浏览器 **107/107**（新增：生产 CSP 下录音仍成功并输出 `.ogg`），冒烟通过。 APK 0.9.85 / code 134；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`6644C203515D175D9AB1DDBC7769B579E3BAFC206C52873ECEFC900A9346555F`。
+121. **输入框翻译选「跟随对方」仍然翻成英语（没有抓到对方语言）**（0.9.86）：
+    ① **根因**：`contacts.language` 在创建时写死默认 `'en'`，整个系统没有任何地方从客户消息里识别并更新它；`Chat.tsx` 的 `draftTarget()` 直接取 `conversation.contact.language || 'en'`，所以「跟随对方」永远等于英语（普通自动模式里中文草稿也受影响）。
+    ② **修复**：
+       - 数据库：`contacts` 新增 `language_source`（默认 `auto`；迁移时把已有非 `en` 的语言标记 `manual`，避免覆盖人工设置）与 `language_checked_at`（AI 识别节流用，24 小时）。
+       - `server/src/translation.ts`：新增 `detectLanguageByScript()`（按文字脚本判断 ja/ko/zh/ar/ru/hi/th/he/el，拉丁字母返回 null）、`normalizeLanguageCode()`（ISO 639-1 别名归一）、`detectLanguageByAi()`（用已配置的翻译 AI 发极短识别提示，只回两字母代码，走后台 AI 并发槽）。
+       - `server/src/service.ts`：`detectContactLanguage(contactId, { text, force })`：优先用传入的新消息，否则取最近 12 条客户入站文本；脚本可判定的立即写回；拉丁语言在 24 小时内至多问一次 AI（`force` 除外）；只更新 `language_source='auto'` 的联系人，更新后广播 `conversation.updated`。webhook 实时入站（`ingest(..., { detectLanguage: true })`，仅在一对一且非 silent/history 的 text 消息）自动触发。
+       - `server/src/routes.ts`：新增 `POST /api/conversations/:id/detect-language`（`{force}` 可选）；`PATCH /conversations/:id` 改语言时标记 `manual`，切到 `draftLang='contact'` 时触发一次非强制识别。
+       - `web/src/components/Chat.tsx`：两个草稿语言下拉统一走 `changeDraftLang()`——选「跟随对方」后调用 detect-language（force=true），更新当前会话联系人语言并 toast「已设为跟随对方（葡萄牙语）」；打开已设为 follow-contact/auto 且语言仍为 `en` 的旧会话时自动补识别一次；`doTranslate()` 在 `contact` 且语言为 `en` 时也先确认再翻译。
+    ③ **限制/注意**：AI 识别依赖已配置的翻译 AI；未配置时只能识别非拉丁脚本。群聊不推断语言（维持原行为）。手动在联系人资料选择语言后永久生效，自动识别不会覆盖。
+    红线：**联系人语言不能当作静态字段**——「跟随对方」必须基于真实消息内容推断并缓存；**自动推断必须与人工设置分开**（`language_source`）；**AI 推断必须有时间节流**，不能每条消息都多打一次模型。
+    验证：服务端 **221/221**（新增 4 项：阿拉伯文脚本直接识别不调 AI、拉丁文由 AI 识别并 24h 缓存、手动语言不被覆盖、实时入站消息自动更新语言），浏览器 **108/108**（新增：选「跟随对方」触发检测、提示葡萄牙语、随后翻译请求的 target=pt），翻译性能回归 31/31，冒烟通过。 APK 0.9.86 / code 135；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`4CFB5DBA3F801C54612183FDD8777585BE90609BC664E91B7121813091ED466E`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

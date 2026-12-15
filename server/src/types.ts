@@ -24,6 +24,8 @@ export interface ContactRow {
   about: string | null;
   is_my_contact: number;
   lid: string | null;
+  language_source?: string | null;
+  language_checked_at?: number | null;
 }
 
 export interface ConversationRow {

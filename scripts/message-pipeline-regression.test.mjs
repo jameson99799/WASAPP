@@ -25,6 +25,7 @@ const deferred = () => { let resolve; const promise = new Promise((r) => { resol
 let base;
 let serial = 0;
 let aiCalls = [];
+let detectCalls = 0;
 let asrCalls = 0;
 const sessions = new Map();
 const groups = [];
@@ -38,7 +39,15 @@ const gateway = createServer(async (req, res) => {
   }
   if (url.pathname.endsWith('/chat/completions')) {
     let text = ''; for await (const chunk of req) text += chunk;
-    aiCalls.push(JSON.parse(text));
+    const body = JSON.parse(text);
+    // Language identification (contact language auto-detection) vs translation.
+    if (/identify the language/i.test(String(body?.messages?.[0]?.content ?? ''))) {
+      detectCalls += 1;
+      const detected = process.env.TEST_DETECTED_LANGUAGE || 'pt';
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: detected } }] }));
+      return;
+    }
+    aiCalls.push(body);
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: `译文 ${aiCalls.length}` } }] }));
     return;
   }
@@ -633,6 +642,51 @@ test('Ogg/Opus voice notes are rewritten to 16 kHz with WhatsApp vendor tags', (
   const vendorLength = output.readUInt32LE(second + 8);
   assert.equal(output.toString('ascii', second + 12, second + 12 + vendorLength), 'WhatsApp');
   assert.equal(output.readUInt32LE(second + 12 + vendorLength), 0, 'no comments');
+});
+test('contact language is detected from scripts without asking the AI', async () => {
+  const f = fixture();
+  const before = detectCalls;
+  const code = await service.detectContactLanguage(f.conv.contact_id, { text: 'مرحبا، هل يمكنك مساعدتي في الطلب؟' });
+  assert.equal(code, 'ar');
+  assert.equal(detectCalls, before, 'Arabic script needs no AI call');
+  const contact = getDb().prepare('SELECT language, language_source FROM contacts WHERE id = ?').get(f.conv.contact_id);
+  assert.equal(contact.language, 'ar');
+  assert.equal(contact.language_source, 'auto');
+});
+
+test('a Latin-script customer is identified by the AI and cached for 24h', async () => {
+  delete process.env.TEST_DETECTED_LANGUAGE;
+  const f = fixture();
+  const before = detectCalls;
+  const code = await service.detectContactLanguage(f.conv.contact_id, { text: 'Olá, preciso de ajuda com o meu pedido' });
+  assert.equal(code, 'pt');
+  assert.equal(detectCalls, before + 1);
+  assert.equal(getDb().prepare('SELECT language FROM contacts WHERE id = ?').get(f.conv.contact_id).language, 'pt');
+  // A second message within 24h reuses the stored result instead of calling the AI again.
+  await service.detectContactLanguage(f.conv.contact_id, { text: 'Obrigado, aguardo a resposta' });
+  assert.equal(detectCalls, before + 1);
+});
+
+test('a manually chosen contact language is never overwritten by detection', async () => {
+  const f = fixture();
+  getDb().prepare("UPDATE contacts SET language = 'es', language_source = 'manual' WHERE id = ?").run(f.conv.contact_id);
+  const code = await service.detectContactLanguage(f.conv.contact_id, { force: true, text: 'Olá, tudo bem? Preciso de ajuda' });
+  assert.equal(code, 'es');
+  assert.equal(getDb().prepare('SELECT language FROM contacts WHERE id = ?').get(f.conv.contact_id).language, 'es');
+});
+
+test('a live inbound message updates the contact language automatically', async () => {
+  const f = fixture({});
+  const before = detectCalls;
+  service.ingest(f.account.id, { waChatId: f.jid, waMessageId: 'lang-live-1', text: 'Olá, bom dia! Gostaria de saber o prazo de entrega', type: 'text', timestamp: 1700000100000 }, { detectLanguage: true });
+  let language = '';
+  for (let i = 0; i < 100; i += 1) {
+    language = getDb().prepare('SELECT language FROM contacts WHERE id = ?').get(f.conv.contact_id).language;
+    if (language === 'pt') break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(language, 'pt');
+  assert.ok(detectCalls > before);
 });
 test('the gateway audit fixes send the documented field names', async () => {
   const { sanitizeName } = await import('../server/dist/providers/openwa.js');
