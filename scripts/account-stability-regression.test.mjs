@@ -31,6 +31,7 @@ await app.ready();
 let base;
 let adminToken;
 const sessions = new Map();
+const gatewayState = { deliveryFailures: [] };
 const gateway = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const parts = url.pathname.split('/').map(decodeURIComponent);
@@ -38,8 +39,25 @@ const gateway = createServer(async (req, res) => {
   for await (const chunk of req) raw += chunk;
   const sessionId = parts[3] ?? '';
   const action = parts[4] ?? '';
+  const sub = parts[5] ?? '';
   const state = sessions.get(sessionId);
   res.setHeader('content-type', 'application/json');
+  if (parts[2] === 'sessions' && !sessionId && req.method === 'GET') {
+    res.end(JSON.stringify([...sessions.entries()].map(([id, st]) => ({
+      id, name: st.name ?? id, status: st.status, phone: st.phone ?? null, engineLoaded: true,
+    }))));
+    return;
+  }
+  if (parts[2] === 'webhooks' && parts[3] === 'delivery-failures') {
+    if (req.method === 'GET') {
+      res.end(JSON.stringify(gatewayState.deliveryFailures));
+      return;
+    }
+    if (req.method === 'POST') {
+      res.end(JSON.stringify({ redriven: 1, delivered: 1, enqueued: 0, failed: 0, skipped: 0, remaining: 0 }));
+      return;
+    }
+  }
   if (parts[2] === 'sessions' && req.method === 'POST' && !action) {
     res.end(JSON.stringify({ id: 'created-session' }));
     return;
@@ -50,6 +68,20 @@ const gateway = createServer(async (req, res) => {
     return;
   }
   state.hits.push({ method: req.method, action });
+  if (req.method === 'DELETE' && !action) {
+    sessions.delete(sessionId);
+    res.end('{}');
+    return;
+  }
+  if (req.method === 'POST' && action === 'stop') {
+    state.status = 'disconnected';
+    res.end(JSON.stringify({ id: sessionId, status: 'disconnected' }));
+    return;
+  }
+  if (action === 'media' && sub === 'convert') {
+    res.end(JSON.stringify({ available: true }));
+    return;
+  }
   if (req.method === 'GET' && !action) {
     if (state.failStatus) {
       res.statusCode = 503;
@@ -77,8 +109,17 @@ const gateway = createServer(async (req, res) => {
     return;
   }
   if (action === 'webhooks') {
-    if (req.method === 'GET') {
-      res.end(JSON.stringify([]));
+    if (req.method === 'GET' && !sub) {
+      res.end(JSON.stringify(state.webhooks ?? []));
+      return;
+    }
+    if (req.method === 'POST' && sub && parts[6] === 'test') {
+      res.end(JSON.stringify({ success: true, statusCode: 200 }));
+      return;
+    }
+    if (req.method === 'DELETE' && sub) {
+      state.webhooks = (state.webhooks ?? []).filter((h) => h.id !== sub);
+      res.end('{}');
       return;
     }
     res.end(JSON.stringify({ id: 'hook-1', url: '', events: [] }));
@@ -550,4 +591,80 @@ test('1:1 reactions from the customer and our own account coexist', async () => 
   assert.equal(map[customerId], '👍');
   assert.equal(map.me, '🔥');
   assert.equal(row.reaction, '👍🔥');
+});
+
+test('diagnostics lists gateway sessions, webhooks and the transcoder state', async () => {
+  const account = openwaAccount('ops-diag', 'sess-ops');
+  sessions.get('sess-ops').webhooks = [{ id: 'hook-1', url: 'http://127.0.0.1:1/hook', events: ['message.received'] }];
+  sessions.set('sess-orphan', { status: 'disconnected', hits: [], name: 'leftover' });
+  const response = await app.inject({
+    method: 'GET',
+    url: `/api/accounts/${account.id}/diagnostics`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(response.statusCode, 200);
+  const body = JSON.parse(response.body);
+  assert.ok(body.gatewaySessions.some((item) => item.id === 'sess-ops' && item.current === true));
+  assert.ok(body.gatewaySessions.some((item) => item.id === 'sess-orphan' && item.current === false));
+  assert.equal(body.mediaConversion.available, true);
+  assert.equal(body.webhooks[0].id, 'hook-1');
+});
+
+test('orphan gateway sessions can be deleted, the account session cannot', async () => {
+  const account = openwaAccount('ops-cleanup', 'sess-live');
+  sessions.set('sess-gone', { status: 'disconnected', hits: [] });
+  let response = await app.inject({
+    method: 'DELETE',
+    url: `/api/accounts/${account.id}/gateway-sessions/sess-live`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.ok(response.statusCode >= 400, 'the live session is refused');
+  assert.match(JSON.parse(response.body).error, /不能删除当前账号正在使用的会话/);
+  assert.ok(sessions.has('sess-live'));
+  response = await app.inject({
+    method: 'DELETE',
+    url: `/api/accounts/${account.id}/gateway-sessions/sess-gone`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(sessions.has('sess-gone'), false);
+});
+
+test('stopping a session keeps the pairing and marks the account offline', async () => {
+  const account = openwaAccount('ops-stop', 'sess-stop');
+  service.updateAccountConfig(account.id, {}, 'ready', Date.now());
+  const response = await app.inject({
+    method: 'POST',
+    url: `/api/accounts/${account.id}/stop`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(sessions.get('sess-stop').status, 'disconnected');
+  assert.equal(service.listAccounts().find((a) => a.id === account.id).status, 'disconnected');
+  // Still paired on the gateway: no QR scan needed to start it again.
+  assert.ok(sessions.has('sess-stop'));
+});
+
+test('webhook test/delete and dead-letter redrive reach the gateway', async () => {
+  const account = openwaAccount('ops-hooks', 'sess-hooks');
+  const state = sessions.get('sess-hooks');
+  state.webhooks = [{ id: 'hook-9', url: 'http://127.0.0.1:1/hook', events: ['message.received'] }];
+  gatewayState.deliveryFailures = [{
+    id: 'fail-9', webhookId: 'hook-9', sessionId: 'sess-hooks', event: 'message.received',
+    attempts: 3, lastStatusCode: 502, lastError: 'HTTP 502', replayable: true,
+    createdAt: '2026-12-15T00:00:00.000Z',
+  }];
+  const authed = { authorization: `Bearer ${adminToken}` };
+  let response = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/webhooks/hook-9/test`, headers: authed });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(JSON.parse(response.body), { success: true, statusCode: 200 });
+  response = await app.inject({ method: 'GET', url: `/api/accounts/${account.id}/webhook-failures`, headers: authed });
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.body)[0].event, 'message.received');
+  response = await app.inject({ method: 'POST', url: `/api/accounts/${account.id}/webhook-failures/redrive`, headers: authed });
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.body).delivered, 1);
+  response = await app.inject({ method: 'DELETE', url: `/api/accounts/${account.id}/webhooks/hook-9`, headers: authed });
+  assert.equal(response.statusCode, 200);
+  assert.equal(state.webhooks.length, 0);
 });

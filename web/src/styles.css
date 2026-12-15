@@ -2917,3 +2917,51 @@ select.input-inline { display: block; }
   .composer-input textarea { padding: 7px 3px; flex: 1 1 40px; }
   .send-btn { width: 40px; height: 40px; }
 }
+
+/* 连接诊断：网关会话 / Webhook / 死信 */
+.diag-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wa-border);
+}
+.diag-title {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+  flex-wrap: wrap;
+}
+.diag-row-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.diag-row-main code,
+.diag-url {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diag-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.diag-failures {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.badge-soft.ok {
+  background: var(--wa-green-soft);
+  color: var(--wa-green-dark);
+}

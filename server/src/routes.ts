@@ -63,6 +63,12 @@ import {
   votePoll,
   archiveAccount,
   restoreAccount,
+  deleteGatewaySessionForAccount,
+  stopAccountSession,
+  testAccountWebhook,
+  deleteAccountWebhook,
+  listAccountWebhookFailures,
+  redriveAccountWebhookFailures,
   listArchivedAccounts,
   purgeArchivedAccount,
   deleteConversationChat,
@@ -566,6 +572,67 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (own !== undefined && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       return await accountDiagnostics((req.params as any).id);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/stop', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own !== undefined && own !== String((req.params as any).id)) return denyStaff(reply);
+    try {
+      return await stopAccountSession(String((req.params as any).id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/accounts/:id/gateway-sessions/:sessionId', async (req, reply) => {
+    // Orphan cleanup can touch other accounts' sessions on the same gateway.
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      return await deleteGatewaySessionForAccount(
+        String((req.params as any).id),
+        String((req.params as any).sessionId),
+      );
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/webhooks/:hookId/test', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own !== undefined && own !== String((req.params as any).id)) return denyStaff(reply);
+    try {
+      return await testAccountWebhook(String((req.params as any).id), String((req.params as any).hookId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.delete('/api/accounts/:id/webhooks/:hookId', async (req, reply) => {
+    // Removing the CRM's own webhook stops message delivery for the account.
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      return await deleteAccountWebhook(String((req.params as any).id), String((req.params as any).hookId));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.get('/api/accounts/:id/webhook-failures', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      return await listAccountWebhookFailures(String((req.params as any).id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  app.post('/api/accounts/:id/webhook-failures/redrive', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      return await redriveAccountWebhookFailures(String((req.params as any).id));
     } catch (e) {
       return fail(reply, e);
     }
@@ -3574,7 +3641,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.88',
+    version: '0.9.89',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

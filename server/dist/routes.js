@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
-import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, getStatusDetail, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, getStatusDetail, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
@@ -415,6 +415,70 @@ export async function registerRoutes(app) {
             return denyStaff(reply);
         try {
             return await accountDiagnostics(req.params.id);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/stop', async (req, reply) => {
+        const own = staffAccountId(req);
+        if (own !== undefined && own !== String(req.params.id))
+            return denyStaff(reply);
+        try {
+            return await stopAccountSession(String(req.params.id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/accounts/:id/gateway-sessions/:sessionId', async (req, reply) => {
+        // Orphan cleanup can touch other accounts' sessions on the same gateway.
+        if (isStaff(req))
+            return denyStaff(reply);
+        try {
+            return await deleteGatewaySessionForAccount(String(req.params.id), String(req.params.sessionId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/webhooks/:hookId/test', async (req, reply) => {
+        const own = staffAccountId(req);
+        if (own !== undefined && own !== String(req.params.id))
+            return denyStaff(reply);
+        try {
+            return await testAccountWebhook(String(req.params.id), String(req.params.hookId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.delete('/api/accounts/:id/webhooks/:hookId', async (req, reply) => {
+        // Removing the CRM's own webhook stops message delivery for the account.
+        if (isStaff(req))
+            return denyStaff(reply);
+        try {
+            return await deleteAccountWebhook(String(req.params.id), String(req.params.hookId));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.get('/api/accounts/:id/webhook-failures', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        try {
+            return await listAccountWebhookFailures(String(req.params.id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/accounts/:id/webhook-failures/redrive', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        try {
+            return await redriveAccountWebhookFailures(String(req.params.id));
         }
         catch (e) {
             return fail(reply, e);
@@ -3554,7 +3618,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.88',
+        version: '0.9.89',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

@@ -206,6 +206,21 @@ export function purgeArchivedAccount(id) {
             }
         }
     }
+    // An archived account was logged out already; its gateway session is dead
+    // weight. Best effort so a gateway outage never blocks the local purge.
+    if (row.provider === 'openwa') {
+        try {
+            const gatewaySessionId = String(JSON.parse(row.config_json || '{}').sessionId ?? '');
+            if (gatewaySessionId) {
+                void import('./providers/openwa.js')
+                    .then(({ deleteGatewaySession }) => deleteGatewaySession(toProviderAccount(row), gatewaySessionId))
+                    .catch(() => { });
+            }
+        }
+        catch {
+            /* best effort */
+        }
+    }
     return { conversations: conversations.length, messages: messageIds.length };
 }
 /**
@@ -657,7 +672,7 @@ export async function accountDiagnostics(id) {
         now: Date.now(),
     };
     if (row.provider === 'openwa' && sessionId) {
-        const { inspectSession, listSessionWebhooks } = await import('./providers/openwa.js');
+        const { inspectSession, listSessionWebhooks, listGatewaySessions, getMediaConversionStatus } = await import('./providers/openwa.js');
         const live = await inspectSession(pa, sessionId);
         result.gateway = {
             reachable: live.ok,
@@ -673,6 +688,7 @@ export async function accountDiagnostics(id) {
         try {
             const hooks = await listSessionWebhooks(pa, sessionId);
             result.webhooks = hooks.map((hook) => ({
+                id: hook.id,
                 url: hook.url,
                 eventCount: hook.events.length,
                 events: hook.events,
@@ -683,8 +699,90 @@ export async function accountDiagnostics(id) {
         catch (e) {
             result.webhooksError = e?.message ?? String(e);
         }
+        // Every session on the gateway: archived accounts are only logged out, so
+        // leftovers pile up and nobody notices without this list.
+        try {
+            const sessions = await listGatewaySessions(pa);
+            result.gatewaySessions = sessions.map((item) => ({ ...item, current: item.id === sessionId }));
+        }
+        catch (e) {
+            result.gatewaySessionsError = e?.message ?? String(e);
+        }
+        // The transcoder is optional; the CRM now normalises voice locally, but a
+        // pre-check tells the operator whether the gateway fallback can work.
+        try {
+            result.mediaConversion = await getMediaConversionStatus(pa, sessionId);
+        }
+        catch (e) {
+            result.mediaConversionError = e?.message ?? String(e);
+        }
     }
     return result;
+}
+/** Resolves an OpenWA account that has a gateway session. */
+async function openwaGatewayContext(id) {
+    const row = accountRow(id);
+    if (!row)
+        throw new Error('账号不存在');
+    if (row.provider !== 'openwa')
+        throw new Error('只有 OpenWA 账号支持网关操作');
+    const pa = toProviderAccount(row);
+    const sessionId = String(pa.config.sessionId ?? '');
+    if (!sessionId)
+        throw new Error('账号还没有会话（先点「连接」）');
+    return { row, pa, sessionId };
+}
+/**
+ * Deletes a leftover gateway session. The account's own session is refused:
+ * it is still in use, and removing it under a live account would leave the
+ * stored sessionId pointing at nothing.
+ */
+export async function deleteGatewaySessionForAccount(id, targetSessionId) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    if (!targetSessionId)
+        throw new Error('缺少会话 ID');
+    if (targetSessionId === sessionId)
+        throw new Error('不能删除当前账号正在使用的会话');
+    const { deleteGatewaySession } = await import('./providers/openwa.js');
+    await deleteGatewaySession(pa, targetSessionId);
+    return { ok: true, deleted: targetSessionId };
+}
+/** Stops the engine while keeping the pairing (reconnect needs no QR scan). */
+export async function stopAccountSession(id) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    const { stopGatewaySession } = await import('./providers/openwa.js');
+    await stopGatewaySession(pa, sessionId);
+    updateAccountConfig(id, {}, 'disconnected', Date.now());
+    return { ok: true, status: 'disconnected' };
+}
+/** Sends a synthetic event to one of the session's webhooks. */
+export async function testAccountWebhook(id, webhookId) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    if (!webhookId)
+        throw new Error('缺少 Webhook ID');
+    const { testSessionWebhook } = await import('./providers/openwa.js');
+    return testSessionWebhook(pa, sessionId, webhookId);
+}
+/** Removes one webhook registration (the CRM stops receiving if it was ours). */
+export async function deleteAccountWebhook(id, webhookId) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    if (!webhookId)
+        throw new Error('缺少 Webhook ID');
+    const { deleteSessionWebhook } = await import('./providers/openwa.js');
+    await deleteSessionWebhook(pa, sessionId, webhookId);
+    return { ok: true, deleted: webhookId };
+}
+/** Dead-letter deliveries for this account's gateway session. */
+export async function listAccountWebhookFailures(id) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    const { listWebhookDeliveryFailures } = await import('./providers/openwa.js');
+    return listWebhookDeliveryFailures(pa, sessionId);
+}
+/** Replays retained dead-letter deliveries; the gateway's retention setting decides what is kept. */
+export async function redriveAccountWebhookFailures(id) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    const { redriveWebhookDeliveryFailures } = await import('./providers/openwa.js');
+    return redriveWebhookDeliveryFailures(pa, sessionId);
 }
 export function ensureConversation(accountId, waChatId, contactName, isGroup = false) {
     const db = getDb();

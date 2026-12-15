@@ -383,6 +383,115 @@ export async function listSessionWebhooks(account: ProviderAccount, sessionId: s
   }));
 }
 
+/** Every session stored on the gateway, for orphan detection in diagnostics. */
+export async function listGatewaySessions(account: ProviderAccount): Promise<
+  Array<{ id: string; name: string; status: string; phone: string | null; engineLoaded: boolean | null; lastActive: string | null }>
+> {
+  const data = await apiGet(account, '/sessions', 20_000, 1, 'fast');
+  const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
+  return list
+    .map((s) => ({
+      id: String(s?.id ?? ''),
+      name: String(s?.name ?? ''),
+      status: String(s?.status ?? ''),
+      phone: s?.phone ? String(s.phone) : null,
+      engineLoaded: typeof s?.engineLoaded === 'boolean' ? s.engineLoaded : null,
+      lastActive: s?.lastActive ? String(s.lastActive) : null,
+    }))
+    .filter((s) => s.id);
+}
+
+/** Deletes one session (and its stored messages) from the gateway. */
+export async function deleteGatewaySession(account: ProviderAccount, sessionId: string): Promise<void> {
+  if (!sessionId) throw new Error('缺少会话 ID');
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+    headers: headers(account),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(`删除网关会话失败（${res.status}）：${JSON.stringify(data).slice(0, 160)}`);
+}
+
+/**
+ * Stops the engine but keeps the WhatsApp pairing: a later start reconnects
+ * without a new QR scan, unlike logout which unlinks the device.
+ */
+export async function stopGatewaySession(account: ProviderAccount, sessionId: string): Promise<void> {
+  const res = await fetch(`${base(account)}/sessions/${encodeURIComponent(sessionId)}/stop`, {
+    method: 'POST',
+    headers: headers(account),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(`暂停会话失败（${res.status}）：${JSON.stringify(data).slice(0, 160)}`);
+}
+
+/** Sends a synthetic test payload to one registered webhook. */
+export async function testSessionWebhook(
+  account: ProviderAccount,
+  sessionId: string,
+  webhookId: string,
+): Promise<{ success: boolean; statusCode?: number }> {
+  const res = await fetch(
+    `${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks/${encodeURIComponent(webhookId)}/test`,
+    { method: 'POST', headers: headers(account), signal: AbortSignal.timeout(30_000) },
+  );
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(`测试 Webhook 失败（${res.status}）：${JSON.stringify(data).slice(0, 160)}`);
+  return {
+    success: Boolean(data?.success),
+    ...(Number.isFinite(Number(data?.statusCode)) ? { statusCode: Number(data.statusCode) } : {}),
+  };
+}
+
+/** Removes one webhook registration from a session. */
+export async function deleteSessionWebhook(
+  account: ProviderAccount,
+  sessionId: string,
+  webhookId: string,
+): Promise<void> {
+  const res = await fetch(
+    `${base(account)}/sessions/${encodeURIComponent(sessionId)}/webhooks/${encodeURIComponent(webhookId)}`,
+    { method: 'DELETE', headers: headers(account), signal: AbortSignal.timeout(20_000) },
+  );
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(`删除 Webhook 失败（${res.status}）：${JSON.stringify(data).slice(0, 160)}`);
+}
+
+/** Whether the gateway transcoder is switched on AND ffmpeg is runnable. */
+export async function getMediaConversionStatus(
+  account: ProviderAccount,
+  sessionId: string,
+): Promise<{ available: boolean }> {
+  const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/media/convert`, 15_000, 1, 'fast');
+  return { available: Boolean(data?.available) };
+}
+
+/** Dead-letter webhook deliveries (needs an ADMIN gateway key). */
+export async function listWebhookDeliveryFailures(account: ProviderAccount, sessionId?: string): Promise<any[]> {
+  const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const data = await apiGet(account, `/webhooks/delivery-failures${qs}`, 20_000, 1, 'fast');
+  const list: any[] = Array.isArray(data) ? data : Array.isArray(data?.failures) ? data.failures : [];
+  return list.slice(0, 100).map((f) => ({
+    id: String(f?.id ?? ''),
+    webhookId: String(f?.webhookId ?? ''),
+    sessionId: String(f?.sessionId ?? ''),
+    event: String(f?.event ?? ''),
+    url: String(f?.url ?? ''),
+    attempts: Number(f?.attempts ?? 0) || 0,
+    lastStatusCode: f?.lastStatusCode ?? null,
+    lastError: String(f?.lastError ?? ''),
+    createdAt: f?.createdAt ?? null,
+    replayable: Boolean(f?.replayable),
+  }));
+}
+
+/** Replays retained dead-letter deliveries in one bounded batch. */
+export async function redriveWebhookDeliveryFailures(account: ProviderAccount, sessionId?: string): Promise<any> {
+  return postJson(account, '/webhooks/delivery-failures/redrive', sessionId ? { sessionId } : {}, 60_000);
+}
+
 function isOnline(status: string): boolean {
   // Exact match only: `qr_ready` contains "ready" but means the opposite (the
   // session is waiting for a scan). A substring test here made connect()

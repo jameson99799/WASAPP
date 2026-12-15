@@ -827,6 +827,19 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ② **数据覆盖**：`messages` 只有一个 `reaction TEXT` 列，`message.reaction` webhook 直接 `UPDATE messages SET reaction = ?`；群里第 2 个人回应就把第 1 个人的覆盖掉（单聊里己方和对方同时回应也一样）。**修复**：新增 `reactions_json`（`{ senderId: emoji }`），`service.ts` 提供 `parseReactionsJson()`/`reactionSummary()`（`reaction` 列写去重后的 emoji 汇总，兼容旧读取方），`messageDto` 输出 `reactions: [{senderId, emoji}]`（旧数据回退到 `reaction`）。webhook 同时支持 OpenWA 的两种载荷：带 `reactions` 全量快照（整表替换）或 `senderId + reaction` 单个变更（只改该发送者这一项，`reaction:''` 即移除）；群聊按 `senderId` 做 key，单聊里与联系人 `wa_id/lid` 不匹配的 senderId 视为己方账号归到 `me`（`reactToMessage` 本地回应也写 `me`），不会出现重复条目。前端 `MessageList` 按 emoji 聚合：相同表情显示数量（👍2），不同表情并排成多个 chip。
     红线：**悬浮在气泡外的装饰元素必须让所在行预留空间，并加 z-index**；**表情回应是多人多值数据，不能用单个字段覆盖**；**兼容旧 `reaction` 列的读出方**。
     验证：服务端 **223/223**（新增 2 项：群聊 webhook 两位成员分别回应后 `reactions_json` 两项共存、移除一位不影响另一位、快照整表替换；单聊客户与己方账号回应共存且己方归 `me`），浏览器 **111/111**（新增：三人回应渲染为 `👍2` + `❤️` 两个 chip，带回应行有 ≥14px 底部留白，下一条气泡顶部不低于徽章底部），翻译性能 31/31，冒烟通过。 APK 0.9.88 / code 137；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`0C4BA98317502D42A0FAE9FF228BF3D0F464A2619BD10BCC4FF594D22740B88A`。
+125. **网关诊断看不到残留会话、Webhook 无法测试/清理、死信无法重投、转码是否可用只能靠试**（0.9.89）：
+    ① **背景**：OpenWA REST 规范共 209 个端点，客服台此前接入 125 个。逐项比对后，真正影响日常运维的缺口是：归档账号只 `logout` 不删除网关会话（`GET /sessions` / `DELETE /sessions/:id` 未接入），网关上 disconnected 旧会话越积越多；Webhook 只能注册/修改，不能测试或删除；投递失败（死信）没有查看和重投入口；网关转码是否可用只能发一条语音试。
+    ② **新增**（`server/src/providers/openwa.ts`、`service.ts`、`routes.ts`；UI 在 `web/src/components/Settings.tsx` 的连接诊断面板）：
+       - **网关会话**（`GET /api/accounts/:id/diagnostics` 内嵌 `GET /sessions`）：列出全部会话并标记「当前」。非当前会话可删除（`DELETE /api/accounts/:id/gateway-sessions/:sessionId` → 网关 `DELETE /sessions/:id`）；后端拒绝删除当前会话。
+       - **暂停会话**（`POST /api/accounts/:id/stop` → 网关 `POST /sessions/:id/stop`）：停止引擎但**保留配对**，账号状态置 `disconnected`；之后点「连接」即可恢复，不需要重新扫码（与 `logout` 解绑设备不同）。
+       - **Webhook 测试/删除**：`POST /api/accounts/:id/webhooks/:hookId/test` → 网关 `POST /sessions/:id/webhooks/:id/test`（返回 `{success,statusCode}`）；`DELETE /api/accounts/:id/webhooks/:hookId` → 网关 `DELETE /sessions/:id/webhooks/:id`。删除本客服台注册的 hook 会停止收消息，UI 有明确二次确认。
+       - **死信查看/重投**：`GET /api/accounts/:id/webhook-failures` → 网关 `GET /webhooks/delivery-failures?sessionId=…`；`POST /api/accounts/:id/webhook-failures/redrive` → 网关 `POST /webhooks/delivery-failures/redrive`。需要网关 **ADMIN** 密钥（普通密钥 403），且只有 `WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS > 0`（默认 0 不保留内容）时 `replayable` 才为真。
+       - **转码可用性**：诊断里调用 `GET /sessions/:id/media/convert` 显示 `available`（语音发送已由本机规范化，不依赖它）。
+       - **永久删除归档备份**（`purgeArchivedAccount`）：本地数据清理后 best-effort 删除该账号的网关会话；归档本身仍保留会话（可恢复）。
+    ③ **权限**：删除网关会话/删除 Webhook/读取与重投死信仅管理员；员工可查看诊断、测试 Webhook、暂停自己的会话（与 force-kill 同级）。
+    ④ **未接入的其余接口**：插件/MCP/集成入口/ingress、网关自身 auth 与 API Key、infra/health/metrics/stats/settings/audit、会话 config/proxy、官方模板 CRUD、网关自动回复规则、live history（仅 whatsapp-web.js，Baileys 501）等，全部记录在 `docs/OPENWA-API-GAPS.md`，并逐项标注是否值得接入。
+    红线：**删除网关资源必须有确认，并保护当前账号正在使用的会话**；**诊断只读，修复动作必须是单独按钮**；**API Key 永远不回显**。
+    验证：服务端 **227/227**（新增 4 项：诊断列出会话/Webhook/转码、孤儿会话可删而当前会话被拒、stop 保留配对并置离线、Webhook 测试/删除与死信重投），翻译性能 31/31，浏览器 **112/112**（新增：诊断面板删除孤儿会话、测试 Webhook、加载并重投死信、暂停会话），冒烟通过。 APK 0.9.89 / code 138；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`1779A805D5B59F2147902F85E290EF478FD4E1D6D841292202765D6283E0459F`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

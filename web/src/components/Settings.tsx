@@ -906,9 +906,23 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   const [staffBindName, setStaffBindName] = useState('');
   const [staffBindBusy, setStaffBindBusy] = useState(false);
   const [qr, setQr] = useState<{ account: Account; qrCode?: string; status: string } | null>(null);
-  /** Read-only diagnostics sheet: database status vs the live gateway. */
-  const [diag, setDiag] = useState<{ name: string; lines: [string, string][] } | null>(null);
+  /** Diagnostics sheet: database status vs the live gateway + gateway maintenance. */
+  const [diag, setDiag] = useState<{
+    accountId: string;
+    name: string;
+    lines: [string, string][];
+    gatewaySessions: any[];
+    gatewaySessionsError: string;
+    webhooks: any[];
+    webhooksError: string;
+    mediaConversion: { available: boolean } | null;
+    mediaConversionError: string;
+  } | null>(null);
   const [diagBusy, setDiagBusy] = useState(false);
+  const [diagAction, setDiagAction] = useState('');
+  const [diagFailures, setDiagFailures] = useState<{ loaded: boolean; loading: boolean; error: string; rows: any[]; redrive: any }>(
+    { loaded: false, loading: false, error: '', rows: [], redrive: null },
+  );
 
   async function diagnose(acc: Account) {
     if (diagBusy) return;
@@ -917,6 +931,7 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
       const d = await get<any>(`/accounts/${acc.id}/diagnostics`);
       const gw = d.gateway;
       const hooks: any[] = Array.isArray(d.webhooks) ? d.webhooks : [];
+      const sessions: any[] = Array.isArray(d.gatewaySessions) ? d.gatewaySessions : [];
       const lines: [string, string][] = [
         ['数据库状态', `${statusLabel(d.account.status)}（${d.account.status}）`],
         ['网关实时状态', gw ? (gw.reachable ? String(gw.liveStatus ?? '（会话存在，无状态字段）') : `不可达：${gw.error || gw.httpStatus}`) : '尚未创建会话'],
@@ -933,14 +948,131 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
         ['消息事件', hooks.some((h) => h.messages) ? '已订阅' : '未订阅'],
         ['状态事件', hooks.some((h) => h.status) ? '已订阅' : '未订阅'],
         ['状态观测时间', d.statusObservedAt ? new Date(d.statusObservedAt).toLocaleString() : '—'],
+        ['网关会话', sessions.length
+          ? `${sessions.length} 个（${sessions.filter((x) => !x.current).length} 个非当前）`
+          : (d.gatewaySessionsError || '—')],
+        ['网关转码', d.mediaConversion
+          ? (d.mediaConversion.available ? '可用' : '未开启或 ffmpeg 不可用')
+          : (d.mediaConversionError || '未知')],
       ];
-      setDiag({ name: d.account.name, lines });
+      setDiag({
+        accountId: acc.id,
+        name: d.account.name,
+        lines,
+        gatewaySessions: sessions,
+        gatewaySessionsError: d.gatewaySessionsError ?? '',
+        webhooks: hooks,
+        webhooksError: d.webhooksError ?? '',
+        mediaConversion: d.mediaConversion ?? null,
+        mediaConversionError: d.mediaConversionError ?? '',
+      });
+      setDiagFailures({ loaded: false, loading: false, error: '', rows: [], redrive: null });
     } catch (e: any) {
       onToast('err', e.message ?? '诊断失败');
     } finally {
       setDiagBusy(false);
     }
   }
+  /** Re-reads diagnostics for the account the sheet is showing. */
+  async function refreshDiag() {
+    const acc = diag ? accounts.find((a) => a.id === diag.accountId) : null;
+    if (acc) await diagnose(acc);
+  }
+
+  async function diagRemoveSession(session: any) {
+    if (!diag || diagAction) return;
+    if (!window.confirm(`删除网关会话「${session.name || session.id}」？\n\n只会删除网关上这个旧会话及其数据；当前账号正在使用的会话不能删除。`)) return;
+    setDiagAction(`session:${session.id}`);
+    try {
+      await del(`/accounts/${diag.accountId}/gateway-sessions/${encodeURIComponent(session.id)}`);
+      onToast('ok', '已删除网关会话');
+      await refreshDiag();
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    } finally {
+      setDiagAction('');
+    }
+  }
+
+  async function diagStopSession() {
+    if (!diag || diagAction) return;
+    if (!window.confirm('暂停这条会话？\n\n会断开 WhatsApp 连接，但保留配对：之后点「连接」即可恢复，不需要重新扫码。')) return;
+    setDiagAction('stop');
+    try {
+      await post(`/accounts/${diag.accountId}/stop`);
+      onToast('ok', '会话已暂停，配对保留；点「连接」可恢复');
+      await onRefresh();
+      await refreshDiag();
+    } catch (e: any) {
+      onToast('err', e.message ?? '暂停失败');
+    } finally {
+      setDiagAction('');
+    }
+  }
+
+  async function diagTestWebhook(hook: any) {
+    if (!diag || diagAction) return;
+    setDiagAction(`test:${hook.id}`);
+    try {
+      const r = await post<{ success: boolean; statusCode?: number }>(
+        `/accounts/${diag.accountId}/webhooks/${encodeURIComponent(hook.id)}/test`,
+      );
+      onToast(
+        r.success ? 'ok' : 'err',
+        r.success ? `测试事件已送达（HTTP ${r.statusCode ?? 200}）` : `测试失败（HTTP ${r.statusCode ?? '无响应'}）`,
+      );
+    } catch (e: any) {
+      onToast('err', e.message ?? '测试失败');
+    } finally {
+      setDiagAction('');
+    }
+  }
+
+  async function diagDeleteWebhook(hook: any) {
+    if (!diag || diagAction) return;
+    if (
+      !window.confirm(
+        `删除 Webhook「${hook.url}」？\n\n如果这是本客服台注册的地址，删除后将收不到新消息，除非重新点「连接」重新注册。`,
+      )
+    ) return;
+    setDiagAction(`hook:${hook.id}`);
+    try {
+      await del(`/accounts/${diag.accountId}/webhooks/${encodeURIComponent(hook.id)}`);
+      onToast('ok', '已删除 Webhook');
+      await refreshDiag();
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除失败');
+    } finally {
+      setDiagAction('');
+    }
+  }
+
+  async function diagLoadFailures() {
+    if (!diag) return;
+    setDiagFailures((prev) => ({ ...prev, loading: true, error: '' }));
+    try {
+      const rows = await get<any[]>(`/accounts/${diag.accountId}/webhook-failures`);
+      setDiagFailures({ loaded: true, loading: false, error: '', rows: Array.isArray(rows) ? rows : [], redrive: null });
+    } catch (e: any) {
+      setDiagFailures({ loaded: true, loading: false, error: e.message ?? '读取失败', rows: [], redrive: null });
+    }
+  }
+
+  async function diagRedrive() {
+    if (!diag || diagAction) return;
+    setDiagAction('redrive');
+    try {
+      const r = await post<any>(`/accounts/${diag.accountId}/webhook-failures/redrive`);
+      const rows = await get<any[]>(`/accounts/${diag.accountId}/webhook-failures`).catch(() => null);
+      setDiagFailures((prev) => ({ ...prev, redrive: r, rows: rows ?? prev.rows }));
+      onToast('ok', `重投：成功 ${r?.delivered ?? 0}，失败 ${r?.failed ?? 0}，剩余 ${r?.remaining ?? 0}`);
+    } catch (e: any) {
+      onToast('err', e.message ?? '重投失败');
+    } finally {
+      setDiagAction('');
+    }
+  }
+
   const [pairPhone, setPairPhone] = useState('');
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [pairBusy, setPairBusy] = useState(false);
@@ -2383,15 +2515,155 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
       {/* 扫码 */}
       <Sheet open={diag !== null} title={`连接诊断 · ${diag?.name ?? ''}`} onClose={() => setDiag(null)}>
         {diag && (
-          <div className="diag-box">
-            {diag.lines.map(([label, value]) => (
-              <p className="kv" key={label}><span>{label}</span><code>{value}</code></p>
-            ))}
-            <p className="field-hint">
-              数据库状态是 CRM 记录的值；网关实时状态是 OpenWA 现在真实回报的值。两者不一致时点「刷新状态」；
-              如果网关状态正常但收不到消息，通常是 Webhook 未注册（重新点一次「连接」即可重新注册，不会重启已连接的会话）。
-            </p>
-          </div>
+          <>
+            <div className="diag-box">
+              {diag.lines.map(([label, value]) => (
+                <p className="kv" key={label}><span>{label}</span><code>{value}</code></p>
+              ))}
+              <p className="field-hint">
+                数据库状态是 CRM 记录的值；网关实时状态是 OpenWA 现在真实回报的值。两者不一致时点「刷新状态」；
+                如果网关状态正常但收不到消息，通常是 Webhook 未注册（重新点一次「连接」即可重新注册，不会重启已连接的会话）。
+              </p>
+            </div>
+
+            <div className="diag-section">
+              <div className="diag-title">网关会话</div>
+              {diag.gatewaySessions.length === 0 && (
+                <p className="field-hint">{diag.gatewaySessionsError || '没有读取到会话'}</p>
+              )}
+              {diag.gatewaySessions.map((item) => (
+                <div className="diag-row" key={item.id}>
+                  <div className="diag-row-main">
+                    <strong>{item.name || item.id}</strong>
+                    <span className="badge-soft">{item.current ? '当前' : statusLabel(item.status)}</span>
+                    {item.phone && <code>{item.phone}</code>}
+                  </div>
+                  {!item.current && !isStaff && (
+                    <button
+                      className="btn-mini danger"
+                      disabled={Boolean(diagAction)}
+                      onClick={() => void diagRemoveSession(item)}
+                    >
+                      {diagAction === `session:${item.id}` ? '删除中…' : '删除'}
+                    </button>
+                  )}
+                </div>
+              ))}
+              <div className="diag-actions">
+                <button className="btn-mini" disabled={Boolean(diagAction)} onClick={() => void diagStopSession()}>
+                  {diagAction === 'stop' ? '暂停中…' : '暂停会话（保持配对）'}
+                </button>
+                <button className="btn-mini" disabled={diagBusy} onClick={() => void refreshDiag()}>
+                  刷新
+                </button>
+              </div>
+              <p className="field-hint">
+                「删除」只用于网关上残留的旧会话（归档账号只会退出登录，不会删除会话）；当前账号的会话不能在这里删除。
+                「暂停」会断开连接但保留配对，之后点「连接」即可恢复，无需重新扫码。
+              </p>
+            </div>
+
+            <div className="diag-section">
+              <div className="diag-title">Webhook</div>
+              {diag.webhooks.length === 0 && (
+                <p className="field-hint">{diag.webhooksError || '未注册 Webhook（重新点「连接」会自动注册）'}</p>
+              )}
+              {diag.webhooks.map((hook) => (
+                <div className="diag-row" key={hook.id || hook.url}>
+                  <div className="diag-row-main">
+                    <code className="diag-url">{hook.url}</code>
+                    <span className="badge-soft">{hook.eventCount} 个事件</span>
+                  </div>
+                  <div className="diag-actions">
+                    <button
+                      className="btn-mini"
+                      disabled={Boolean(diagAction) || !hook.id}
+                      onClick={() => void diagTestWebhook(hook)}
+                    >
+                      {diagAction === `test:${hook.id}` ? '测试中…' : '测试'}
+                    </button>
+                    {!isStaff && (
+                      <button
+                        className="btn-mini danger"
+                        disabled={Boolean(diagAction) || !hook.id}
+                        onClick={() => void diagDeleteWebhook(hook)}
+                      >
+                        删除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              <p className="field-hint">
+                「测试」让网关向该地址发一个合成事件并回报 HTTP 状态。删除本客服台注册的 Webhook 会导致收不到新消息，除非重新点「连接」。
+              </p>
+            </div>
+
+            {!isStaff && (
+              <div className="diag-section">
+                <div className="diag-title">Webhook 投递失败（死信）</div>
+                {!diagFailures.loaded ? (
+                  <button className="btn-mini" disabled={diagFailures.loading} onClick={() => void diagLoadFailures()}>
+                    {diagFailures.loading ? '读取中…' : '加载失败记录'}
+                  </button>
+                ) : (
+                  <>
+                    {diagFailures.error && <p className="field-hint danger">{diagFailures.error}</p>}
+                    {diagFailures.rows.length === 0 ? (
+                      <p className="field-hint">没有投递失败记录</p>
+                    ) : (
+                      <div className="diag-failures">
+                        {diagFailures.rows.map((row) => (
+                          <div className="diag-row" key={row.id || `${row.event}-${row.createdAt}`}>
+                            <div className="diag-row-main">
+                              <strong>{row.event || '事件'}</strong>
+                              <span className="badge-soft">
+                                尝试 {row.attempts} 次{row.lastStatusCode ? ` · HTTP ${row.lastStatusCode}` : ''}
+                              </span>
+                              {row.replayable && <span className="badge-soft ok">可重投</span>}
+                              <span className="muted small">{row.createdAt ? new Date(row.createdAt).toLocaleString() : ''}</span>
+                            </div>
+                            {row.lastError && <p className="field-hint danger">{row.lastError}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="diag-actions">
+                      <button className="btn-mini" disabled={diagFailures.loading} onClick={() => void diagLoadFailures()}>
+                        刷新
+                      </button>
+                      <button className="btn-mini" disabled={diagAction === 'redrive'} onClick={() => void diagRedrive()}>
+                        {diagAction === 'redrive' ? '重投中…' : '重新投递'}
+                      </button>
+                    </div>
+                    {diagFailures.redrive && (
+                      <p className="field-hint">
+                        上次重投：成功 {diagFailures.redrive.delivered ?? 0}，失败 {diagFailures.redrive.failed ?? 0}，剩余{' '}
+                        {diagFailures.redrive.remaining ?? 0}
+                      </p>
+                    )}
+                  </>
+                )}
+                <p className="field-hint">
+                  死信是网关重试耗尽（或首次未发出）的 Webhook 投递；只有网关开启了 WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS（默认 0）并保留事件内容时才可重投。
+                </p>
+              </div>
+            )}
+
+            {(diag.mediaConversion || diag.mediaConversionError) && (
+              <div className="diag-section">
+                <div className="diag-title">网关转码</div>
+                <p className="field-hint">
+                  {diag.mediaConversion
+                    ? diag.mediaConversion.available
+                      ? '可用：网关的 ffmpeg 转码已开启。'
+                      : '不可用：MEDIA_CONVERSION_ENABLED 未开启或网关找不到 ffmpeg。'
+                    : diag.mediaConversionError}
+                  {' '}语音发送已由本机规范化，不依赖它。
+                </p>
+              </div>
+            )}
+          </>
         )}
       </Sheet>
 

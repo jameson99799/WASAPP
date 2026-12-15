@@ -95,6 +95,52 @@ const server = createServer(async (req, res) => {
       result = state.accounts.find((a) => a.id === state.accountPatch.id);
       result.name = input.name;
     }
+    else if (/^\/accounts\/[^/]+\/diagnostics$/.test(endpoint) && req.method === 'GET') {
+      const id = endpoint.split('/')[2];
+      const acc = state.accounts.find((a) => a.id === id);
+      state.gatewaySessions ??= [
+        { id: 'sess-a', name: 'main', status: 'ready', phone: '15550001111', current: true },
+        { id: 'sess-old', name: 'leftover', status: 'disconnected', phone: null, current: false },
+      ];
+      result = {
+        account: { id, name: acc?.name ?? id, provider: 'openwa', status: acc?.status ?? 'ready', archived: false,
+          baseUrl: 'http://gateway.invalid/api', sessionId: 'sess-a', apiKeyPresent: true },
+        staff: [], statusObservedAt: Date.now(), now: Date.now(),
+        gateway: { reachable: true, httpStatus: 200, liveStatus: 'ready', error: '', phone: '15550001111',
+          engineLoaded: true, lastActive: new Date().toISOString(), lastError: null, restriction: null },
+        webhooks: [{ id: 'hook-a', url: 'http://fixture.invalid/api/webhooks/openwa/account-a', eventCount: 2,
+          events: ['message.received', 'session.status'], messages: true, status: true }],
+        gatewaySessions: state.gatewaySessions,
+        mediaConversion: { available: true },
+      };
+    }
+    else if (/^\/accounts\/[^/]+\/gateway-sessions\/[^/]+$/.test(endpoint) && req.method === 'DELETE') {
+      const target = decodeURIComponent(endpoint.split('/')[4]);
+      (state.gatewaySessionDeletes ??= []).push(target);
+      state.gatewaySessions = (state.gatewaySessions ?? []).filter((item) => item.id !== target);
+      result = { ok: true };
+    }
+    else if (/^\/accounts\/[^/]+\/stop$/.test(endpoint) && req.method === 'POST') {
+      state.stopped = true;
+      result = { ok: true, status: 'disconnected' };
+    }
+    else if (/^\/accounts\/[^/]+\/webhooks\/[^/]+\/test$/.test(endpoint) && req.method === 'POST') {
+      (state.webhookTests ??= []).push(endpoint.split('/')[4]);
+      result = { success: true, statusCode: 200 };
+    }
+    else if (/^\/accounts\/[^/]+\/webhooks\/[^/]+$/.test(endpoint) && req.method === 'DELETE') {
+      (state.webhookDeletes ??= []).push(endpoint.split('/')[4]);
+      result = { ok: true };
+    }
+    else if (/^\/accounts\/[^/]+\/webhook-failures$/.test(endpoint) && req.method === 'GET') {
+      result = [{ id: 'fail-a', webhookId: 'hook-a', sessionId: 'sess-a', event: 'message.received',
+        attempts: 4, lastStatusCode: 502, lastError: 'HTTP 502: Bad Gateway',
+        createdAt: new Date().toISOString(), replayable: true }];
+    }
+    else if (/^\/accounts\/[^/]+\/webhook-failures\/redrive$/.test(endpoint) && req.method === 'POST') {
+      state.redriven = true;
+      result = { redriven: 1, delivered: 1, enqueued: 0, failed: 0, skipped: 0, remaining: 0 };
+    }
     else if (endpoint === '/ws-ticket') result = { ticket: 'fixture' };
     else if (endpoint === '/conversations') result = fixtureConversations(state)
       .filter((c) => !state.deleted.has(c.id))
@@ -957,6 +1003,51 @@ test('reaction chips keep every emoji and stay clear of the next bubble', async 
   assert.ok(layout.badgeTop >= layout.bubbleBottom - 12, 'badge hangs just below the bubble');
   assert.ok(layout.nextTop >= layout.badgeBottom, 'the next bubble never covers the reaction badge');
   assert.match(layout.nextText, /Next message right below/);
+});
+
+test('connection diagnostics list gateway sessions and maintain webhooks', async (t) => {
+  const page = await pageFor(t);
+  page.on('dialog', (dialog) => dialog.accept());
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  await clickText(page, '.bottom-nav button', '设置');
+  await clickText(page, '.settings-tabs button', '账号');
+  await page.click('[title="诊断连接（数据库状态 vs 网关实时状态）"]');
+  await page.waitForSelector('.diag-section');
+  const text = await page.$eval('.sheet', (el) => el.textContent);
+  assert.match(text, /leftover/);
+  assert.match(text, /当前/);
+  assert.match(text, /可用/);
+
+  // Delete the orphan session; the current one offers no delete button.
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.diag-row')].find((el) => el.textContent.includes('leftover'));
+    row.querySelector('button.danger').click();
+  });
+  await page.waitForFunction(() => !document.querySelector('.sheet')?.textContent.includes('leftover'));
+  assert.deepEqual(scenario.gatewaySessionDeletes, ['sess-old']);
+
+  // A synthetic webhook test reports the gateway's HTTP status.
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.diag-row')].find((el) => el.textContent.includes('fixture.invalid'));
+    [...row.querySelectorAll('button')].find((b) => b.textContent.includes('测试')).click();
+  });
+  await page.waitForFunction(() => (window.__toasts ?? []).length >= 0);
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('HTTP 200'));
+  assert.deepEqual(scenario.webhookTests, ['hook-a']);
+
+  // Dead-letter rows load and can be redriven.
+  await clickText(page, '.diag-section button', '加载失败记录');
+  await page.waitForFunction(() => document.querySelector('.sheet')?.textContent.includes('HTTP 502'));
+  await clickText(page, '.diag-section button', '重新投递');
+  await page.waitForFunction(() => document.querySelector('.sheet')?.textContent.includes('上次重投'));
+  assert.equal(scenario.redriven, true);
+
+  // Pause keeps the pairing: the gateway stop endpoint is used.
+  await page.evaluate(() => {
+    [...document.querySelectorAll('.diag-actions button')].find((b) => b.textContent.includes('暂停会话')).click();
+  });
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('配对保留'));
+  assert.equal(scenario.stopped, true);
 });
 
 test('the mic button records and sends a voice message', async (t) => {
