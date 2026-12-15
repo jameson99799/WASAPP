@@ -773,6 +773,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ④ **结果**：正常手机/电脑录音不再需要 `MEDIA_CONVERSION_ENABLED`，提示直接是「语音已发送」，对方 WhatsApp/WhatsApp Web 看到麦克风语音气泡；只有极老 WebView 不支持 WebAssembly/Worker 且网关未开转码时，才会回退普通音频并提示。旧语音消息如果是可播放的 WebM 也会显示播放器；损坏的仍显示文件卡。
     红线：**语音容器必须由真实字节决定，不能信客户端类型**；**本机能产出 WhatsApp 需要的 Ogg/Opus 时不要多绕一次网关**；**ptt 不能只凭 mimetype 判断**（provider 已改为显式参数）。
     验证：服务端 **247/247**（新增：本机 Ogg/Opus 跳过转码、Ogg 但没有 OpusHead 不发 ptt、WebM 仍转码/回退普通音频），浏览器 **106/106**（录音上传文件名为 `voice-…ogg`），冒烟通过。 APK 0.9.81 / code 130；包内 18 个网页文件（含 `encoderWorker.min.js`）与 `web/dist` 一致，根 APK SHA-256：`39847D0CB32A33B27D114B99CB902400CB59178E033DA0F6F91E5249237A2B5F`。
+117. **语音发送显示成功，但对方 WhatsApp 收不到/一直显示「等待此消息」**（0.9.82）：
+    ① **根因**：WhatsApp 的 PTT 语音气泡要求 `audioMessage.mimetype` 精确为 **`audio/ogg; codecs=opus`**。网关对只写 `audio/ogg` 的请求照样返回 201（受理≠送达），但 WhatsApp 收到后无法把它当语音处理，接收端表现为收不到、空白或「Waiting for this message. This may take a while.」。同类网关（go-whatsapp-web-multidevice issue #501）的修复也是这一点：把 PTT 的 MIME 从 `audio/ogg` 改成 `audio/ogg; codecs=opus` 后立刻可收。
+    ② **我们的问题**：0.9.81 本机 `opus-recorder` 产出的确实是标准 Ogg/Opus，但服务端把 `sendMime` 设成了 `audio/ogg`（不带 codecs 参数），正好踩中该要求；网关转码路径通常返回带 codecs 的字符串，但也没有强制校验。
+    ③ **修复**：`sendMediaMessage` 在最终确定 `voiceNote=true` 时统一把 `sendMime` 规范为 `audio/ogg; codecs=opus`，并确保文件名为 `.ogg`；非 PTT 普通音频仍按真实容器发送。PTT 仍然只对 `OggS` + `OpusHead` 的真实 Ogg/Opus 置 true。
+    ④ **排查提示**：如果升级后仍收不到，查看接收端是否出现「等待此消息」；这代表 WhatsApp 已收到消息但媒体不可用，通常是 MIME/编码问题。也确认 OpenWA 版本 >= v0.7.17（`ptt` 支持）；可用 `curl -s http://127.0.0.1:12785/api/sessions/<id>/media/convert -H 'X-API-Key: …'` 检查网关能力。
+    红线：**PTT 的 mimetype 必须带 `codecs=opus`**；**网关 201 只代表受理，不代表送达**；**语音容器和 MIME 必须同时正确**。
+    验证：服务端 **247/247**（本机 Ogg/Opus 与无转码 Ogg 两条路径均断言发送体为 `audio/ogg; codecs=opus` 且 `ptt:true`），浏览器 106/106，冒烟通过。 APK 0.9.82 / code 131；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`E4F119CA3B9489F43DD29B464E80E94F9A30900C28E37359F3D9306690C37A48`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

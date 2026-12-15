@@ -55,6 +55,7 @@
 - **演示模式**：内置 mock 账号和四个多语言会话，无需真实 WhatsApp 即可测 UI/翻译
 - **二维码登录**：OpenWA 账号点「连接」直接显示二维码并轮询状态
 
+0.9.82 修复「语音发送成功但对方 WhatsApp 收不到/一直等待」：WhatsApp 的语音气泡（PTT）要求 `mimetype` 必须是 **`audio/ogg; codecs=opus`**，只写 `audio/ogg` 时网关仍返回成功，但对方客户端无法处理——表现为收不到、空白或“Waiting for this message”。本机录制的 Ogg/Opus 之前发的正是 `audio/ogg`，现已统一规范为 `audio/ogg; codecs=opus`（网关转码结果也做同样校验），并且只有真实 `OggS + OpusHead` 才允许带 `ptt`。发普通音频不受影响。
 0.9.81 语音消息改为**在手机/浏览器本机直接录制 Ogg/Opus**（新增 `opus-recorder` 与 `encoderWorker.min.js`），不再依赖 OpenWA 的 `MEDIA_CONVERSION_ENABLED`：录音完成后就是 WhatsApp 认可的真实语音气泡，服务端识别到 `OggS + OpusHead` 会原样发送（`ptt: true`），既省掉一次 ffmpeg 往返，也不需要改网关配置。若设备无法运行本机编码器（极老 WebView/无 WebAssembly），才回退到原来的 MediaRecorder + 网关转码；网关也没开转码时仍按真实容器发送普通可播放音频并明确提示。上一版提示的“网关未开语音转换”只会在这种回退路径出现，正常手机/电脑录音不会再看到。
 0.9.80 修复语音消息被当成文件、无法播放、对方收不到：Android WebView 的 MediaRecorder 会**声称**录的是 `audio/ogg`，实际字节却是 WebM；旧逻辑相信这个声明，跳过了网关转码，用 `ptt: true` 把 WebM 当语音气泡发出去——WhatsApp 对非 Ogg/Opus 的 ptt 不显示/不播放，客服台这边又按真实字节把气泡渲染成了「OGG 文件」。现在服务端**只信字节**：识别 Ogg/WebM/MP4 魔数，只要网关支持就一律转成 Ogg/Opus 再以语音气泡发送；网关没开转码时按真实容器发送普通可播放音频（绝不再给 WebM 加 ptt），文件名扩展名同步修正，前端在 `video/webm`/`application/octet-stream` 等音频容器上继续显示播放器，只有真正解码失败才回退文件卡。发送后的提示会区分「已发送语音气泡」与「网关未开语音转换，已作为普通音频发送」。建议 OpenWA 开启 `MEDIA_CONVERSION_ENABLED=true`（官方 Docker 镜像自带 ffmpeg）。
 0.9.79 两个修复：**麦克风权限一直被拒**——服务端安全头 `Permissions-Policy` 原来写的是 `microphone=()`，浏览器在弹出任何提示之前就直接拒绝 `getUserMedia`；现已改为 `microphone=(self)`。Android 端除了 `RECORD_AUDIO` 还必须声明 `MODIFY_AUDIO_SETTINGS`，因为 Capacitor 的 WebChromeClient 对音频采集同时检查这两个权限，缺一个就 deny。录音前还会先查权限状态：被浏览器禁用时直接给出「点地址栏锁形图标 → 麦克风 → 允许」的中文步骤，Windows 系统隐私开关、无设备、被占用、非 HTTPS 等情况也分别提示，并提供无处理参数的降级重试。**手机端发送/麦克风按钮超出右边界**——输入框 flex 子项缺 `min-width:0`，textarea 的固有宽度把圆形按钮挤出屏幕；现在输入框可收缩，窄屏下右侧留 14px、间距与按钮略缩小，按钮完整显示。
@@ -77,7 +78,7 @@
 会话长按 3 秒（电脑右键或 Delete）可确认删除客服台本地记录；保留联系人和手机 WhatsApp 消息，后台同步不会立即恢复已删除会话。新消息或主动发起对话可重新显示。
 语音模型改为可搜索的点击选择列表；设置 → 账号的编辑按钮可修改账号备注。
 0.9.63 继续修复启动、聊天、媒体与翻译的等待：收件箱不再等待话术/设置读取完成，媒体按网关限速并合并重复请求，手动翻译优先于后台批量任务。旧登录/旧账号的迟到请求不再覆盖新工作区，员工 HTTP 与实时事件权限会随解绑或撤销立即收紧。验证结果与限制见 `docs/REVIEW.md`。
-本版 APK 为 0.9.81 / Android versionCode 130，沿用原签名覆盖安装（装好后请重新打开一次 App）；网页更新后按 Ctrl+F5。
+本版 APK 为 0.9.82 / Android versionCode 131，沿用原签名覆盖安装（装好后请重新打开一次 App）；网页更新后按 Ctrl+F5。
 踩坑记录与验证限制见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#v0943已同步-n-条横幅彻底移除)。
 
 ## 项目结构
