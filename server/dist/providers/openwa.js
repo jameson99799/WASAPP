@@ -755,7 +755,9 @@ export const openWaProvider = {
         // `ptt: true` turns the upload into a real voice note (microphone bubble with
         // waveform). WhatsApp only plays those reliably as OGG/Opus, and OpenWA does
         // not transcode, so only set it for that container.
-        const voiceNote = media.kind === 'audio' && /^audio\/(ogg|opus)\b/i.test(String(media.mimetype ?? ''));
+        const voiceNote = media.ptt !== undefined
+            ? media.ptt
+            : media.kind === 'audio' && /^audio\/(ogg|opus)\b/i.test(String(media.mimetype ?? ''));
         const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/${endpoint}`, {
             chatId,
             base64: media.base64,

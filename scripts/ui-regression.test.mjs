@@ -818,7 +818,7 @@ test('the mic button records and sends a voice message', async (t) => {
   assert.ok(scenario.lastMediaUpload, 'an upload was sent');
   assert.match(scenario.lastMediaUpload.contentType, /multipart\/form-data/);
   assert.match(scenario.lastMediaUpload.raw, /name="voice"/);
-  assert.match(scenario.lastMediaUpload.raw, /name="file"; filename="voice-/);
+  assert.match(scenario.lastMediaUpload.raw, /name="file"; filename="voice-\d+\.ogg"/, 'recorded Ogg/Opus on the device');
 });
 test('the group info panel lists the members with their names', async (t) => {
   const page = await pageFor(t);

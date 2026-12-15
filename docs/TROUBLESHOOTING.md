@@ -766,6 +766,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ⑤ **建议配置**：OpenWA `.env` 设置 `MEDIA_CONVERSION_ENABLED=true`（官方 Docker 镜像自带 ffmpeg）后才能发送 WhatsApp 原生语音气泡；未开启时本版会以普通音频发送，对方能收到并播放。可用 `GET /api/sessions/{id}/media/convert` 返回 `{available:true}` 确认。
     红线：**永远不要相信客户端/网关声明的媒体类型，必须用字节魔数判断**；**ptt 只允许 Ogg/Opus**；**媒体缓存的内容类型要保留音频语义，否则前端会把播放器换成文件卡**。
     验证：服务端 **245/245**（新增：声称 ogg 实为 WebM 仍转码、无转码时按真实容器发普通音频且不带 ptt、真实 Ogg 无转码仍发语音气泡），浏览器 **106/106**（新增：octet-stream 音频仍显示播放器而非文件卡），冒烟通过。 APK 0.9.80 / code 129；包内 16 个网页文件与 `web/dist` 一致，根 APK SHA-256：`99CAF29B0770A9A66B559C8E263E49D3CBAC0AE94AB9D7E63D006251A0E682FD`。
+116. **语音提示「网关未开语音转换，已作为普通音频发送」；OpenWA 到底有没有这个 API？**（0.9.81）：
+    ① **API 确实有，但默认关闭**：OpenWA 提供 `GET /sessions/:id/media/convert`（报告是否可用）和 `POST /sessions/:id/media/convert/voice`（把音频/视频音轨转成 Ogg/Opus 单声道 48 kHz）。它受 `MEDIA_CONVERSION_ENABLED=true` 控制，默认 false；官方 Docker 镜像自带 ffmpeg，源码安装需要系统有 ffmpeg，否则返回 503。0.9.78–0.9.80 的服务端就是这样：转码可用则转，503 就回退普通音频，于是出现该提示。
+    ② **更好的做法：不依赖网关**。新增前端依赖 `opus-recorder@8.0.5`：它用 WebAssembly 在浏览器/WebView 内直接编码 **Ogg/Opus**（`encoderWorker.min.js` 放 `public/` 并以普通 `.js` 提供），录音停止时拿到完整的 Ogg Blob。`Chat.tsx` 优先走它，失败才回退 MediaRecorder。
+    ③ **服务端配合**：`sendMediaMessage` 检测到真实 `OggS` 且前 400 字节含 `OpusHead` 时**跳过网关转码**，原样以 `mimetype: audio/ogg` 发送，并通过 provider 新增的显式 `ptt` 参数声明它是语音气泡；非 Ogg/Opus（WebM/MP4）且网关转码可用才调用转换；都不可用时按真实容器发普通音频且 `ptt:false`。`ptt` 现在由服务端按字节决定，不再仅凭 mimetype 猜测。
+    ④ **结果**：正常手机/电脑录音不再需要 `MEDIA_CONVERSION_ENABLED`，提示直接是「语音已发送」，对方 WhatsApp/WhatsApp Web 看到麦克风语音气泡；只有极老 WebView 不支持 WebAssembly/Worker 且网关未开转码时，才会回退普通音频并提示。旧语音消息如果是可播放的 WebM 也会显示播放器；损坏的仍显示文件卡。
+    红线：**语音容器必须由真实字节决定，不能信客户端类型**；**本机能产出 WhatsApp 需要的 Ogg/Opus 时不要多绕一次网关**；**ptt 不能只凭 mimetype 判断**（provider 已改为显式参数）。
+    验证：服务端 **247/247**（新增：本机 Ogg/Opus 跳过转码、Ogg 但没有 OpusHead 不发 ptt、WebM 仍转码/回退普通音频），浏览器 **106/106**（录音上传文件名为 `voice-…ogg`），冒烟通过。 APK 0.9.81 / code 130；包内 18 个网页文件（含 `encoderWorker.min.js`）与 `web/dist` 一致，根 APK SHA-256：`39847D0CB32A33B27D114B99CB902400CB59178E033DA0F6F91E5249237A2B5F`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

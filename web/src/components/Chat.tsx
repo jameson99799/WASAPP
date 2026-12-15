@@ -103,6 +103,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [sendingVoice, setSendingVoice] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  // On-device Ogg/Opus encoder (opus-recorder). Produces the container WhatsApp
+  // renders as a real voice note without depending on the gateway transcoder.
+  const opusRecorderRef = useRef<any>(null);
+  const opusStopRef = useRef<Promise<Blob | null> | null>(null);
+  const opusDataRef = useRef<Blob | null>(null);
   const recordStreamRef = useRef<MediaStream | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
@@ -1536,20 +1541,42 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
     recordStreamRef.current = null;
     recorderRef.current = null;
+    opusRecorderRef.current = null;
+    opusStopRef.current = null;
     setRecording(false);
     setRecordSeconds(0);
   }
 
   function cancelVoiceRecording() {
     recordCancelledRef.current = true;
-    const rec = recorderRef.current;
+    const media = recorderRef.current;
     try {
-      if (rec && rec.state !== 'inactive') rec.stop();
+      if (media && media.state !== 'inactive') media.stop();
+    } catch {
+      /* ignore */
+    }
+    try {
+      opusRecorderRef.current?.stop();
     } catch {
       /* ignore */
     }
     recordChunksRef.current = [];
+    opusDataRef.current = null;
     cleanupVoiceRecorder();
+  }
+
+  async function openMicStream(): Promise<MediaStream> {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (first: any) {
+      // Some devices reject the processing hints; fall back to plain audio.
+      if (/^(TypeError|OverconstrainedError|NotSupportedError)$/.test(String(first?.name ?? ''))) {
+        return navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      throw first;
+    }
   }
 
   async function startVoiceRecording() {
@@ -1580,38 +1607,70 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         onToast('err', '麦克风权限未授予：请在手机 设置 → 应用 → 权限 → 麦克风 中允许后重试');
         return;
       }
-      let stream: MediaStream;
+
+      // Prefer the on-device Ogg/Opus encoder: the produced bytes are a real
+      // WhatsApp voice note, and no gateway ffmpeg/transcoder is required.
+      let opusStarted = false;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
-      } catch (first: any) {
-        // Some devices reject the processing hints; fall back to plain audio.
-        if (/^(TypeError|OverconstrainedError|NotSupportedError)$/.test(String(first?.name ?? ''))) {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        } else {
-          throw first;
+        const module: any = await import('opus-recorder');
+        const Recorder = module.default ?? module;
+        if (Recorder?.isRecordingSupported?.() !== false) {
+          const rec = new Recorder({
+            encoderPath: '/encoderWorker.min.js',
+            numberOfChannels: 1,
+            encoderSampleRate: 48000,
+            encoderFrameSize: 20,
+            encoderApplication: 2048, // VOIP
+            streamPages: false,
+            monitorGain: 0,
+            recordingGain: 1,
+            mediaTrackConstraints: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+          opusDataRef.current = null;
+          const stopped = new Promise<Blob | null>((resolve) => {
+            rec.ondataavailable = (data: ArrayBuffer) => {
+              if (data && data.byteLength > 0) opusDataRef.current = new Blob([data], { type: 'audio/ogg' });
+            };
+            rec.onstop = () => resolve(opusDataRef.current);
+          });
+          await rec.start();
+          opusRecorderRef.current = rec;
+          opusStopRef.current = stopped;
+          opusStarted = true;
         }
-      }
-      const mime = pickVoiceMime();
-      let rec: MediaRecorder;
-      try {
-        rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
       } catch {
-        rec = new MediaRecorder(stream);
+        // No WebAssembly/worker/support: fall back to MediaRecorder (the server
+        // still tries the gateway transcoder for those bytes).
+        opusRecorderRef.current = null;
+        opusStopRef.current = null;
+        opusStarted = false;
       }
-      recorderRef.current = rec;
-      recordStreamRef.current = stream;
-      recordChunksRef.current = [];
-      recordCancelledRef.current = false;
-      rec.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) recordChunksRef.current.push(event.data);
-      };
-      rec.onerror = () => {
-        onToast('err', '录音出错，请重试');
-        cancelVoiceRecording();
-      };
-      rec.start(250);
+
+      if (!opusStarted) {
+        const stream = await openMicStream();
+        const mime = pickVoiceMime();
+        let rec: MediaRecorder;
+        try {
+          rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        } catch {
+          rec = new MediaRecorder(stream);
+        }
+        recorderRef.current = rec;
+        recordStreamRef.current = stream;
+        recordChunksRef.current = [];
+        recordCancelledRef.current = false;
+        rec.ondataavailable = (event) => {
+          if (event.data && event.data.size > 0) recordChunksRef.current.push(event.data);
+        };
+        rec.onerror = () => {
+          onToast('err', '录音出错，请重试');
+          cancelVoiceRecording();
+        };
+        rec.start(250);
+      } else {
+        recordCancelledRef.current = false;
+      }
+
       recordStartAtRef.current = Date.now();
       setRecordSeconds(0);
       setRecording(true);
@@ -1630,37 +1689,59 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }
 
   async function finishVoiceRecording() {
-    const rec = recorderRef.current;
-    if (!rec || !recording) return;
+    const opus = opusRecorderRef.current;
+    const media = recorderRef.current;
+    if ((!opus && !media) || !recording) return;
     const durationMs = Math.max(0, Date.now() - recordStartAtRef.current);
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      rec.addEventListener('stop', done, { once: true });
+    let blob: Blob | null = null;
+    let mime = '';
+    let ext = 'webm';
+    const stopped = opusStopRef.current;
+
+    if (opus) {
       try {
-        if (rec.state !== 'inactive') rec.stop();
-        else done();
+        opus.stop();
       } catch {
-        done();
+        /* ignore */
       }
-      window.setTimeout(done, 1500);
-    });
-    const cancelled = recordCancelledRef.current;
-    const chunks = recordChunksRef.current.slice();
-    const mime = String(rec.mimeType || chunks[0]?.type || 'audio/webm');
-    cleanupVoiceRecorder();
-    if (cancelled) return;
-    if (durationMs < 600 || chunks.length === 0) {
+      // switchPages=false publishes the complete Ogg on stop, then fires onstop.
+      blob = stopped ? await stopped : opusDataRef.current;
+      mime = 'audio/ogg';
+      ext = 'ogg';
+      cleanupVoiceRecorder();
+    } else if (media) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        media.addEventListener('stop', done, { once: true });
+        try {
+          if (media.state !== 'inactive') media.stop();
+          else done();
+        } catch {
+          done();
+        }
+        window.setTimeout(done, 1500);
+      });
+      const cancelled = recordCancelledRef.current;
+      const chunks = recordChunksRef.current.slice();
+      mime = String(media.mimeType || chunks[0]?.type || 'audio/webm');
+      const type = mime.split(';')[0] || 'audio/webm';
+      blob = chunks.length > 0 ? new Blob(chunks, { type }) : null;
+      ext = voiceExtension(mime);
+      cleanupVoiceRecorder();
+      if (cancelled) return;
+    }
+
+    if (recordCancelledRef.current) return;
+    if (!blob || blob.size === 0 || durationMs < 600) {
       onToast('err', '录音太短，请说久一点再发送');
       return;
     }
-    const type = mime.split(';')[0] || 'audio/webm';
-    const blob = new Blob(chunks, { type });
-    const ext = voiceExtension(mime);
+
     setSendingVoice(true);
     const reply = replyTo;
     try {
@@ -1712,6 +1793,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       }
       try {
         recordStreamRef.current?.getTracks().forEach((track) => track.stop());
+      } catch {
+        /* ignore */
+      }
+      try {
+        opusRecorderRef.current?.stop();
       } catch {
         /* ignore */
       }

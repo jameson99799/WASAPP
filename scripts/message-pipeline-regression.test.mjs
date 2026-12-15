@@ -546,7 +546,7 @@ test('without conversion a mislabelled recording is sent as the real playable au
 
 test('a real Ogg recording stays a voice note even without the converter', async () => {
   const f = fixture({ voiceConvertDisabled: true });
-  const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(24)]);
+  const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(8), Buffer.from('OpusHead'), Buffer.alloc(24)]);
   const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
     buffer: ogg,
     mimetype: 'audio/ogg',
@@ -557,6 +557,36 @@ test('a real Ogg recording stays a voice note even without the converter', async
   assert.equal(sendCall.body.mimetype, 'audio/ogg');
   assert.equal(sendCall.body.ptt, true);
   assert.equal(sent.voiceNote, true);
+});
+test('an on-device Ogg/Opus recording bypasses the gateway transcoder', async () => {
+  const f = fixture({});
+  const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(8), Buffer.from('OpusHead'), Buffer.alloc(24)]);
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: ogg,
+    mimetype: 'audio/ogg',
+    filename: 'voice-2026.ogg',
+    voice: true,
+  });
+  assert.equal(f.state.voiceConversions ?? 0, 0, 'no ffmpeg round trip for ready Ogg/Opus');
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.equal(sendCall.body.mimetype, 'audio/ogg');
+  assert.equal(sendCall.body.ptt, true);
+  assert.equal(sent.filename, 'voice-2026.ogg');
+  assert.equal(sent.voiceNote, true);
+});
+
+test('an Ogg container without OpusHead is never advertised as a voice note', async () => {
+  const f = fixture({ voiceConvertDisabled: true });
+  const vorbis = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(8), Buffer.from('vorbis'), Buffer.alloc(24)]);
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: vorbis,
+    mimetype: 'audio/ogg',
+    filename: 'voice.ogg',
+    voice: true,
+  });
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.equal(sendCall.body.ptt, undefined, 'explicitly not a ptt bubble');
+  assert.equal(sent.voiceNote, false);
 });
 test('with gateway conversion disabled the recording still sends as plain audio', async () => {
   const f = fixture({ voiceConvertDisabled: true });

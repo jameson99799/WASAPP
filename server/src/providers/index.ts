@@ -39,6 +39,8 @@ export interface WhatsAppProvider {
       caption?: string;
       mentions?: string[];
       quotedMessageId?: string;
+      /** True only for a real Ogg/Opus voice note; false forbids a ptt bubble. */
+      ptt?: boolean;
     },
     clientId?: string,
   ): Promise<{ id?: string }>;

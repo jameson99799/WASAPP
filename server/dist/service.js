@@ -2013,9 +2013,19 @@ export async function sendMediaMessage(accountId, conversationId, file) {
     let sendName = file.filename;
     let voiceNote = false;
     if (kind === 'audio' && file.voice) {
+        const headBytes = file.buffer.subarray(0, 400);
+        const isOgg = headBytes.toString('ascii', 0, 4) === 'OggS';
+        const oggOpus = isOgg && headBytes.includes('OpusHead');
         const sniffed = sniffContentType(file.buffer, file.mimetype);
         const actualAudio = /^audio\//i.test(sniffed) || sniffed === 'video/webm' || sniffed === 'video/mp4';
-        if (account.provider === 'openwa' && provider.convertVoice) {
+        if (oggOpus) {
+            // The browser's own encoder already produced exactly what WhatsApp
+            // wants: use it as-is, no gateway ffmpeg needed.
+            sendMime = 'audio/ogg';
+            sendName = file.filename && /\.ogg$/i.test(file.filename) ? file.filename : 'voice.ogg';
+            voiceNote = true;
+        }
+        if (!voiceNote && account.provider === 'openwa' && provider.convertVoice) {
             const pa = toProviderAccount(account);
             const sessionId = String(pa.config.sessionId ?? '');
             if (sessionId) {
@@ -2059,7 +2069,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
                 sendName = originalName.replace(/\.[A-Za-z0-9]{1,8}$/, '') + '.' + ext;
             else
                 sendName = 'voice-' + Date.now() + '.' + ext;
-            voiceNote = /^audio\/(ogg|opus)\b/i.test(sendMime);
+            voiceNote = /^audio\/(ogg|opus)\b/i.test(sendMime) && isOgg && headBytes.includes('OpusHead');
         }
     }
     const sent = await provider.sendMedia(toProviderAccount(account), conv.wa_chat_id, {
@@ -2069,6 +2079,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         filename: sendName,
         caption: file.caption,
         quotedMessageId: quotedWaId || undefined,
+        ...(kind === 'audio' && file.voice ? { ptt: voiceNote } : {}),
     }, file.clientId);
     const id = uid('m');
     const at = Date.now();
