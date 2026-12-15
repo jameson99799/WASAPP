@@ -1568,7 +1568,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   async function openMicStream(): Promise<MediaStream> {
     try {
       return await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: {
+          sampleRate: 48000,
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       });
     } catch (first: any) {
       // Some devices reject the processing hints; fall back to plain audio.
@@ -1624,7 +1630,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             streamPages: false,
             monitorGain: 0,
             recordingGain: 1,
-            mediaTrackConstraints: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            mediaTrackConstraints: {
+              sampleRate: 48000,
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
           });
           opusDataRef.current = null;
           const stopped = new Promise<Blob | null>((resolve) => {

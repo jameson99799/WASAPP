@@ -2018,14 +2018,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         const oggOpus = isOgg && headBytes.includes('OpusHead');
         const sniffed = sniffContentType(file.buffer, file.mimetype);
         const actualAudio = /^audio\//i.test(sniffed) || sniffed === 'video/webm' || sniffed === 'video/mp4';
-        if (oggOpus) {
-            // The browser's own encoder already produced exactly what WhatsApp
-            // wants: use it as-is, no gateway ffmpeg needed.
-            sendMime = 'audio/ogg';
-            sendName = file.filename && /\.ogg$/i.test(file.filename) ? file.filename : 'voice.ogg';
-            voiceNote = true;
-        }
-        if (!voiceNote && account.provider === 'openwa' && provider.convertVoice) {
+        if (account.provider === 'openwa' && provider.convertVoice) {
             const pa = toProviderAccount(account);
             const sessionId = String(pa.config.sessionId ?? '');
             if (sessionId) {
@@ -2038,6 +2031,12 @@ export async function sendMediaMessage(accountId, conversationId, file) {
                     voiceNote = /^audio\/(ogg|opus)\b/i.test(sendMime);
                 }
             }
+        }
+        if (!voiceNote && oggOpus) {
+            // Converter unavailable but the browser already produced real Ogg/Opus.
+            sendMime = 'audio/ogg';
+            sendName = file.filename && /\.ogg$/i.test(file.filename) ? file.filename : 'voice.ogg';
+            voiceNote = true;
         }
         if (!voiceNote) {
             // No converter (or it refused): send the real container as a plain audio

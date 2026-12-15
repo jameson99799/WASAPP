@@ -558,7 +558,7 @@ test('a real Ogg recording stays a voice note even without the converter', async
   assert.equal(sendCall.body.ptt, true);
   assert.equal(sent.voiceNote, true);
 });
-test('an on-device Ogg/Opus recording bypasses the gateway transcoder', async () => {
+test('an Ogg/Opus voice note is normalised by the gateway when conversion is on', async () => {
   const f = fixture({});
   const ogg = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(8), Buffer.from('OpusHead'), Buffer.alloc(24)]);
   const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
@@ -567,11 +567,11 @@ test('an on-device Ogg/Opus recording bypasses the gateway transcoder', async ()
     filename: 'voice-2026.ogg',
     voice: true,
   });
-  assert.equal(f.state.voiceConversions ?? 0, 0, 'no ffmpeg round trip for ready Ogg/Opus');
+  assert.equal(f.state.voiceConversions, 1, 'the gateway ffmpeg output is what WhatsApp accepts');
   const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
   assert.equal(sendCall.body.mimetype, 'audio/ogg; codecs=opus', 'ptt needs the Opus codec parameter');
   assert.equal(sendCall.body.ptt, true);
-  assert.equal(sent.filename, 'voice-2026.ogg');
+  assert.equal(sent.filename, 'voice.ogg');
   assert.equal(sent.voiceNote, true);
 });
 
