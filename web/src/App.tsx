@@ -859,6 +859,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
           const conversationId = belongsToActive && active ? active.id : evt.conversationId;
           const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
+          if (evt.type === 'message.new') updateConversationPreview(scopedMessage);
           if (belongsToActive || messagesCache.current.has(conversationId)) {
             updateConversationMessages(conversationId, (prev) => {
               if (evt.type === 'message.updated') {
@@ -1022,6 +1023,21 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       connect();
     };
     window.addEventListener('online', onOnline);
+    // Phones suspend the WebView while backgrounded; when the operator comes
+    // back the old socket may be half-open until the server times it out
+    // (~60s). Wake up immediately: refresh the list and reconnect if needed.
+    const wake = () => {
+      if (closed || document.hidden) return;
+      void refreshConversations().catch(() => {});
+      if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+        if (retry) window.clearTimeout(retry);
+        retry = null;
+        connect();
+      }
+    };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', wake);
+    window.addEventListener('pageshow', wake);
 
     connect();
     return () => {
@@ -1029,6 +1045,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       if (retry) window.clearTimeout(retry);
       window.clearInterval(ping);
       window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('focus', wake);
+      window.removeEventListener('pageshow', wake);
       socket?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1130,8 +1149,48 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     }, 1200);
   }
 
+  /**
+   * Reflects a message in the conversation list row right away (preview text,
+   * direction, time, ordering) instead of waiting for the next full list
+   * refresh. On phones the WebView socket can be suspended while the native
+   * keep-alive service owns notifications; without this the list stayed on the
+   * previous message for up to a minute even though the send had succeeded.
+   */
+  function updateConversationPreview(message: Message) {
+    const apply = (list: Conversation[]) => {
+      const index = list.findIndex((c) => c.id === message.conversationId);
+      if (index < 0) return list;
+      const current = list[index];
+      const incomingAt = Number(message.createdAt) || Date.now();
+      const currentLastAt = Number(current.lastMessage?.createdAt ?? 0);
+      // Never let a late/older confirmation move the preview backwards.
+      if (current.lastMessage && incomingAt < currentLastAt && message.direction !== 'out') return list;
+      const updated: Conversation = {
+        ...current,
+        lastMessage: {
+          text: message.text,
+          translation: message.translation ?? null,
+          direction: message.direction,
+          createdAt: incomingAt,
+        },
+        lastMessageAt: Math.max(Number(current.lastMessageAt ?? 0), incomingAt),
+      };
+      const rest = list.filter((_, i) => i !== index);
+      // Pinned chats stay in front; the updated chat becomes the newest of its group.
+      let insertAt = rest.findIndex((c) => !c.pinned);
+      if (updated.pinned) insertAt = rest.filter((c) => c.pinned).length;
+      if (insertAt < 0) insertAt = rest.length;
+      rest.splice(insertAt, 0, updated);
+      return rest;
+    };
+    const nextRef = apply(conversationsRef.current);
+    if (nextRef !== conversationsRef.current) conversationsRef.current = nextRef;
+    setConversations((prev) => apply(prev));
+  }
+
   function onSent(message: Message) {
     updateConversationMessages(message.conversationId, (prev) => prev.some((m) => m.id === message.id) ? prev : [...prev, message]);
+    updateConversationPreview(message);
     debouncedRefreshList();
   }
 
@@ -1160,10 +1219,17 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       }
       return insertMessageSorted(prev, message);
     });
+    // The server has stored the message by now: show it in the list preview
+    // immediately, then reconcile the full list in the background (this is the
+    // path that makes the phone list update instantly even without a WS echo).
+    updateConversationPreview(message);
+    debouncedRefreshList();
   }
 
   function onDiscardMessage(tempId: string, conversationId: string) {
     updateConversationMessages(conversationId, (prev) => prev.filter((m) => m.id !== tempId));
+    // A failed send removes the optimistic preview too; pull the server truth.
+    debouncedRefreshList();
   }
 
   /** Infinite scroll-up: one older page, merged into the chat. */

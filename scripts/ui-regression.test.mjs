@@ -99,14 +99,20 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/conversations') result = fixtureConversations(state)
       .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
-      .map((c) => ({ ...c, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}),
+      .map((c) => {
+        const msgs = state.messages?.[c.id];
+        const latest = msgs && msgs.length ? msgs[msgs.length - 1] : null;
+        const preview = latest && Number(latest.createdAt || 0) >= Number(c.lastMessage?.createdAt || 0)
+          ? { lastMessage: { text: latest.text, translation: latest.translation ?? null, direction: latest.direction, createdAt: latest.createdAt }, lastMessageAt: Math.max(Number(c.lastMessageAt || 0), Number(latest.createdAt || 0)) }
+          : {};
+        return ({ ...c, ...preview, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}),
         ...(state.unreadIds?.[c.id] !== undefined ? { unread: state.unreadIds[c.id] } : {}),
         muted: state.mutedIds ? state.mutedIds.has(c.id) : c.muted,
         archived: state.archivedIds ? state.archivedIds.has(c.id) : c.archived,
         contact: { ...c.contact,
         ...(state.sameNames ? { name: 'Shared display name' } : {}),
         ...(state.avatars?.[c.id] ? { avatar: state.avatars[c.id] } : {}),
-      } }));
+      } }); });
     else if (endpoint === '/avatar') {
       state.avatarRequests = (state.avatarRequests ?? 0) + 1;
       res.writeHead(404).end('expired');
@@ -854,6 +860,62 @@ test('choosing 跟随对方 detects the customer language and translates into it
   await page.click('.composer-input .btn-translate, .composer-input .icon-btn.accent');
   const request = await translation;
   assert.equal(JSON.parse(request.postData() || '{}').target, 'pt', 'the draft translates into the detected customer language');
+});
+test('sending a message updates the conversation list preview immediately, without relying on WS echoes', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false };
+  t.after(() => scenario.holdSend?.release.resolve());
+  await page.type('.composer-input textarea', 'Preview should update now');
+  await page.keyboard.press('Enter');
+  await scenario.holdSend.started.promise;
+  // Optimistic bubble + list preview appear before the server even answers.
+  await page.waitForFunction(() => [...document.querySelectorAll('.conv')].some((el) => el.textContent.includes('Preview should update now')));
+  scenario.holdSend.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Preview should update now'));
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const row = await page.evaluate(() => [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'))?.textContent || '');
+  assert.match(row, /Preview should update now/, 'the list keeps the newest sent message after the list refresh');
+});
+
+test('emoji category tabs are all visible and switching starts the list at the top', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.click('[data-emoji-toggle]');
+  await page.waitForSelector('.emoji-pop');
+  const check = async () => {
+    const layout = await page.evaluate(() => {
+      const pop = document.querySelector('.emoji-pop').getBoundingClientRect();
+      const tabs = [...document.querySelectorAll('.emoji-tabs button')];
+      const bar = document.querySelector('.emoji-tabs');
+      return {
+        count: tabs.length,
+        clipped: tabs.filter((b) => { const r = b.getBoundingClientRect(); return r.width < 12 || r.height < 14 || r.left < pop.left - 1 || r.right > pop.right + 1 || r.bottom > pop.bottom + 1; }).length,
+        sw: bar.scrollWidth, cw: bar.clientWidth,
+      };
+    });
+    assert.equal(layout.count, 11);
+    assert.equal(layout.clipped, 0, 'every category button is fully inside the panel');
+    assert.ok(layout.sw <= layout.cw + 1, 'category row does not overflow horizontally');
+    await page.evaluate(() => { const g = document.querySelector('.emoji-grid.tall'); g.scrollTop = 120; [...document.querySelectorAll('.emoji-tabs button')].find((b) => b.title === '动物').click(); });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const after = await page.evaluate(() => { const g = document.querySelector('.emoji-grid.tall'); return { top: g.scrollTop, h: g.clientHeight, cells: g.querySelectorAll('.emoji-cell').length, label: [...document.querySelectorAll('.emoji-cat-label')].pop()?.textContent || '' }; });
+    assert.equal(after.top, 0, 'the new category starts at the top');
+    assert.ok(after.h >= 90, `the grid keeps usable height (${after.h})`);
+    assert.ok(after.cells > 40);
+    assert.match(after.label, /动物/);
+  };
+  await check();
+  await page.keyboard.press('Escape');
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  await page.waitForSelector('.conv');
+  await page.click('.conv');
+  await page.waitForSelector('[data-emoji-toggle]');
+  await page.click('[data-emoji-toggle]');
+  await page.waitForSelector('.emoji-pop');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await page.evaluate(() => [...document.querySelectorAll('.emoji-tabs button')][0].click());
+  await check();
 });
 test('the mic button records and sends a voice message', async (t) => {
   const page = await pageFor(t);

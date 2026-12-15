@@ -1439,6 +1439,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   overflow: hidden;
 }
 .emoji-head {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1455,29 +1456,42 @@ ul { margin: 0; padding: 0; list-style: none; }
   font-size: 13px;
 }
 .emoji-tabs {
+  /* Category buttons used to be a shrinking, horizontally clipped strip: the
+   * last categories were cut off and the row collapsed to a sliver. Wrap all
+   * of them and never let the flex column squash the row. */
+  flex: none;
   display: flex;
-  gap: 2px;
-  padding: 6px 8px 0;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  gap: 2px 1px;
+  padding: 6px 6px 0;
+  overflow: visible;
 }
-.emoji-tabs::-webkit-scrollbar { display: none; }
 .emoji-tabs button {
+  flex: 0 0 auto;
   border: 0;
   border-radius: 6px;
   background: transparent;
   font-size: 17px;
-  padding: 3px 6px;
+  line-height: 1.25;
+  padding: 3px 5px;
 }
 .emoji-tabs button.on { background: var(--wa-green-soft); }
 .emoji-grid {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(8, 1fr);
+  align-content: start;
   gap: 2px;
   padding: 8px;
+}
+/* "最近使用" is a compact strip; it must not steal half the panel height
+ * from the main category grid. */
+.emoji-grid.recent {
+  flex: none;
+  max-height: 88px;
+  padding: 2px 8px 6px;
 }
 .emoji-cell {
   border: 0;
@@ -1489,13 +1503,14 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .emoji-cell:hover { background: var(--wa-hover); }
 .emoji-cat-label {
+  flex: none;
   grid-column: 1 / -1;
-  padding: 4px 2px;
+  padding: 4px 10px 2px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--wa-text-2);
 }
-.emoji-hint { padding: 6px 10px; font-size: 11.5px; color: var(--wa-text-3); }
+.emoji-hint { flex: none; padding: 6px 10px; font-size: 11.5px; color: var(--wa-text-3); }
 
 /* 空状态 */
 .empty-chat {

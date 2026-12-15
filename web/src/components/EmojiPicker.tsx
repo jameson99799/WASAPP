@@ -188,6 +188,7 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
     }
   });
   const panelRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -212,6 +213,12 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
   useEffect(() => {
     if (!open) setQuery('');
   }, [open]);
+
+  // Switching category (or search) must start from the top of the new list:
+  // keeping the previous scroll offset made the new category look cut off.
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.scrollTop = 0;
+  }, [category, query, open]);
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -261,7 +268,7 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
       {recent.length > 0 && !query && (
         <>
           <div className="emoji-cat-label">最近使用</div>
-          <div className="emoji-grid">
+          <div className="emoji-grid recent">
             {recent.map((emoji) => (
               <button key={`recent-${emoji}`} className="emoji-cell" onClick={() => pick(emoji)}>{emoji}</button>
             ))}
@@ -281,7 +288,7 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
         ))}
       </div>
       <div className="emoji-cat-label">{query ? `搜索结果 ${visible.length} 个` : CATEGORIES.find((c) => c.id === category)?.name}</div>
-      <div className="emoji-grid tall">
+      <div className="emoji-grid tall" ref={gridRef}>
         {visible.map((emoji) => (
           <button key={emoji} className="emoji-cell" onClick={() => pick(emoji)}>{emoji}</button>
         ))}
