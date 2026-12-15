@@ -360,10 +360,11 @@ export function ConversationList(props: Props) {
                   </span>
                   <span className="conv-meta">
                     {last?.translation && <span className="mini-tag">译</span>}
-                    {/* Muted / archived chats keep the 静音 · 归档 tag but no
-                        numeric badge: WhatsApp hides the count there too, and a
-                        muted night of messages must not look like a backlog. */}
-                    {c.unread > 0 && !c.muted && !c.archived && (
+                    {/* Muted chats keep a count, styled grey (.muted-chat .badge) —
+                        the operator can still see there are new messages, it just
+                        does not shout. Archived chats live in their own tab with no
+                        count. The navigation total skips both. */}
+                    {c.unread > 0 && !c.archived && (
                       <span className="badge">{c.unread > 99 ? '99+' : c.unread}</span>
                     )}
                   </span>

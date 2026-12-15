@@ -1381,8 +1381,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     );
   }, [conversations, query]);
 
-  // Muted and archived chats do not raise notifications, so they must not
-  // inflate the nav badge either (their rows show no count by design).
+  // WhatsApp's own unread totals skip muted conversations (they still show a
+  // grey count on their own row) and archived ones live outside the inbox.
   const unreadTotal = useMemo(
     () => conversations.reduce((n, c) => n + (c.muted || c.archived ? 0 : c.unread), 0),
     [conversations],

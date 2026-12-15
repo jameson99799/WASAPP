@@ -2020,14 +2020,19 @@ test('muted conversations never raise notifications', async (t) => {
   assert.ok(log.every((t) => !t.includes('Customer A')), JSON.stringify(log));
 });
 
-test('muted and archived chats keep the 静音/归档 tag but no unread count', async (t) => {
+test('muted chats keep a grey count badge but are excluded from the nav total', async (t) => {
   const page = await pageFor(t, { muteChatA: true, unreadChatA: 4 });
   await page.waitForFunction(() => document.querySelector('.conv.muted-chat'));
   const muted = await page.$eval('.conv.muted-chat', (el) => ({
     badge: el.querySelector('.badge') ? el.querySelector('.badge').textContent : null,
     text: el.textContent || '',
   }));
-  assert.equal(muted.badge, null, 'a muted chat shows no unread count');
+  assert.equal(muted.badge, '4', 'a muted chat keeps the grey count badge');
+  assert.equal(
+    await page.$eval('.conv.muted-chat .badge', (el) => getComputedStyle(el).backgroundColor),
+    'rgb(154, 165, 173)',
+    'the muted badge is grey, not the loud green',
+  );
   assert.match(muted.text, /静音/, 'the mute tag stays');
   assert.deepEqual(
     await page.evaluate(() => [...document.querySelectorAll('.nav-badge')].map((el) => el.textContent)),
