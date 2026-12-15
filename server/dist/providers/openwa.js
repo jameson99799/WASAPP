@@ -472,8 +472,11 @@ export async function listMessagesPage(account, sessionId, chatId, limit = 100, 
     };
 }
 /** Address-book contacts (names + profile picture URLs). */
-export async function listContacts(account, sessionId, limit = 1000) {
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts?limit=${Math.min(Math.max(limit, 1), 1000)}`);
+export async function listContacts(account, sessionId, limit = 1000, offset = 0) {
+    const query = new URLSearchParams({ limit: String(Math.min(Math.max(limit, 1), 1000)) });
+    if (offset > 0)
+        query.set('offset', String(offset));
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/contacts?${query.toString()}`);
     return asArray(data, 'contacts');
 }
 /** Batch pictures. A timeout can omit later ids; those need a smaller retry. */
@@ -1772,9 +1775,21 @@ export const openWaProvider = {
             fromMe: Boolean(message?.fromMe ?? message?.key?.fromMe ?? data?.fromMe ?? data?.key?.fromMe ?? false),
             timestamp: toMillis(message?.timestamp ?? data?.timestamp),
             isGroup,
-            senderName: isGroup ? message?.pushName ?? data?.pushName ?? data?.chatName ?? message?.chatName ?? undefined : undefined,
-            senderId: isGroup ? message?.key?.participant ?? data?.author ?? message?.author ?? message?.participant ?? undefined : undefined,
-            senderPhone: String(data?.senderPhone ?? data?.contact?.number ?? '').replace(/\D/g, '') || undefined,
+            senderName: isGroup
+                ? data?.contact?.pushName ??
+                    message?.contact?.pushName ??
+                    data?.contact?.name ??
+                    message?.contact?.name ??
+                    message?.pushName ??
+                    data?.pushName ??
+                    data?.chatName ??
+                    message?.chatName ??
+                    undefined
+                : undefined,
+            senderId: isGroup
+                ? message?.key?.participant ?? data?.author ?? message?.author ?? data?.participant ?? message?.participant ?? undefined
+                : undefined,
+            senderPhone: String(data?.senderPhone ?? message?.senderPhone ?? data?.contact?.number ?? '').replace(/\D/g, '') || undefined,
             mentions: Array.isArray(data?.mentionedIds)
                 ? data.mentionedIds.map((id) => String(id))
                 : Array.isArray(message?.mentionedIds)

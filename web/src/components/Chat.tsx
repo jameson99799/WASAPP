@@ -526,8 +526,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         const d = await get<ConversationDetails>(`/conversations/${conversation.id}/details${suffix}`);
         if (cancelled || request !== requestId) return;
         setDetails(d);
-        if (d.refreshing || (d.isGroup && d.participants.length === 0 && !d.error && attempt < 4)) {
-          timer = window.setTimeout(() => void load(attempt + 1), 1600);
+        const stillLoading = d.refreshing || (d.isGroup && d.participants.length === 0);
+        if (stillLoading && attempt < 24) {
+          // While the server refreshes, poll fast; after a failure it backs off
+          // to 30 s, so a 5 s tick picks the retry up as soon as it starts.
+          timer = window.setTimeout(() => void load(attempt + 1), d.refreshing ? 1600 : 5000);
         }
       } catch {
         if (!cancelled && attempt < 4) {
@@ -2565,7 +2568,18 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                     </div>
                   </button>
                 ))}
-                {participants.length === 0 && <p className="muted">正在读取群成员…</p>}
+                {participants.length === 0 && (
+                  details?.error ? (
+                    <div className="wa-participants-error">
+                      <p className="form-error">群成员读取失败：{details.error}</p>
+                      <button className="btn-mini" onClick={() => setDetailsRetry((n) => n + 1)}>
+                        重试
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="muted">正在读取群成员…</p>
+                  )
+                )}
               </div>
             </>
           )}

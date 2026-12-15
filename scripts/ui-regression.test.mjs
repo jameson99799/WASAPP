@@ -258,6 +258,10 @@ const server = createServer(async (req, res) => {
     }
     else if (/^\/messages\/[^/]+\/media$/.test(endpoint) && req.method === 'GET') {
       state.mediaReads = (state.mediaReads ?? 0) + 1;
+      if (state.holdMediaRead) {
+        if (state.holdMediaRead.onStart) state.holdMediaRead.onStart();
+        await state.holdMediaRead.promise;
+      }
       if (state.mediaFailure) {
         status = 502;
         result = { error: '媒体不可用', detail: 'fixture: media copy missing' };
@@ -669,6 +673,49 @@ test('a group sender never inherits the name or picture of a phone with the same
   assert.doesNotMatch(await page.$eval('.sender-line', (el) => el.textContent), /Wrong phone/);
 });
 
+test('the group info panel lists the members with their names', async (t) => {
+  const page = await pageFor(t);
+  scenario.groupDetails = {
+    isGroup: true,
+    participants: [
+      { id: 'ct-a', jid: '15550001111@c.us', waId: '15550001111', lid: '123456789012345', lids: ['123456789012345'], name: 'Alice', pushName: 'Alice', number: '15550001111', avatar: null, isAdmin: true, isSuperAdmin: false, isMe: false },
+      { id: 'ct-b', jid: '15550002222@c.us', waId: '15550002222', lid: null, lids: [], name: 'Bob', pushName: 'Bob', number: '15550002222', avatar: null, isAdmin: false, isSuperAdmin: false, isMe: false },
+    ],
+    senderPhones: {},
+    senderAvatars: {},
+  };
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForResponse((res) => new URL(res.url()).pathname === '/api/conversations');
+  await openChat(page, 'A');
+  await page.click('.chat-identity');
+  await page.waitForSelector('.wa-participant');
+  assert.deepEqual(
+    await page.evaluate(() => [...document.querySelectorAll('.wa-participant strong')].map((el) => el.textContent)),
+    ['Alice', 'Bob'],
+  );
+  await page.click('.wa-participant');
+  await page.waitForFunction(() => [...document.querySelectorAll('.sheet')].some((el) => el.textContent?.includes('群成员信息') && el.textContent?.includes('Alice')));
+});
+
+test('an empty failed group roster shows the reason and a retry that reloads it', async (t) => {
+  const page = await pageFor(t);
+  scenario.groupDetails = { isGroup: true, participants: [], error: '群成员资料暂时不可用，请重试', refreshing: false, senderPhones: {}, senderAvatars: {} };
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForResponse((res) => new URL(res.url()).pathname === '/api/conversations');
+  await openChat(page, 'A');
+  await page.click('.chat-identity');
+  await page.waitForSelector('.wa-participants-error');
+  assert.match(await page.$eval('.wa-participants-error', (el) => el.textContent), /群成员资料暂时不可用/);
+  scenario.groupDetails = {
+    isGroup: true,
+    participants: [{ id: 'ct-c', jid: '15550003333@c.us', waId: '15550003333', lid: null, lids: [], name: 'Carol', pushName: 'Carol', number: '15550003333', avatar: null, isAdmin: false, isSuperAdmin: false, isMe: false }],
+    senderPhones: {},
+    senderAvatars: {},
+  };
+  await page.evaluate(() => [...document.querySelectorAll('.wa-participants-error button')].find((el) => el.textContent.includes('重试')).click());
+  await page.waitForFunction(() => document.querySelector('.wa-participant strong')?.textContent === 'Carol');
+  assert.equal(await page.$('.wa-participants-error'), null);
+});
 test('legacy file attachments render their filename as a document card', async (t) => {
   const page = await pageFor(t);
   scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'zip'), type: 'file', filename: 'photo.zip', mimetype: 'audio/ogg' });

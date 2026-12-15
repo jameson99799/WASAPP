@@ -4517,48 +4517,244 @@ function memberJid(value) {
     const id = String(raw).replace(/:\d+(?=@)/, '').replace(/@s\.whatsapp\.net$/i, '@c.us');
     return id.includes('@') ? id : id ? `${id}@${id.length >= 14 ? 'lid' : 'c.us'}` : '';
 }
-function localGroupParticipant(accountId, raw) {
-    const jid = memberJid(raw.id ?? raw.waId);
-    const digits = jid.split('@')[0];
-    const lid = /@lid$/i.test(jid) ? digits : '';
-    const explicitPhone = phoneDigits(raw.number);
-    const confirmedPhone = explicitPhone && (!lid || explicitPhone !== digits) ? explicitPhone : '';
-    const contacts = getDb().prepare('SELECT * FROM contacts WHERE account_id = ? AND (wa_id IN (?, ?, ?) OR lid = ?)')
-        .all(accountId, jid, lid ? '' : digits, confirmedPhone || '__no_phone__', lid || '__no_lid__');
-    const existing = contacts.find((c) => lid
-        ? c.lid === lid || c.wa_id === jid || (confirmedPhone && c.wa_id === confirmedPhone && c.lid !== confirmedPhone)
-        : !(c.lid === digits && c.wa_id === digits)) ?? null;
-    const phone = lid
-        ? (explicitPhone && explicitPhone !== digits ? explicitPhone : existing && existing.wa_id !== digits && !existing.wa_id.includes('@lid') ? phoneDigits(existing.wa_id) : '')
-        : explicitPhone || digits;
-    const name = [raw.name, raw.pushName, existing?.name, existing?.push_name].map((s) => String(s ?? '').trim()).find((s) => s && s !== '?' && !/^[+\d\s()@.\-]+$/.test(s));
+/** A real person name: not empty, not '?', not phone-ish and not a raw JID. */
+function personName(value) {
+    const s = String(value ?? '').trim();
+    if (!s || s === '?')
+        return '';
+    if (/^[+\d\s()@.\-]+$/.test(s))
+        return '';
+    if (/@(c\.us|lid|s\.whatsapp\.net|g\.us)$/i.test(s))
+        return '';
+    return s;
+}
+/** Member rows that came from a sender/placeholder carry no usable name until one is learned. */
+function hasRealMemberName(m) {
+    const n = String(m.name ?? '').trim();
+    return n !== '' && n !== '群成员' && Boolean(personName(n));
+}
+function directoryEntryOf(c) {
+    const id = memberJid(c?.id ?? '');
+    const isLid = /@lid$/i.test(id);
+    const idDigits = id.split('@')[0] ?? '';
+    const number = phoneDigits(c?.number);
     return {
-        id: existing?.id ?? jid, jid, waId: phone || jid,
-        lid: lid || existing?.lid || null,
-        lids: Array.from(new Set([lid, existing?.lid, ...(raw.lids ?? [])].filter(Boolean))),
-        name: name || phone || '群成员', pushName: raw.pushName || existing?.push_name || null,
-        number: phone || null, avatar: raw.avatar || raw.profilePicUrl || existing?.avatar || null,
-        isAdmin: Boolean(raw.isAdmin), isSuperAdmin: Boolean(raw.isSuperAdmin), isMe: Boolean(raw.isMe),
+        id,
+        lid: isLid ? idDigits : '',
+        phone: isLid ? (number && number !== idDigits ? number : '') : number,
+        name: personName(c?.name),
+        pushName: personName(c?.pushName ?? c?.notify),
+        avatar: /^https?:\/\//i.test(String(c?.profilePicUrl ?? '')) ? String(c.profilePicUrl) : '',
     };
+}
+function applyDirectoryEntry(m, entry) {
+    if (entry.name)
+        m.name = entry.name;
+    else if (!hasRealMemberName(m) && entry.pushName)
+        m.name = entry.pushName;
+    if (entry.pushName)
+        m.pushName = entry.pushName;
+    if (entry.avatar && !m.avatar)
+        m.avatar = entry.avatar;
+    if (entry.phone && !m.number) {
+        m.number = entry.phone;
+        m.waId = entry.phone;
+    }
+    if (entry.lid && entry.lid !== m.lid && !(m.lids ?? []).includes(entry.lid)) {
+        m.lids = [...(m.lids ?? []), entry.lid];
+    }
+    if (!m.lid && entry.lid)
+        m.lid = entry.lid;
+}
+/**
+ * Normalizes one group roster row (gateway participant, saved participant or a
+ * message sender) against the local contact book.
+ *
+ * OpenWA's group participant ids are `<phone>@c.us`, or `<lid>@lid` when the
+ * phone is unknown, and for a `@lid` participant `number` holds the LID's own
+ * digits (not a phone). Keeping those rules straight here is what prevents the
+ * same person from appearing once as a phone member and once as a LID member.
+ */
+function localGroupParticipant(accountId, raw) {
+    const jid = memberJid(raw.jid ?? raw.id ?? raw.waId ?? '');
+    const digits = jid.split('@')[0] ?? '';
+    const isLidJid = /@lid$/i.test(jid);
+    const rawNumber = phoneDigits(raw.number);
+    let lid = isLidJid ? digits : phoneDigits(raw.lid ?? (Array.isArray(raw.lids) ? raw.lids[0] : ''));
+    const explicitPhone = isLidJid
+        ? rawNumber && rawNumber !== digits ? rawNumber : ''
+        : rawNumber || (/@c\.us$/i.test(jid) ? digits : '');
+    // A privacy id must never pick up a same-digit phone contact by accident.
+    const contacts = getDb()
+        .prepare("SELECT * FROM contacts WHERE account_id = ? AND (wa_id IN (?, ?, ?) OR (lid IS NOT NULL AND lid != '' AND lid = ?))")
+        .all(accountId, jid, isLidJid ? '' : digits, explicitPhone || '__no_phone__', lid || '__no_lid__');
+    const existing = contacts.find((c) => {
+        if (isLidJid) {
+            if (lid && c.lid && phoneDigits(c.lid) === lid)
+                return true;
+            if (c.wa_id === jid)
+                return true;
+            if (explicitPhone && c.wa_id === explicitPhone && c.lid !== explicitPhone)
+                return true;
+            return false;
+        }
+        // Phone-dialect: never match a privacy contact that merely shares the digits.
+        return !(c.lid === digits && c.wa_id === digits) && (c.wa_id === jid || c.wa_id === digits || (explicitPhone !== '' && c.wa_id === explicitPhone));
+    }) ?? null;
+    let phone = explicitPhone;
+    if (!phone && isLidJid) {
+        if (existing && existing.wa_id && !/@lid$/i.test(existing.wa_id)) {
+            const mapped = phoneDigits(existing.wa_id);
+            if (mapped && mapped !== digits)
+                phone = mapped;
+        }
+        if (!phone)
+            phone = accountLidPhone(accountId, digits) || '';
+    }
+    if (!phone && !isLidJid)
+        phone = digits;
+    if (!lid && existing?.lid)
+        lid = phoneDigits(existing.lid);
+    const lids = Array.from(new Set([
+        lid,
+        ...(Array.isArray(raw.lids) ? raw.lids.map((v) => phoneDigits(v)) : []),
+        ...(existing?.lid ? [phoneDigits(existing.lid)] : []),
+    ].filter((v) => Boolean(v) && v !== phone)));
+    const saved = personName(raw.name);
+    const pushIn = personName(raw.pushName ?? raw.notify);
+    const existingName = existing && personName(existing.name) && personName(existing.name) !== phoneDigits(existing.wa_id) ? personName(existing.name) : '';
+    const existingPush = personName(existing?.push_name);
+    const pushName = pushIn || existingPush || null;
+    const display = saved || pushIn || existingName || existingPush || '';
+    const name = display || phone || (isLidJid ? '群成员' : digits) || '群成员';
+    const waId = phone || jid;
+    return {
+        id: existing?.id ?? jid,
+        jid,
+        waId,
+        lid: lid || null,
+        lids,
+        name,
+        pushName,
+        number: phone || null,
+        avatar: raw.avatar || raw.profilePicUrl || existing?.avatar || null,
+        isAdmin: Boolean(raw.isAdmin),
+        isSuperAdmin: Boolean(raw.isSuperAdmin),
+        isMe: Boolean(raw.isMe),
+    };
+}
+function groupMemberKey(m) {
+    if (m.number)
+        return `p:${m.number}`;
+    if (m.lid)
+        return `l:${m.lid}`;
+    return `j:${m.jid}`;
+}
+function mergeGroupMember(a, b) {
+    let namePick = '';
+    if (hasRealMemberName(a))
+        namePick = a.name;
+    else if (hasRealMemberName(b))
+        namePick = b.name;
+    if (!namePick)
+        namePick = personName(a.pushName) || personName(b.pushName) || a.name || b.name;
+    const pushName = personName(a.pushName) || personName(b.pushName) || a.pushName || b.pushName || null;
+    const number = a.number || b.number || null;
+    const lids = Array.from(new Set([...a.lids, ...b.lids, ...(a.lid ? [a.lid] : []), ...(b.lid ? [b.lid] : [])].filter(Boolean)));
+    const lid = a.lid || b.lid || lids[0] || null;
+    const jid = !/@lid$/i.test(a.jid) ? a.jid : !/@lid$/i.test(b.jid) ? b.jid : a.jid || b.jid;
+    return {
+        ...a,
+        ...b,
+        id: [a.id, b.id].find((v) => v && /^ct[-_]/.test(v)) ?? a.id ?? b.id,
+        jid,
+        waId: number || jid,
+        lid,
+        lids,
+        name: namePick || number || '群成员',
+        pushName,
+        number,
+        avatar: a.avatar || b.avatar || null,
+        isAdmin: Boolean(a.isAdmin || b.isAdmin),
+        isSuperAdmin: Boolean(a.isSuperAdmin || b.isSuperAdmin),
+        isMe: Boolean(a.isMe || b.isMe),
+    };
+}
+/**
+ * Collapses members that are the same person (phone-dialect participant plus
+ * the LID sender of their messages, or two gateway rows for one number).
+ * `extras` only enrich an existing member unless `allowNew` is set.
+ */
+function dedupeGroupMembers(base, extras = [], allowNew = true) {
+    const byKey = new Map();
+    const byPhone = new Map();
+    const byLid = new Map();
+    const remember = (key, m) => {
+        if (m.number)
+            byPhone.set(m.number, key);
+        for (const l of m.lids)
+            byLid.set(l, key);
+        if (m.lid)
+            byLid.set(m.lid, key);
+    };
+    const findKey = (m) => {
+        const own = groupMemberKey(m);
+        if (byKey.has(own))
+            return own;
+        if (m.number && byPhone.has(m.number))
+            return byPhone.get(m.number);
+        for (const l of [...m.lids, ...(m.lid ? [m.lid] : [])]) {
+            if (byLid.has(l))
+                return byLid.get(l);
+        }
+        // A phone-dialect member can also be matched by the LID list of an existing member.
+        if (m.lids.some((l) => byLid.has(l)))
+            return byLid.get(m.lids.find((l) => byLid.has(l)));
+        return undefined;
+    };
+    const add = (m, create) => {
+        const hit = findKey(m);
+        if (hit) {
+            const merged = mergeGroupMember(byKey.get(hit), m);
+            byKey.set(hit, merged);
+            remember(hit, merged);
+            return;
+        }
+        if (!create)
+            return;
+        const key = groupMemberKey(m);
+        byKey.set(key, m);
+        remember(key, m);
+    };
+    for (const m of base)
+        add(m, true);
+    for (const m of extras)
+        add(m, allowNew);
+    return [...byKey.values()];
 }
 function localGroupDetails(conv, previous) {
     const db = getDb();
-    const participants = new Map();
-    for (const p of previous?.participants ?? []) {
-        const mapped = localGroupParticipant(conv.account_id, { ...p, id: p.jid || (p.lid && !p.number ? `${p.lid}@lid` : p.waId) });
-        participants.set(mapped.jid, mapped);
-    }
-    const senders = db.prepare('SELECT sender_id, sender_name, sender_phone FROM messages WHERE conversation_id = ? AND sender_id IS NOT NULL ORDER BY created_at DESC LIMIT 1000')
+    const roster = (previous?.participants ?? [])
+        .map((p) => localGroupParticipant(conv.account_id, {
+        ...p,
+        id: p.jid || (p.lid && !p.number ? `${p.lid}@lid` : p.waId),
+    }))
+        .filter((p) => p.jid);
+    // The gateway roster is authoritative. Message senders only ENRICH matching
+    // members (name, LID, phone); a former member who once spoke must not show up
+    // as an extra row in a group they already left. Without any roster (gateway
+    // slow or unavailable) the senders are the only names we have, so they stand in.
+    const senders = db
+        .prepare('SELECT sender_id, sender_name, sender_phone FROM messages WHERE conversation_id = ? AND sender_id IS NOT NULL ORDER BY created_at DESC LIMIT 1000')
         .all(conv.id);
-    for (const row of senders) {
-        const jid = memberJid(row.sender_id);
-        if (!participants.has(jid))
-            participants.set(jid, localGroupParticipant(conv.account_id, { id: jid, pushName: row.sender_name, number: row.sender_phone }));
-    }
+    const senderMembers = senders
+        .map((row) => localGroupParticipant(conv.account_id, { id: row.sender_id, pushName: row.sender_name, number: row.sender_phone }))
+        .filter((m) => m.jid);
+    const participants = roster.length > 0 ? dedupeGroupMembers(roster, senderMembers, false) : dedupeGroupMembers(senderMembers);
     const contact = conversationDto(conv.id)?.contact ?? null;
     const senderAvatars = {};
     const senderPhones = {};
-    for (const p of participants.values()) {
+    for (const p of participants) {
         // Keep typed keys; a private ID is never a same-digit phone alias.
         if (p.avatar)
             senderAvatars[p.jid] = p.avatar;
@@ -4568,10 +4764,12 @@ function localGroupDetails(conv, previous) {
     const counts = db.prepare("SELECT SUM(starred = 1) AS starred, SUM(type IN ('image','video')) AS media FROM messages WHERE conversation_id = ?").get(conv.id);
     return {
         isGroup: true, contact, group: previous?.group ?? { id: conv.wa_chat_id, name: contact?.name ?? '', description: contact?.about ?? '', picture: contact?.avatar ?? null },
-        participants: [...participants.values()], senderAvatars, senderPhones,
+        participants, senderAvatars, senderPhones,
         starredCount: counts.starred || 0, mediaCount: counts.media || 0,
     };
 }
+/** IDs whose by-id name lookup recently came back empty; avoids re-asking every refresh. */
+const groupNameLookupMiss = new Map();
 /** Returns local group data immediately; shared gateway reads enrich it later. */
 export async function getConversationDetails(conversationId, force = false) {
     const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
@@ -4623,6 +4821,10 @@ export async function getConversationDetails(conversationId, force = false) {
                 return;
             current.details = details;
             setSetting(key, JSON.stringify(details));
+            // Names that neither the roster nor the address book knew are filled in
+            // by the by-id contact route afterwards, so a large group does not wait
+            // on dozens of paced reads before it appears.
+            void enrichNamelessMembers(conversationId).catch(() => { });
         }).catch((e) => { current.error = e.message || '群成员资料读取失败'; }).finally(() => {
             current.refreshing = false;
             current.at = Date.now();
@@ -4668,33 +4870,67 @@ async function refreshConversationDetails(conversationId) {
     assertGroupExists();
     if (!info)
         throw new Error('群成员资料暂时不可用，请重试');
-    const rawParticipants = (Array.isArray(info?.participants) ? info.participants : []).map((p) => typeof p === 'string' ? { id: p } : { ...p, id: memberJid(p.id) });
+    const rawList = Array.isArray(info?.participants) ? info.participants : [];
+    const initialMembers = dedupeGroupMembers(rawList
+        .map((p) => localGroupParticipant(fresh.account_id, typeof p === 'string' ? { id: p } : { ...p, id: memberJid(p.id ?? p.jid) }))
+        .filter((m) => m.jid));
     const state = groupDetailsCache.get(`groupDetails:${fresh.account_id}:${fresh.id}`);
-    const publishMembers = () => {
+    const publishMembers = (members) => {
         assertGroupExists();
         if (!state)
             return;
-        state.details = localGroupDetails(fresh, { ...state.details, participants: rawParticipants.map((p) => localGroupParticipant(fresh.account_id, p)) });
+        state.details = localGroupDetails(fresh, { ...state.details, participants: members });
         broadcast({ type: 'conversation.details', conversationId: fresh.id });
     };
-    publishMembers();
-    const { getProfilePictures, getProfilePicture, listContacts } = await import('./providers/openwa.js');
-    // One directory read replaces the old per-member phone/LID query chain.
-    const directory = await listContacts(pa, sessionId, 1000).catch(() => []);
-    assertGroupExists();
-    for (const p of rawParticipants) {
-        const found = directory.find((c) => memberJid(c.id) === memberJid(p.id));
-        if (found) {
-            p.name ||= found.name;
-            p.pushName ||= found.pushName;
-            if (!/@lid$/i.test(p.id) || String(found.number) !== String(p.id).split('@')[0])
-                p.number ||= found.number;
-            p.avatar ||= found.profilePicUrl;
+    publishMembers(initialMembers);
+    const { getProfilePictures, getProfilePicture, listContacts, getContactById } = await import('./providers/openwa.js');
+    // OpenWA on Baileys lists only the saved address book in GET /contacts; a
+    // peer known only by its push name still resolves through GET /contacts/:id.
+    // Page the directory and match members by JID, LID and phone — never by
+    // guessing that a LID's digits are a phone number.
+    const directory = [];
+    try {
+        for (let offset = 0; offset < 3000; offset += 1000) {
+            const page = await listContacts(pa, sessionId, 1000, offset);
+            assertGroupExists();
+            if (!Array.isArray(page) || page.length === 0)
+                break;
+            directory.push(...page);
+            if (page.length < 1000)
+                break;
         }
     }
-    publishMembers();
+    catch {
+        /* the directory is optional: the roster already painted */
+    }
+    const byId = new Map();
+    const byLid = new Map();
+    const byPhone = new Map();
+    for (const c of directory) {
+        const entry = directoryEntryOf(c);
+        if (!entry.id)
+            continue;
+        if (!byId.has(entry.id))
+            byId.set(entry.id, entry);
+        if (entry.lid && !byLid.has(entry.lid))
+            byLid.set(entry.lid, entry);
+        if (entry.phone && !byPhone.has(entry.phone))
+            byPhone.set(entry.phone, entry);
+    }
+    let members = initialMembers;
+    for (const p of members) {
+        const pLid = p.lid || (/@lid$/i.test(p.jid) ? p.jid.split('@')[0] : '');
+        const entry = byId.get(p.jid) ||
+            (p.number ? byId.get(`${p.number}@c.us`) : undefined) ||
+            (pLid ? byLid.get(pLid) : undefined) ||
+            (p.number ? byPhone.get(p.number) : undefined);
+        if (entry)
+            applyDirectoryEntry(p, entry);
+    }
+    members = dedupeGroupMembers(members);
+    publishMembers(members);
     const senderRows = db
-        .prepare('SELECT id, wa_message_id, sender_id, sender_name, text, mentions_json FROM messages WHERE conversation_id = ?')
+        .prepare('SELECT id, wa_message_id, sender_id, sender_name, sender_phone, text, mentions_json FROM messages WHERE conversation_id = ?')
         .all(resolvedId);
     const senderIds = new Set(senderRows.map((row) => String(row.sender_id ?? '')).filter(Boolean));
     const missingSenderIds = senderRows
@@ -4720,7 +4956,16 @@ async function refreshConversationDetails(conversationId) {
             }
         }
     }
-    const ids = [...new Set([...rawParticipants.map((p) => memberJid(p.id)), ...[...senderIds].map(memberJid)])].filter(Boolean);
+    // Message senders that match a roster member enrich that member's name and
+    // LID (a LID sender whose phone is known collapses onto the phone member).
+    const messageMembers = senderRows
+        .map((row) => localGroupParticipant(fresh.account_id, { id: row.sender_id, pushName: row.sender_name, number: row.sender_phone }))
+        .filter((m) => m.jid);
+    const beforeNames = members.map((m) => `${m.jid}:${m.name}`).join('|');
+    members = dedupeGroupMembers(members, messageMembers, members.length === 0);
+    if (members.map((m) => `${m.jid}:${m.name}`).join('|') !== beforeNames)
+        publishMembers(members);
+    const ids = [...new Set([...members.map((m) => m.jid), ...[...senderIds].map(memberJid)])].filter(Boolean);
     let pics = {};
     try {
         for (let i = 0; i < ids.length; i += 50) {
@@ -4729,14 +4974,14 @@ async function refreshConversationDetails(conversationId) {
             assertGroupExists();
             Object.assign(pics, result);
             for (const id of chunk) {
-                const member = rawParticipants.find((p) => memberJid(p.id) === id);
-                const known = member ? localGroupParticipant(fresh.account_id, member).avatar : null;
+                const member = members.find((p) => p.jid === id);
+                const known = member ? member.avatar : null;
                 if (!pics[id] && !known)
                     pics[id] = await getProfilePicture(pa, sessionId, id).catch(() => null);
                 assertGroupExists();
                 if (member && pics[id]) {
                     member.avatar = pics[id];
-                    publishMembers();
+                    publishMembers(members);
                 }
             }
         }
@@ -4746,49 +4991,57 @@ async function refreshConversationDetails(conversationId) {
     }
     assertGroupExists();
     const participants = [];
-    for (const p of rawParticipants) {
-        const rawId = memberJid(p.id);
+    for (const m of members) {
+        const rawId = m.jid;
         if (!rawId)
             continue;
-        const local = localGroupParticipant(fresh.account_id, p);
-        const phone = local.number || '';
-        const lidDigits = /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : '';
-        const phoneLids = local.lids;
+        const phone = m.number || '';
+        const display = hasRealMemberName(m) ? m.name : personName(m.pushName) || '';
+        const pushName = personName(m.pushName) || null;
+        const lidDigits = m.lid || (/@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : '');
         const waId = phone || rawId;
-        const pushName = String(p.pushName ?? p.notify ?? '').trim();
+        const avatar = m.avatar || null;
         let existing = db
             .prepare('SELECT * FROM contacts WHERE account_id = ? AND id = ? LIMIT 1')
-            .get(fresh.account_id, local.id);
-        const rawName = String(p.name ?? '').trim();
-        const rawPush = String(pushName ?? '').trim();
-        const name = (rawName && !/^[+\d\s()-]+$/.test(rawName) ? rawName : '') ||
-            (rawPush && !/^[+\d\s()-]+$/.test(rawPush) ? rawPush : '') ||
-            String(existing?.name ?? '').trim() ||
-            waId;
-        const avatar = pics[rawId] || local.avatar || existing?.avatar || null;
+            .get(fresh.account_id, m.id);
+        if (!existing && m.id !== rawId) {
+            existing = db
+                .prepare('SELECT * FROM contacts WHERE account_id = ? AND id = ? LIMIT 1')
+                .get(fresh.account_id, rawId);
+        }
+        const name = display || pushName || phone || (m.lid ? m.name : '') || rawId;
         if (existing) {
             db.prepare(`UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
            push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(?, avatar),
-           lid = COALESCE(NULLIF(?, ''), lid) WHERE id = ?`).run(String(p.name ?? ''), String(p.name ?? ''), pushName, avatar, /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : '', existing.id);
+           lid = COALESCE(NULLIF(?, ''), lid) WHERE id = ?`).run(display, display, pushName ?? '', avatar || existing.avatar || null, lidDigits, existing.id);
+            // A member first stored under its LID can now be confirmed as a phone
+            // contact; only move wa_id when no other row already holds that phone.
+            if (phone && existing.wa_id !== phone && /@lid$/i.test(existing.wa_id)) {
+                const clash = db
+                    .prepare('SELECT id FROM contacts WHERE account_id = ? AND wa_id = ? AND id != ? LIMIT 1')
+                    .get(fresh.account_id, phone, existing.id);
+                if (!clash)
+                    db.prepare('UPDATE contacts SET wa_id = ? WHERE id = ?').run(phone, existing.id);
+            }
         }
         else {
             const id = uid('ct');
-            db.prepare('INSERT INTO contacts (id, account_id, wa_id, name, language, avatar, push_name, lid) VALUES (?,?,?,?,?,?,?,?)').run(id, fresh.account_id, waId, name, 'en', avatar, pushName || null, /@lid$/i.test(rawId) ? rawId.replace(/@.*$/, '') : null);
+            db.prepare('INSERT INTO contacts (id, account_id, wa_id, name, language, avatar, push_name, lid) VALUES (?,?,?,?,?,?,?,?)').run(id, fresh.account_id, waId, name, 'en', avatar, pushName, lidDigits || null);
             existing = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id);
         }
         participants.push({
             id: existing.id,
             jid: rawId,
             waId,
-            lid: lidDigits || existing.lid || phoneLids[0] || null,
-            lids: Array.from(new Set([...(lidDigits ? [lidDigits] : []), ...(existing.lid ? [existing.lid] : []), ...phoneLids])),
+            lid: lidDigits || existing.lid || null,
+            lids: Array.from(new Set([...(lidDigits ? [lidDigits] : []), ...(existing.lid ? [existing.lid] : []), ...m.lids].filter(Boolean))),
             name,
             pushName: pushName || existing.push_name || null,
             number: phone || null,
             avatar,
-            isAdmin: Boolean(p.isAdmin),
-            isSuperAdmin: Boolean(p.isSuperAdmin),
-            isMe: Boolean(p.isMe),
+            isAdmin: m.isAdmin,
+            isSuperAdmin: m.isSuperAdmin,
+            isMe: m.isMe,
         });
     }
     const groupPicture = await provider.getGroupPicture?.(pa, fresh.wa_chat_id);
@@ -4864,6 +5117,95 @@ async function refreshConversationDetails(conversationId) {
             .prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND type IN ('image','video')")
             .get(resolvedId).n,
     };
+}
+/** One enrichment pass per conversation at a time. */
+const groupNameEnriching = new Set();
+/**
+ * OpenWA (Baileys) lists only the saved address book in GET /contacts; a peer
+ * known only by its push name resolves through GET /contacts/:id with
+ * isMyContact:false. Ask that route for the roster members that still have no
+ * real name (bounded, and a miss is remembered for ten minutes), persist what
+ * comes back and broadcast the updated roster as each name lands.
+ */
+async function enrichNamelessMembers(conversationId) {
+    if (groupNameEnriching.has(conversationId))
+        return;
+    const conv = getDb().prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
+    if (!conv || !conv.is_group)
+        return;
+    const account = accountRow(conv.account_id);
+    if (!account || account.provider !== 'openwa')
+        return;
+    const rawKey = `groupDetails:${conv.account_id}:${conv.id}`;
+    const state = groupDetailsCache.get(rawKey);
+    if (!state)
+        return;
+    const targets = (state.details?.participants ?? []).filter((p) => !hasRealMemberName(p) && p.jid);
+    if (targets.length === 0)
+        return;
+    groupNameEnriching.add(conversationId);
+    try {
+        const pa = toProviderAccount(account);
+        const sessionId = String(pa.config.sessionId ?? '');
+        if (!sessionId)
+            return;
+        const { getContactById } = await import('./providers/openwa.js');
+        let lookups = 0;
+        for (const p of targets) {
+            if (lookups >= 40)
+                break;
+            if (!groupDetailsCache.has(rawKey) || !getDb().prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId))
+                break;
+            const missKey = `${conv.account_id}:${p.jid}`;
+            const missedAt = groupNameLookupMiss.get(missKey) ?? 0;
+            if (missedAt && Date.now() - missedAt < 10 * 60_000)
+                continue;
+            lookups += 1;
+            const tryIds = [p.jid, p.number ? `${p.number}@c.us` : ''].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+            let detail = null;
+            for (const cid of tryIds) {
+                detail = await getContactById(pa, sessionId, cid).catch(() => null);
+                if (detail && (personName(detail.name) || personName(detail.pushName)))
+                    break;
+            }
+            if (!getDb().prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId))
+                break;
+            const entry = detail ? directoryEntryOf(detail) : null;
+            const foundName = entry?.name || entry?.pushName || '';
+            if (!entry || (!foundName && !entry.avatar)) {
+                groupNameLookupMiss.set(missKey, Date.now());
+                continue;
+            }
+            const db = getDb();
+            // Persist onto the roster participant and the contact row so the next
+            // read (and any restart) keeps the name.
+            p.name = foundName || p.name;
+            if (entry.pushName)
+                p.pushName = entry.pushName;
+            if (entry.avatar && !p.avatar)
+                p.avatar = entry.avatar;
+            const contact = db
+                .prepare('SELECT * FROM contacts WHERE account_id = ? AND (id = ? OR id = ? OR wa_id = ?) LIMIT 1')
+                .get(conv.account_id, p.id, p.jid, p.waId);
+            if (contact) {
+                const savedName = entry.name && entry.name !== contact.name ? entry.name : '';
+                db.prepare(`UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
+             push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(NULLIF(?, ''), avatar) WHERE id = ?`).run(savedName, savedName, entry.pushName, entry.avatar, contact.id);
+            }
+            const freshConv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
+            state.details = localGroupDetails(freshConv, state.details);
+            try {
+                setSetting(rawKey, JSON.stringify(state.details));
+            }
+            catch {
+                /* cache durability is best effort */
+            }
+            broadcast({ type: 'conversation.details', conversationId });
+        }
+    }
+    finally {
+        groupNameEnriching.delete(conversationId);
+    }
 }
 /** Address-book names + avatars for every conversation of one account. */
 export async function refreshAccountDirectory(accountId) {

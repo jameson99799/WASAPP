@@ -66,7 +66,10 @@ const gateway = createServer(async (req, res) => {
   else if (parts[4] === 'contacts' && parts[5] === 'check') result = { number: parts[6], exists: true, whatsappId: `${parts[6]}@c.us` };
   else if (parts[4] === 'contacts') {
     if (!parts[5] && state.holdDirectory) { state.holdDirectory.started.resolve(); await state.holdDirectory.release.promise; }
-    result = parts[5] ? { id: parts[5] } : state.contacts ?? [];
+    if (parts[5]) {
+      (state.contactLookups ??= []).push(parts[5]);
+      result = state.contactById?.[parts[5]] ?? { id: parts[5] };
+    } else result = state.contacts ?? [];
   }
   else if (parts[4] === 'groups' && parts[6] === 'picture') {
     if (state.holdGroupPicture) { state.holdGroupPicture.started.resolve(); await state.holdGroupPicture.release.promise; }
@@ -422,6 +425,70 @@ test('saved participants are available immediately after a fresh cache load', as
   assert.equal(details.participants[0].avatar, 'https://fixture.invalid/saved.jpg');
 });
 
+test('unsaved group members get their push name from the by-id contact route', async () => {
+  // OpenWA on Baileys lists only the saved address book in GET /contacts; an
+  // unsaved member is resolved through GET /contacts/:id (isMyContact false).
+  const f = fixture({
+    participants: [{ id: '15551112222@c.us', number: '15551112222', isAdmin: false, isSuperAdmin: false }],
+    contacts: [],
+    contactById: { '15551112222@c.us': { id: '15551112222@c.us', pushName: 'Ada Lovelace', isMyContact: false } },
+  }, true);
+  // The roster paints first; the by-id lookup runs in the background and
+  // broadcasts the name when it lands, so poll like the UI (conversation.details).
+  const details = await settledGroup(f);
+  assert.equal(details.participants.length, 1);
+  let named = details;
+  for (let i = 0; i < 80 && !/Ada Lovelace/.test(named.participants[0]?.name ?? ''); i += 1) {
+    await new Promise((r) => setTimeout(r, 20));
+    named = await service.getConversationDetails(f.conv.id);
+  }
+  assert.equal(named.participants[0].name, 'Ada Lovelace');
+  assert.equal(named.participants[0].pushName, 'Ada Lovelace');
+  assert.equal(named.participants[0].number, '15551112222');
+  assert.ok(f.state.contactLookups?.includes('15551112222@c.us'), 'the by-id route was asked');
+});
+
+test('a phone member and the LID sender of their messages are one member, not two', async () => {
+  const lid = '123456789012399@lid';
+  const f = fixture({ participants: [{ id: '15551113333@c.us', number: '15551113333', name: 'Saved member' }] }, true);
+  ingest(f, { text: 'First from the lid', type: 'text', isGroup: true, senderId: lid, senderName: 'Push name', senderPhone: '15551113333' });
+  ingest(f, { text: 'Second from the lid', type: 'text', isGroup: true, senderId: lid, senderName: 'Push name', senderPhone: '15551113333' });
+  const details = await settledGroup(f);
+  assert.equal(details.participants.length, 1, JSON.stringify(details.participants));
+  assert.equal(details.participants[0].name, 'Saved member');
+  assert.equal(details.participants[0].number, '15551113333');
+  assert.ok(details.participants[0].lids.includes('123456789012399'), 'the LID is remembered on the member');
+});
+
+test('a group message sender name enriches a nameless roster member', async () => {
+  const lid = '123456789012388@lid';
+  const f = fixture({ participants: [{ id: '15551114444@c.us', number: '15551114444' }], contacts: [] }, true);
+  ingest(f, { text: 'Hello group', type: 'text', isGroup: true, senderId: lid, senderName: 'Mia Chen', senderPhone: '15551114444' });
+  const details = await settledGroup(f);
+  assert.equal(details.participants.length, 1, JSON.stringify(details.participants));
+  assert.equal(details.participants[0].name, 'Mia Chen');
+  assert.equal(details.participants[0].pushName, 'Mia Chen');
+});
+
+test('someone who left the group is not re-added from old messages', async () => {
+  const f = fixture({ participants: [{ id: '15551115555@c.us', name: 'Still here' }], contacts: [] }, true);
+  ingest(f, { text: 'Old message', type: 'text', isGroup: true, senderId: '15551116666@c.us', senderName: 'Left member' });
+  const details = await settledGroup(f);
+  assert.deepEqual(details.participants.map((p) => p.name), ['Still here']);
+  // While the gateway roster has not arrived yet the sender still names the bubble.
+  assert.equal(details.senderAvatars !== undefined, true);
+});
+
+test('the webhook parser reads the group sender push name from contact.pushName', () => {
+  const pa = { id: 'parser', config: { baseUrl: 'http://parser.invalid/api', sessionId: 's1' } };
+  const event = openWaProvider.parseWebhook(pa, {
+    event: 'message.received',
+    data: { id: 'm1', chatId: '120363000000000000@g.us', from: '120363000000000000@g.us', author: '15551117777@c.us', body: 'hi', type: 'text', isGroup: true, contact: { pushName: 'Nadia' } },
+  });
+  assert.equal(event.isGroup, true);
+  assert.equal(event.senderId, '15551117777@c.us');
+  assert.equal(event.senderName, 'Nadia');
+});
 test('the gateway audit fixes send the documented field names', async () => {
   const { sanitizeName } = await import('../server/dist/providers/openwa.js');
   const f = fixture();

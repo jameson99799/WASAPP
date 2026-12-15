@@ -2114,6 +2114,8 @@ select.input {
   padding: 8px 16px;
 }
 .wa-media-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px; }
+.wa-participants-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 4px 0; }
+.wa-participants-error .form-error { margin: 0; }
 .wa-participants { padding: 4px 0; }
 .wa-participant {
   display: flex;

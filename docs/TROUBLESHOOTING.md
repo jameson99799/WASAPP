@@ -736,6 +736,14 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     0.9.74 把静音/归档会话的未读数字整个隐藏了，但用户要的是 WhatsApp 的语义：**单行仍然显示灰色未读角标**（`.conv.muted-chat .badge` 的灰色，能看出有新消息但不抢眼），**导航栏的未读总数不统计静音会话**（也不统计归档会话）。修正：`ConversationList` 只对归档隐藏数字（归档在独立标签页）；`App.tsx` 的 `unreadTotal` 继续排除 `muted || archived`。
     红线：**"不打扰"= 不弹通知、不进总未读，而不是把单行未读藏掉**；数字和总数是两套规则，不能一起关。
     验证：浏览器 **99/99**（断言静音行数字为 4 且背景为灰色 `rgb(154,165,173)`、保留「静音」标签、导航角标为空；归档行无数字但有「归档」标签），冒烟通过。 APK 0.9.76 / code 125；包内 12 个网页文件与 `web/dist` 一致，根 APK SHA-256：`A609FAAA776BAD85FD820E2430C052834A2242F6BEF38C3293B37C30E71D50BD`。
+112. **群成员不显示、名字缺失、成员重复**（0.9.77，对照 OpenWA 源码与 API 规格）：
+    OpenWA 的 `GET /sessions/:id/groups/:gid` 返回 `participants: [{ id, number, name?, isAdmin, isSuperAdmin }]`（`baileys-group-mapper.ts`）：`id` 优先是 `<phone>@c.us`，拿不到手机号时才是 `<lid>@lid`；**`@lid` 成员的 `number` 是 LID 自己的数字，不是手机号**。`name` 只在引擎知道时才有。
+    ① **名字**：API 规格写明 Baileys 的 `GET /contacts` 只是「手机通讯录里保存的联系人」（`isMyContact:true`），未保存的人**不会出现在列表里**，只能通过 `GET /contacts/:id`（`isMyContact:false`，返回 `{ name?, pushName? }`）查询；而群消息 webhook 的发送者名字在 `data.contact.pushName`（不是顶层 `pushName`）——之前的 `parseWebhook` 只在顶层找，群消息的 `sender_name` 永远是空。修复：`parseWebhook` 读 `data.contact.pushName/name`；群资料刷新按 **分页通讯录（最多 3000，按 id / lid / phone 建索引）→ 仍无名字的成员在刷新结束后后台调用 `GET /contacts/:id`（最多 40 个，失败缓存 10 分钟）→ 群消息发送者 pushName 合并** 三段取名，命中后写回 contacts 表并广播 `conversation.details`，前端名单先出、名字渐次补齐。
+    ② **重复**：同一个人既可能是网关名单里的 `<phone>@c.us` 成员，又在历史消息里以 `<lid>@lid` 发送者出现（或联系人表同时按 wa_id / lid 命中同一行，导致两个条目共用一个 `p.id` 作为 React key）。修复：`dedupeGroupMembers` 以「手机号 > LID > JID」为身份键合并（同时用已有条目的 `lids` 反查），合并时保留已保存姓名、pushName、管理员身份、LID 列表与头像；消息发送者只用来**补全**已有成员，名单非空时不再新增条目。旧缓存里存下的重复名单在下一次读取时也会被 `localGroupDetails` 折叠。
+    ③ **不显示**：前端原来只轮询 4 次（约 6 秒）就放弃，网关一次超时/限流后 `error` 置位不再重试，界面永远停在"正在读取群成员…"。修复：名单为空时继续轮询（刷新中 1.6 秒、失败后退避 5 秒，最多 24 次），并在群组信息面板显示失败原因和「重试」按钮。服务端失败后 30 秒自动重试下一次读取。
+    红线：**永远不要把 LID 的数字当作手机号**（同数字的隐私联系人与手机号联系人是两个人）；**群成员名单以网关名单为准，历史消息只能补充信息不能增加成员**；**成员去重键必须包含手机号与 LID 两个维度**，否则 React key 也会重复。
+    提示：OpenWA 的 `RESOLVE_LID_TO_PHONE=true`（默认关）会让 `message.received` 附带 `senderPhone`，可让 LID 发送者更快与手机号成员合并；不开启也能通过本地的 LID 映射与联系人表合并。
+    验证：服务端 **240/240**（新增 5 项：未保存成员经 `/contacts/:id` 取 pushName、手机号成员与 LID 发送者合并为一人、群消息 pushName 补全无名成员、已退群成员不再被旧消息加回、webhook 解析 `contact.pushName`），浏览器 **101/101**（新增 2 项：群组信息面板按姓名列出成员并可打开成员资料、空名单失败时显示原因与重试），冒烟通过。 APK 0.9.77 / code 126；包内 12 个网页文件与 `web/dist` 一致，根 APK SHA-256：`868B12E407CF5FFC8F3746704E374FCB240AFFFAD4948E800118A8BD480F2829`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
