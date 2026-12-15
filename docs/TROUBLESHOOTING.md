@@ -810,6 +810,18 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **限制/注意**：AI 识别依赖已配置的翻译 AI；未配置时只能识别非拉丁脚本。群聊不推断语言（维持原行为）。手动在联系人资料选择语言后永久生效，自动识别不会覆盖。
     红线：**联系人语言不能当作静态字段**——「跟随对方」必须基于真实消息内容推断并缓存；**自动推断必须与人工设置分开**（`language_source`）；**AI 推断必须有时间节流**，不能每条消息都多打一次模型。
     验证：服务端 **221/221**（新增 4 项：阿拉伯文脚本直接识别不调 AI、拉丁文由 AI 识别并 24h 缓存、手动语言不被覆盖、实时入站消息自动更新语言），浏览器 **108/108**（新增：选「跟随对方」触发检测、提示葡萄牙语、随后翻译请求的 target=pt），翻译性能回归 31/31，冒烟通过。 APK 0.9.86 / code 135；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`4CFB5DBA3F801C54612183FDD8777585BE90609BC664E91B7121813091ED466E`。
+122. **手机发完消息，对话框显示已发送，但会话列表仍显示对方最后一条，约 1 分钟才更新（电脑正常）**（0.9.87）：
+    ① **不是网络慢**，是列表预览的更新链路依赖 WebSocket：`Chat` 发送时 App 的 `onSent()` 只把气泡放进消息数组并 `debouncedRefreshList()`（400ms 后拉列表，此时网关还没返回，列表里仍是旧消息），真正把新消息写进列表要等服务器广播 `message.new` → `conversation.updated` → 再拉列表。电脑浏览器 WS 一直在线所以秒更新；手机 APK 切后台/锁屏时 WebView 的 WS 被系统挂起，回到前台后旧 socket 处于半开状态，要等服务端心跳超时（约 60 秒）才 `onclose` 触发重连，这期间 `message.new` 收不到，所以列表停在旧消息一分钟。
+    ② **修复（App.tsx）**：新增 `updateConversationPreview(message)`——按会话 id 把 `lastMessage`（text/translation/direction/createdAt）、`lastMessageAt` 直接写进 `conversations` 并移到自己分组（置顶/非置顶）最前。调用点：`onSent`（乐观）、`onReplaceMessage`（HTTP 确认）、WS `message.new`；`onReplaceMessage` 之后仍 `debouncedRefreshList()` 与服务端对齐；`onDiscardMessage` 失败时重新拉列表恢复真实预览。WS 的 `visibilitychange` / `focus` / `pageshow` 事件触发时立即刷新会话列表，socket 非 OPEN 时清除重试定时器马上重连。
+    ③ **为什么不在服务端修**：服务端发送时已经同时广播 `message.new` 与 `conversation.updated`，数据没问题；问题是手机端收不到实时帧的窗口期。**用户可感知的状态必须本地乐观更新，网络只负责确认**（同 0.9.71 的未读/静音）。
+    红线：**会话列表的最新消息/未读/排序不能只依赖 WebSocket 回推**；**发送链路要有乐观预览+确认对齐+失败回滚三态**；**手机回前台必须立即刷新并检查长连接是否半开**。
+    验证：浏览器 **110/110**（新增：挂起服务器响应时乐观预览已更新、确认后及列表刷新后仍保留最新消息；fixture 的会话列表改为从消息表派生最新预览，更贴近真实服务端），冒烟通过。 APK 0.9.87 / code 136；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`3D990613A4B6FC51E7D56582401DAC282E7D025C83D86EFA5FEE4F1CE49368D4`。
+
+123. **表情面板的分类按钮显示不全、切换分类后表情被截断（手机和电脑都有）**（0.9.87）：
+    ① **现象与根因**：截图与无头浏览器实测发现 `.emoji-tabs` 宽度 411px 超过了 380px 的面板（`overflow-x:auto` 又把滚动条隐藏），最后几个分类被裁掉；同时它是列向 flex 容器（`.emoji-pop`）里没有 `flex:none` 的子项，被内部 608px 高的滚动网格挤压到只剩几像素高，只露出半截图标。切分类时主网格 `.emoji-grid.tall` 还保留上一个分类的 `scrollTop`，新分类看起来像缺了前面几行。
+    ② **修复**：`.emoji-tabs` 设 `flex:none; flex-wrap:wrap; overflow:visible`（分类按钮缩小内边距，11 个分类按钮在 380px 桌面一行、390px 手机两行，全部可见）；`.emoji-head/.emoji-cat-label/.emoji-hint` 也加 `flex:none`；「最近使用」网格加 `.recent` 类固定 `max-height:88px` 不再和主网格平分高度；主网格 `.emoji-grid.tall` 保持 `flex:1 1 auto; min-height:0; overflow-y:auto`；`EmojiPicker.tsx` 给主网格加 `ref`，`category/query/open` 变化时 `scrollTop = 0`。
+    红线：**横向可滚动的分类条不能隐藏在无滚动条的裁切容器里**；**flex 列布局中固定区域必须 `flex:none`**；**切换列表数据源要重置滚动位置**。
+    验证：浏览器回归断言桌面 1280 与手机 390 视口下 11 个分类按钮均在面板内且高度正常、行宽不溢出、滚动后切换分类 `scrollTop` 回到 0、网格高度可用；APK 包内 18 个网页文件与 `web/dist` 一致。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
