@@ -11,6 +11,7 @@ import path from 'node:path';
 const require = createRequire(import.meta.url);
 const puppeteer = require(process.env.PUPPETEER_MODULE || 'puppeteer-core');
 const serverRequire = createRequire(new URL('../server/package.json', import.meta.url));
+const webRequire = createRequire(new URL('../web/package.json', import.meta.url));
 const { WebSocketServer } = serverRequire('ws');
 const dist = fileURLToPath(new URL('../web/dist/', import.meta.url));
 const FIXTURE_FILE = Buffer.from('PK\u0005\u0006' + 'fixture document bytes', 'binary');
@@ -266,16 +267,24 @@ const server = createServer(async (req, res) => {
         status = 502;
         result = { error: '媒体不可用', detail: 'fixture: media copy missing' };
       } else {
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(FIXTURE_FILE.length) });
-        res.end(FIXTURE_FILE);
+        const custom = state.mediaPayloads?.[endpoint.split('/')[2]];
+        const bytes = custom?.bytes ?? FIXTURE_FILE;
+        res.writeHead(200, { 'Content-Type': custom?.type ?? 'application/octet-stream', 'Content-Length': String(bytes.length) });
+        res.end(bytes);
         return;
       }
     }
     else if (endpoint.endsWith('/media')) {
-      state.holdMedia.started.resolve();
-      await state.holdMedia.release.promise;
+      if (state.holdMedia) {
+        state.holdMedia.started.resolve();
+        await state.holdMedia.release.promise;
+      }
       const id = endpoint.split('/')[2];
-      result = { ...message(id, 'media-a.txt', 'sent-media-a'), type: 'document', filename: 'media-a.txt', direction: 'out' };
+      state.lastMediaUpload = { contentType: String(req.headers['content-type'] ?? ''), raw: body };
+      const isVoice = /name="voice"/.test(body);
+      result = isVoice
+        ? { ...message(id, '语音', `sent-voice-${(state.voiceSeq = (state.voiceSeq ?? 0) + 1)}`), type: 'audio', direction: 'out', filename: 'voice.ogg' }
+        : { ...message(id, 'media-a.txt', 'sent-media-a'), type: 'document', filename: 'media-a.txt', direction: 'out' };
       state.messages[id].push(result);
     } else if (endpoint.endsWith('/messages/page')) {
       state.holdPage.started.resolve();
@@ -392,7 +401,7 @@ before(async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
   browser = await puppeteer.launch({ executablePath: process.env.BROWSER_PATH || 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    headless: true, args: ['--no-sandbox'], defaultViewport: { width: 1280, height: 860 } });
+    headless: true, args: ['--no-sandbox', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'], defaultViewport: { width: 1280, height: 860 } });
 });
 after(async () => {
   await browser?.close();
@@ -673,6 +682,101 @@ test('a group sender never inherits the name or picture of a phone with the same
   assert.doesNotMatch(await page.$eval('.sender-line', (el) => el.textContent), /Wrong phone/);
 });
 
+function buildPdfBody(text) {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    '<< /Length ' + ('BT /F1 14 Tf 24 100 Td (' + text + ') Tj ET').length + ' >>\nstream\nBT /F1 14 Tf 24 100 Td (' + text + ') Tj ET\nendstream',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets = [];
+  objects.forEach((body, index) => { offsets.push(out.length); out += (index + 1) + ' 0 obj\n' + body + '\nendobj\n'; });
+  const xref = out.length;
+  out += 'xref\n0 ' + (objects.length + 1) + '\n0000000000 65535 f \n';
+  for (const off of offsets) out += String(off).padStart(10, '0') + ' 00000 n \n';
+  out += 'trailer\n<< /Size ' + (objects.length + 1) + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+  return Buffer.from(out, 'latin1');
+}
+
+async function buildDocxBody(text) {
+  const JSZip = webRequire('jszip');
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.folder('_rels').file('.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  zip.folder('word').file('document.xml', '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + text + '</w:t></w:r></w:p></w:body></w:document>');
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+function buildXlsxBody() {
+  const XLSX = webRequire('xlsx');
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([['Name', 'Qty'], ['Apple', 3], ['Banana', 5]]);
+  XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+test('PDF, Word and Excel attachments open inside the chat viewer', async (t) => {
+  const page = await pageFor(t);
+  scenario.mediaPayloads = {
+    'doc-pdf': { bytes: buildPdfBody('Hello PDF report'), type: 'application/pdf' },
+    'doc-xlsx': { bytes: buildXlsxBody(), type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    'doc-docx': { bytes: await buildDocxBody('Word preview hello'), type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+  };
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'doc-pdf'), type: 'document', filename: 'report.pdf', mimetype: 'application/pdf' });
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'doc-xlsx'), type: 'document', filename: 'orders.xlsx' });
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'doc-docx'), type: 'document', filename: 'contract.docx' });
+  await openChat(page, 'A');
+  // PDF: rendered to canvas pages
+  await page.waitForSelector('[data-mid="doc-pdf"] .file-card');
+  await page.click('[data-mid="doc-pdf"] .file-card');
+  await page.waitForSelector('.media-viewer .doc-pdf-page', { timeout: 15000 });
+  assert.match(await page.$eval('.doc-preview-toolbar', (el) => el.textContent), /1 页/);
+  await page.click('.media-viewer-close');
+  // Excel: rendered as a table
+  await page.click('[data-mid="doc-xlsx"] .file-card');
+  await page.waitForSelector('.media-viewer .doc-sheet-table', { timeout: 15000 });
+  assert.match(await page.$eval('.doc-sheet-table', (el) => el.textContent), /Banana/);
+  await page.click('.media-viewer-close');
+  // Word: rendered as formatted HTML
+  await page.click('[data-mid="doc-docx"] .file-card');
+  await page.waitForSelector('.media-viewer .doc-docx-page', { timeout: 15000 });
+  assert.match(await page.$eval('.doc-docx-page', (el) => el.textContent), /Word preview hello/);
+});
+
+test('scrolling up is not snapped back when a new message arrives', async (t) => {
+  const page = await pageFor(t);
+  for (let i = 0; i < 40; i += 1) scenario.messages['chat-a'].push({ ...message('chat-a', `Bulk ${i}`, `bulk-${i}`), createdAt: 1100 + i });
+  await openChat(page, 'A');
+  await page.waitForNetworkIdle();
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  await page.evaluate(() => { document.querySelector('.messages').scrollTop -= 320; });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const distance = () => page.evaluate(() => { const el = document.querySelector('.messages'); return el.scrollHeight - el.scrollTop - el.clientHeight; });
+  const before = await distance();
+  assert.ok(before >= 260, `should be scrolled up (distance ${before})`);
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-a', message: { ...message('chat-a', 'Incoming while reading', 'reading-new'), createdAt: 9000 } }));
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Incoming while reading'));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const after = await distance();
+  assert.ok(after >= 260, `new message must not yank the reader down (distance ${after})`);
+});
+
+test('the mic button records and sends a voice message', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.waitForSelector('.mic-btn');
+  await page.click('.mic-btn');
+  await page.waitForSelector('.recording-row');
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.match(await page.$eval('.rec-time', (el) => el.textContent), /^00:0[1-9]$/);
+  await page.click('.rec-send');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('语音已发送'), { timeout: 15000 });
+  assert.ok(scenario.lastMediaUpload, 'an upload was sent');
+  assert.match(scenario.lastMediaUpload.contentType, /multipart\/form-data/);
+  assert.match(scenario.lastMediaUpload.raw, /name="voice"/);
+  assert.match(scenario.lastMediaUpload.raw, /name="file"; filename="voice-/);
+});
 test('the group info panel lists the members with their names', async (t) => {
   const page = await pageFor(t);
   scenario.groupDetails = {

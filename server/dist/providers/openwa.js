@@ -1650,7 +1650,7 @@ export const openWaProvider = {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
-        return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/media/convert/voice`, { base64 });
+        return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/media/convert/voice`, { base64 }, 90_000);
     },
     async convertVideo(account, base64) {
         const sessionId = String(account.config.sessionId ?? '');

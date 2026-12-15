@@ -80,6 +80,11 @@ const gateway = createServer(async (req, res) => {
     if (state.holdGroup) { state.holdGroup.started.resolve(); await state.holdGroup.release.promise; }
     result = { id: parts[5], name: state.groupName || 'Fixture group', participants: state.participants ?? [] };
   }
+  else if (parts[4] === 'media' && parts[5] === 'convert' && parts[6] === 'voice') {
+    state.voiceConversions = (state.voiceConversions ?? 0) + 1;
+    if (state.voiceConvertDisabled) { res.writeHead(503).end('{"error":"conversion disabled"}'); return; }
+    result = { base64: Buffer.from('OggS-converted-voice').toString('base64'), mimetype: 'audio/ogg; codecs=opus', bytes: 19 };
+  }
   res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
 });
 before(async () => {
@@ -488,6 +493,37 @@ test('the webhook parser reads the group sender push name from contact.pushName'
   assert.equal(event.isGroup, true);
   assert.equal(event.senderId, '15551117777@c.us');
   assert.equal(event.senderName, 'Nadia');
+});
+test('a browser voice recording is converted into an Ogg/Opus voice note', async () => {
+  const f = fixture({});
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: Buffer.from('webm-opus-bytes'),
+    mimetype: 'audio/webm',
+    filename: 'voice.webm',
+    voice: true,
+  });
+  assert.equal(f.state.voiceConversions, 1, 'the gateway converter was asked');
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.ok(sendCall, 'send-audio was called');
+  assert.equal(sendCall.body.mimetype, 'audio/ogg; codecs=opus');
+  assert.equal(sendCall.body.ptt, true, 'a real WhatsApp voice note');
+  assert.equal(sendCall.body.base64, Buffer.from('OggS-converted-voice').toString('base64'));
+  assert.equal(sent.filename, 'voice.ogg');
+});
+
+test('with gateway conversion disabled the recording still sends as plain audio', async () => {
+  const f = fixture({ voiceConvertDisabled: true });
+  const sent = await service.sendMediaMessage(f.account.id, f.conv.id, {
+    buffer: Buffer.from('webm-opus-bytes'),
+    mimetype: 'audio/webm',
+    filename: 'voice.webm',
+    voice: true,
+  });
+  const sendCall = f.state.bodies.find((b) => b.path.endsWith('/send-audio'));
+  assert.ok(sendCall, 'send-audio was called');
+  assert.equal(sendCall.body.mimetype, 'audio/webm');
+  assert.equal(sendCall.body.ptt, undefined, 'no unplayable voice-note bubble');
+  assert.equal(sent.filename, 'voice.webm');
 });
 test('the gateway audit fixes send the documented field names', async () => {
   const { sanitizeName } = await import('../server/dist/providers/openwa.js');

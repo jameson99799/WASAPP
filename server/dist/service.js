@@ -2000,18 +2000,41 @@ export async function sendMediaMessage(accountId, conversationId, file) {
                 ? 'audio'
                 : 'document';
     const quotedWaId = String(file.replyToWaId ?? '').trim();
+    // A microphone recording from the browser is WebM/Opus (or MP4 on Safari);
+    // WhatsApp only renders a real voice-note bubble for Ogg/Opus. Use OpenWA's
+    // optional transcoder when the gateway offers it, otherwise send the plain
+    // audio file so it still plays.
+    let sendBuffer = file.buffer;
+    let sendMime = file.mimetype;
+    let sendName = file.filename;
+    if (kind === 'audio' && file.voice && !/^audio\/(ogg|opus)\b/i.test(file.mimetype) && account.provider === 'openwa') {
+        const pa = toProviderAccount(account);
+        const sessionId = String(pa.config.sessionId ?? '');
+        let converted = null;
+        if (sessionId && provider.convertVoice) {
+            converted = await provider.convertVoice(pa, file.buffer.toString('base64')).catch(() => null);
+        }
+        if (converted?.base64) {
+            const bytes = Buffer.from(converted.base64, 'base64');
+            if (bytes.length > 0) {
+                sendBuffer = bytes;
+                sendMime = converted.mimetype || 'audio/ogg; codecs=opus';
+                sendName = 'voice.ogg';
+            }
+        }
+    }
     const sent = await provider.sendMedia(toProviderAccount(account), conv.wa_chat_id, {
         kind,
-        base64: file.buffer.toString('base64'),
-        mimetype: file.mimetype,
-        filename: file.filename,
+        base64: sendBuffer.toString('base64'),
+        mimetype: sendMime,
+        filename: sendName,
         caption: file.caption,
         quotedMessageId: quotedWaId || undefined,
     }, file.clientId);
     const id = uid('m');
     const at = Date.now();
-    const text = file.caption || file.filename || placeholderForType(kind);
-    db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, null, null, 'sent', at, null, file.filename ?? null, file.mimetype ?? null);
+    const text = file.caption || (kind === 'audio' && file.voice ? '语音' : sendName) || placeholderForType(kind);
+    db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, null, null, 'sent', at, null, sendName ?? null, sendMime ?? null);
     // The send webhook may have stored the row first (INSERT OR IGNORE then did
     // nothing). Return that row instead of a null one — the old code crashed with
     // a 500 on a message that had actually been delivered.
@@ -2027,7 +2050,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
     // refuses to re-serve media for a message it has just accepted (and CDN links
     // expire), so opening our own sent file used to end in 404. Keeping the upload
     // on disk makes every later click a local read.
-    storeCachedMedia(row.id, file.buffer, file.mimetype);
+    storeCachedMedia(row.id, sendBuffer, sendMime);
     if (quotedWaId) {
         let quotedText = '';
         try {
@@ -2045,16 +2068,16 @@ export async function sendMediaMessage(accountId, conversationId, file) {
     // The webhook row can carry OpenWA's wrong classification (an XLSX arriving as
     // "voice"). We know what we sent, so normalise it back before it is shown.
     if (row.type !== kind ||
-        (file.filename && row.filename !== file.filename) ||
-        (file.mimetype && row.mimetype !== file.mimetype)) {
-        db.prepare('UPDATE messages SET type = ?, text = ?, filename = COALESCE(?, filename), mimetype = COALESCE(?, mimetype) WHERE id = ?').run(kind, text, file.filename ?? null, file.mimetype ?? null, row.id);
+        (sendName && row.filename !== sendName) ||
+        (sendMime && row.mimetype !== sendMime)) {
+        db.prepare('UPDATE messages SET type = ?, text = ?, filename = COALESCE(?, filename), mimetype = COALESCE(?, mimetype) WHERE id = ?').run(kind, text, sendName ?? null, sendMime ?? null, row.id);
         row = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id);
     }
     // Keep our own copy: outgoing media must load instantly even if OpenWA cannot
     // serve it later. Key it by the row that actually exists, so a webhook-first
     // row still finds the cached bytes.
     try {
-        storeCachedMedia(row.id, file.buffer, file.mimetype || 'application/octet-stream');
+        storeCachedMedia(row.id, sendBuffer, sendMime || 'application/octet-stream');
         if (row.id !== id) {
             // The optimistic row id may have been referenced by the client briefly.
             const stale = mediaCachePaths(id);
@@ -4545,9 +4568,12 @@ function directoryEntryOf(c) {
         name: personName(c?.name),
         pushName: personName(c?.pushName ?? c?.notify),
         avatar: /^https?:\/\//i.test(String(c?.profilePicUrl ?? '')) ? String(c.profilePicUrl) : '',
+        saved: c?.isMyContact === true,
     };
 }
 function applyDirectoryEntry(m, entry) {
+    if (entry.saved)
+        m.isSaved = true;
     if (entry.name)
         m.name = entry.name;
     else if (!hasRealMemberName(m) && entry.pushName)
@@ -4638,6 +4664,7 @@ function localGroupParticipant(accountId, raw) {
         pushName,
         number: phone || null,
         avatar: raw.avatar || raw.profilePicUrl || existing?.avatar || null,
+        isSaved: Boolean(existing?.is_my_contact) || Boolean(raw.isSaved),
         isAdmin: Boolean(raw.isAdmin),
         isSuperAdmin: Boolean(raw.isSuperAdmin),
         isMe: Boolean(raw.isMe),
@@ -4675,6 +4702,7 @@ function mergeGroupMember(a, b) {
         pushName,
         number,
         avatar: a.avatar || b.avatar || null,
+        isSaved: Boolean(a.isSaved || b.isSaved),
         isAdmin: Boolean(a.isAdmin || b.isAdmin),
         isSuperAdmin: Boolean(a.isSuperAdmin || b.isSuperAdmin),
         isMe: Boolean(a.isMe || b.isMe),
@@ -5013,7 +5041,8 @@ async function refreshConversationDetails(conversationId) {
         if (existing) {
             db.prepare(`UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
            push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(?, avatar),
-           lid = COALESCE(NULLIF(?, ''), lid) WHERE id = ?`).run(display, display, pushName ?? '', avatar || existing.avatar || null, lidDigits, existing.id);
+           lid = COALESCE(NULLIF(?, ''), lid),
+           is_my_contact = CASE WHEN ? = 1 THEN 1 ELSE is_my_contact END WHERE id = ?`).run(display, display, pushName ?? '', avatar || existing.avatar || null, lidDigits, m.isSaved ? 1 : 0, existing.id);
             // A member first stored under its LID can now be confirmed as a phone
             // contact; only move wa_id when no other row already holds that phone.
             if (phone && existing.wa_id !== phone && /@lid$/i.test(existing.wa_id)) {
@@ -5026,7 +5055,7 @@ async function refreshConversationDetails(conversationId) {
         }
         else {
             const id = uid('ct');
-            db.prepare('INSERT INTO contacts (id, account_id, wa_id, name, language, avatar, push_name, lid) VALUES (?,?,?,?,?,?,?,?)').run(id, fresh.account_id, waId, name, 'en', avatar, pushName, lidDigits || null);
+            db.prepare('INSERT INTO contacts (id, account_id, wa_id, name, language, avatar, push_name, lid, is_my_contact) VALUES (?,?,?,?,?,?,?,?,?)').run(id, fresh.account_id, waId, name, 'en', avatar, pushName, lidDigits || null, m.isSaved ? 1 : 0);
             existing = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id);
         }
         participants.push({
@@ -5039,6 +5068,7 @@ async function refreshConversationDetails(conversationId) {
             pushName: pushName || existing.push_name || null,
             number: phone || null,
             avatar,
+            isSaved: Boolean(m.isSaved || existing.is_my_contact),
             isAdmin: m.isAdmin,
             isSuperAdmin: m.isSuperAdmin,
             isMe: m.isMe,
@@ -5190,7 +5220,8 @@ async function enrichNamelessMembers(conversationId) {
             if (contact) {
                 const savedName = entry.name && entry.name !== contact.name ? entry.name : '';
                 db.prepare(`UPDATE contacts SET name = CASE WHEN ? != '' THEN ? ELSE name END,
-             push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(NULLIF(?, ''), avatar) WHERE id = ?`).run(savedName, savedName, entry.pushName, entry.avatar, contact.id);
+             push_name = COALESCE(NULLIF(?, ''), push_name), avatar = COALESCE(NULLIF(?, ''), avatar),
+             is_my_contact = CASE WHEN ? = 1 THEN 1 ELSE is_my_contact END WHERE id = ?`).run(savedName, savedName, entry.pushName, entry.avatar, entry.saved ? 1 : 0, contact.id);
             }
             const freshConv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId);
             state.details = localGroupDetails(freshConv, state.details);

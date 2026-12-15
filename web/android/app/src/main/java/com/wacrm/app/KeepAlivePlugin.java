@@ -1,5 +1,6 @@
 package com.wacrm.app;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.SharedPreferences;
 
@@ -7,7 +8,10 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
 /**
  * JS 侧与保活服务之间的桥：
@@ -18,7 +22,12 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  *  - takePendingOpen()：原生通知的点击直达。MainActivity 收到启动 Intent 后把
  *    conversationId 存在这里，WebView 启动或回到前台时取走并打开对应会话。
  */
-@CapacitorPlugin(name = "KeepAlive")
+@CapacitorPlugin(
+    name = "KeepAlive",
+    permissions = {
+        @Permission(strings = { Manifest.permission.RECORD_AUDIO }, alias = "microphone")
+    }
+)
 public class KeepAlivePlugin extends Plugin {
     private static volatile String pendingOpen = "";
 
@@ -86,5 +95,24 @@ public class KeepAlivePlugin extends Plugin {
     /** MainActivity 把通知点击携带的会话 id 交给 WebView 取用。 */
     public static void captureOpen(String conversationId) {
         if (conversationId != null && !conversationId.isEmpty()) pendingOpen = conversationId;
+    }
+
+    /** Ask for the microphone at runtime before getUserMedia (voice messages). */
+    @PluginMethod
+    public void requestMicrophone(PluginCall call) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) {
+            JSObject result = new JSObject();
+            result.put("granted", true);
+            call.resolve(result);
+            return;
+        }
+        requestPermissionForAlias("microphone", call, "microphoneCallback");
+    }
+
+    @PermissionCallback
+    private void microphoneCallback(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("granted", getPermissionState("microphone") == PermissionState.GRANTED);
+        call.resolve(result);
     }
 }

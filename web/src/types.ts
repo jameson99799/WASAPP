@@ -218,6 +218,8 @@ export interface GroupParticipant {
   pushName: string | null;
   number: string | null;
   avatar: string | null;
+  /** True when the name comes from the saved address book (no "~" prefix). */
+  isSaved?: boolean;
   isAdmin: boolean;
   isSuperAdmin: boolean;
   isMe: boolean;

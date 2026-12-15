@@ -993,6 +993,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       let caption: string | undefined;
       let clientId: string | undefined;
       let replyToWaId: string | undefined;
+      let voice = false;
       if (req.isMultipart()) {
         // FormData upload: the file arrives raw from disk — no base64/dataURL
         // doubling in client or server memory.
@@ -1007,6 +1008,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
             clientId = String((part as any).value ?? '').slice(0, 200) || undefined;
           } else if (part.fieldname === 'replyToWaId') {
             replyToWaId = String((part as any).value ?? '').slice(0, 200) || undefined;
+          } else if (part.fieldname === 'voice') {
+            voice = String((part as any).value ?? '') === '1' || String((part as any).value ?? '') === 'true';
           }
         }
       } else {
@@ -1019,6 +1022,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         caption = body.caption ? String(body.caption) : undefined;
         clientId = body.clientId ? String(body.clientId).slice(0, 200) : undefined;
         replyToWaId = body.replyToWaId ? String(body.replyToWaId).slice(0, 200) : undefined;
+        voice = body.voice === true || body.voice === '1' || body.voice === 'true';
       }
       if (!buffer || buffer.length === 0) return reply.code(400).send({ error: '文件为空' });
       if (buffer.length > 25 * 1024 * 1024) return reply.code(413).send({ error: '文件超过 25MB' });
@@ -1029,6 +1033,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         caption,
         clientId,
         replyToWaId,
+        voice,
       });
     } catch (e) {
       return fail(reply, e);
@@ -3502,7 +3507,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.77',
+    version: '0.9.78',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

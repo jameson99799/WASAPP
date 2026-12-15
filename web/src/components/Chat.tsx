@@ -8,14 +8,16 @@ import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCat
 import { openSaved, saveMedia } from '../mediaSave';
 import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
+import { ensureMicrophoneAccess, formatRecTime, pickVoiceMime, voiceExtension } from '../voice';
 import { copyToClipboard } from '../clipboard';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
 import { MessageList } from './MessageList';
+import { DocPreview } from './DocPreview';
 import { useStableCallback } from '../useStableCallback';
 import {
-  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconPaperclip, IconPin, IconRefresh, IconSearch, IconSend, IconSpark, IconX,
+  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconLink, IconMic, IconPaperclip, IconPin, IconPlus, IconRefresh, IconSearch, IconSend, IconSpark, IconTrash, IconX,
   Sheet, timeOf,
 } from './ui';
 
@@ -96,6 +98,16 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [headerMenu, setHeaderMenu] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
+  // Voice message recording (WhatsApp-style mic next to the input).
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [sendingVoice, setSendingVoice] = useState(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordStreamRef = useRef<MediaStream | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartAtRef = useRef(0);
+  const recordCancelledRef = useRef(false);
   const [attachMode, setAttachMode] = useState<'media' | 'sticker' | 'album'>('media');
   const [richMode, setRichMode] = useState<'location' | 'contact' | 'poll' | null>(null);
   const [richForm, setRichForm] = useState({
@@ -119,6 +131,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     null,
   );
   const [memberView, setMemberView] = useState<GroupParticipant | null>(null);
+  const [memberQuery, setMemberQuery] = useState('');
+  const [memberSearchOpen, setMemberSearchOpen] = useState(false);
+  const [groupAddOpen, setGroupAddOpen] = useState(false);
   const [receiptView, setReceiptView] = useState<{ status: string; receipts: any } | null>(null);
   const [reactionsView, setReactionsView] = useState<any[] | null>(null);
   const [voteMsg, setVoteMsg] = useState<Message | null>(null);
@@ -175,6 +190,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
    */
   const stickToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  // Finger Y at touchstart: only an upward reading gesture (finger moving down)
+  // detaches the view; a tap or a downward swipe towards the newest message must not.
+  const touchStartYRef = useRef<number | null>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const typingSentRef = useRef(false);
   const lastHotkeyAt = useRef(0);
@@ -250,13 +268,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       pinToBottom('auto');
       return;
     }
-    // Follow the newest message while the operator is at (or near) the bottom.
-    // A long history read is left alone; the jump button brings them back.
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (stickToBottomRef.current || distance < 600) {
-      stickToBottomRef.current = true;
-      pinToBottom('smooth');
-    }
+    // Follow the newest message ONLY while the reader is actually following.
+    // "Near the bottom" used to be enough to re-pin, so scrolling up a little
+    // while a video was still loading snapped back to the bottom. The jump
+    // button (or scrolling back down) resumes following.
+    if (stickToBottomRef.current) pinToBottom('smooth');
   }, [messages.length, conversation.id, lastMessageId]);
 
   /**
@@ -296,8 +312,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // finishes loading grows the content but not the container box, which is
     // exactly why opening a chat used to land above the newest message.
     const observer = new ResizeObserver(() => {
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (stickToBottomRef.current || distance < 140) el.scrollTop = el.scrollHeight;
+      // Content growing (video metadata, images, translations) must only move
+      // the viewport in follow mode. The old `|| distance < 140` yanked the
+      // operator back down right after they scrolled up from a loading video.
+      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
     });
     observer.observe(content);
     return () => observer.disconnect();
@@ -503,6 +521,14 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }, [details]);
 
   useEffect(() => {
+    if (contactOpen) return;
+    setMemberSearchOpen(false);
+    setMemberQuery('');
+    setGroupAddOpen(false);
+    setInvite('');
+  }, [contactOpen, conversation.id]);
+
+    useEffect(() => {
     if (!contactOpen) return;
     get<any[]>(`/labels?accountId=${encodeURIComponent(conversation.accountId)}`)
       .then(setLabels)
@@ -675,12 +701,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     const top = el.scrollTop;
-    // Only a real upward gesture leaves "follow newest": a programmatic smooth
-    // scroll to the bottom also starts far from the bottom, and must not turn
-    // following off halfway. A 2px jitter (finger/momentum) is ignored.
-    if (top < lastScrollTopRef.current - 8 && distance > 240) stickToBottomRef.current = false;
+    // Any upward movement is the reader going into history: leave follow mode
+    // immediately, no matter how close to the bottom they started. Programmatic
+    // scrolling (open, send, jump-to-latest) only ever moves downwards, so it can
+    // never trigger this branch. A 3px jitter (finger/momentum) is ignored.
+    if (top < lastScrollTopRef.current - 3) {
+      stickToBottomRef.current = false;
+    }
     lastScrollTopRef.current = top;
-    if (distance < 80) stickToBottomRef.current = true;
+    // Back at the very bottom (scrolling down to it, or after a layout shrink)
+    // resumes following new messages.
+    if (distance <= 24) stickToBottomRef.current = true;
     setShowJump(distance > 400);
     if (top < 120) void loadEarlier();
   }
@@ -1493,6 +1524,177 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
   }
 
+  function cleanupVoiceRecorder() {
+    if (recordTimerRef.current) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    try {
+      recordStreamRef.current?.getTracks().forEach((track) => track.stop());
+    } catch {
+      /* ignore */
+    }
+    recordStreamRef.current = null;
+    recorderRef.current = null;
+    setRecording(false);
+    setRecordSeconds(0);
+  }
+
+  function cancelVoiceRecording() {
+    recordCancelledRef.current = true;
+    const rec = recorderRef.current;
+    try {
+      if (rec && rec.state !== 'inactive') rec.stop();
+    } catch {
+      /* ignore */
+    }
+    recordChunksRef.current = [];
+    cleanupVoiceRecorder();
+  }
+
+  async function startVoiceRecording() {
+    if (recording || sendingVoice) return;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        onToast('err', '当前环境不支持录音（需要安全的 HTTPS 连接与麦克风权限）');
+        return;
+      }
+      const allowed = await ensureMicrophoneAccess();
+      if (!allowed) {
+        onToast('err', '麦克风权限被拒绝，请在系统设置中允许后重试');
+        return;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const mime = pickVoiceMime();
+      let rec: MediaRecorder;
+      try {
+        rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      } catch {
+        rec = new MediaRecorder(stream);
+      }
+      recorderRef.current = rec;
+      recordStreamRef.current = stream;
+      recordChunksRef.current = [];
+      recordCancelledRef.current = false;
+      rec.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) recordChunksRef.current.push(event.data);
+      };
+      rec.onerror = () => {
+        onToast('err', '录音出错，请重试');
+        cancelVoiceRecording();
+      };
+      rec.start(250);
+      recordStartAtRef.current = Date.now();
+      setRecordSeconds(0);
+      setRecording(true);
+      if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = window.setInterval(() => {
+        const secs = Math.floor((Date.now() - recordStartAtRef.current) / 1000);
+        setRecordSeconds(secs);
+        // WhatsApp caps a voice note at 5 minutes: stop and send automatically.
+        if (secs >= 300) void finishVoiceRecording();
+      }, 250);
+    } catch (e: any) {
+      const name = String(e?.name ?? '');
+      onToast(
+        'err',
+        /NotAllowed|Permission|Security/i.test(name) || /denied|permission/i.test(String(e?.message ?? ''))
+          ? '麦克风权限被拒绝，请在浏览器/系统设置中允许后重试'
+          : e?.message ?? '无法打开麦克风',
+      );
+      cleanupVoiceRecorder();
+    }
+  }
+
+  async function finishVoiceRecording() {
+    const rec = recorderRef.current;
+    if (!rec || !recording) return;
+    const durationMs = Math.max(0, Date.now() - recordStartAtRef.current);
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      rec.addEventListener('stop', done, { once: true });
+      try {
+        if (rec.state !== 'inactive') rec.stop();
+        else done();
+      } catch {
+        done();
+      }
+      window.setTimeout(done, 1500);
+    });
+    const cancelled = recordCancelledRef.current;
+    const chunks = recordChunksRef.current.slice();
+    const mime = String(rec.mimeType || chunks[0]?.type || 'audio/webm');
+    cleanupVoiceRecorder();
+    if (cancelled) return;
+    if (durationMs < 600 || chunks.length === 0) {
+      onToast('err', '录音太短，请说久一点再发送');
+      return;
+    }
+    const type = mime.split(';')[0] || 'audio/webm';
+    const blob = new Blob(chunks, { type });
+    const ext = voiceExtension(mime);
+    setSendingVoice(true);
+    const reply = replyTo;
+    try {
+      const form = new FormData();
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+      form.append('file', blob, `voice-${stamp}.${ext}`);
+      form.append('clientId', `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+      form.append('voice', '1');
+      if (reply) form.append('replyToWaId', reply.waMessageId);
+      const res = await fetch(`${getApiBase()}/api/conversations/${conversation.id}/media`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${getToken()}` },
+        body: form,
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!res.ok) {
+        let detail = '语音发送失败';
+        try {
+          const payload = await res.json();
+          detail = payload?.error || detail;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(detail);
+      }
+      if (reply) setReplyTo(null);
+      await onRefreshMessages();
+      scrollToLatest('auto');
+      onToast('ok', '语音已发送');
+    } catch (e: any) {
+      onToast('err', e?.message ?? '语音发送失败');
+    } finally {
+      setSendingVoice(false);
+    }
+  }
+
+  // Leaving the chat / closing the app must release the microphone.
+  useEffect(() => {
+    return () => {
+      recordCancelledRef.current = true;
+      if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      try {
+        const rec = recorderRef.current;
+        if (rec && rec.state !== 'inactive') rec.stop();
+      } catch {
+        /* ignore */
+      }
+      try {
+        recordStreamRef.current?.getTracks().forEach((track) => track.stop());
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [conversation.id]);
+
   async function transcribe(message: Message) {
     if (transcribing.includes(message.id)) return;
     setTranscribing((prev) => [...prev, message.id]);
@@ -1814,12 +2016,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
     return '';
   })();
-  const participantName = (p: GroupParticipant) =>
-    !/^[+\d\s()-]+$/.test(p.name) && p.name
-      ? p.name
-      : p.pushName
-        ? `~${p.pushName}`
-        : formatPhone(p.number || '') || p.waId;
+  const participantName = (p: GroupParticipant) => {
+    const real = !/^[+\d\s()-]+$/.test(p.name) && p.name && p.name !== '群成员' ? p.name : '';
+    // WhatsApp writes "~Name" when the name is only the person's own profile
+    // name (push name), and shows the saved contact name plainly.
+    if (real) {
+      if (p.isSaved === false && p.pushName && real === p.pushName) return `~${p.pushName}`;
+      return real;
+    }
+    if (p.pushName) return `~${p.pushName}`;
+    return formatPhone(p.number || '') || p.waId;
+  };
   const participantOf = (message: Message) => {
     return findParticipant(message, participants);
   };
@@ -1995,7 +2202,24 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         ref={scrollRef}
         onScroll={onMessagesScroll}
         onWheel={(e) => {
+          // A wheel tick upwards is explicit intent to read history.
           if (e.deltaY < 0) stickToBottomRef.current = false;
+        }}
+        onTouchStart={(e) => {
+          touchStartYRef.current = e.touches[0]?.clientY ?? null;
+        }}
+        onTouchMove={(e) => {
+          const start = touchStartYRef.current;
+          if (start == null) return;
+          const y = e.touches[0]?.clientY ?? start;
+          // Finger moving down pulls the history down (content scrolls up).
+          if (y > start + 8) stickToBottomRef.current = false;
+        }}
+        onTouchEnd={() => {
+          touchStartYRef.current = null;
+        }}
+        onTouchCancel={() => {
+          touchStartYRef.current = null;
         }}
       >
         <div className="messages-content" ref={contentRef}>
@@ -2107,6 +2331,34 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             {(details?.participants ?? []).length === 0 && <div className="mention-empty">成员信息加载中…</div>}
           </div>
         )}
+        {recording ? (
+          <div className="composer-row recording-row">
+            <button
+              type="button"
+              className="icon-btn rec-cancel"
+              title="取消录音"
+              aria-label="取消录音"
+              onClick={cancelVoiceRecording}
+            >
+              <IconTrash size={20} />
+            </button>
+            <div className="rec-indicator" role="status" aria-live="polite">
+              <span className="rec-dot" aria-hidden="true" />
+              <span className="rec-time">{formatRecTime(recordSeconds)}</span>
+              <span className="rec-hint">正在录音… 点击右侧发送</span>
+            </div>
+            <button
+              type="button"
+              className="send-btn rec-send"
+              title="发送语音"
+              aria-label="发送语音"
+              disabled={sendingVoice}
+              onClick={() => void finishVoiceRecording()}
+            >
+              {sendingVoice ? <span className="spinner" /> : <IconSend size={20} />}
+            </button>
+          </div>
+        ) : (
         <div className="composer-row">
           <div className="composer-input">
             <button
@@ -2179,16 +2431,30 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               <IconSpark />
             </button>
           </div>
-          <button
-            className="send-btn"
-            disabled={!text.trim() || busy !== null}
-            onClick={() => void doSend()}
-            aria-label="发送"
-            title="发送"
-          >
-            {busy === 'send' ? <span className="spinner" /> : <IconSend />}
-          </button>
+          {!text.trim() && !preview ? (
+            <button
+              type="button"
+              className="send-btn mic-btn"
+              disabled={busy !== null || sendingVoice}
+              onClick={() => void startVoiceRecording()}
+              aria-label="录制语音"
+              title="录制语音"
+            >
+              {sendingVoice ? <span className="spinner" /> : <IconMic size={20} />}
+            </button>
+          ) : (
+            <button
+              className="send-btn"
+              disabled={!text.trim() || busy !== null}
+              onClick={() => void doSend()}
+              aria-label="发送"
+              title="发送"
+            >
+              {busy === 'send' ? <span className="spinner" /> : <IconSend />}
+            </button>
+          )}
         </div>
+        )}
         <EmojiPicker open={emojiOpen} onPick={insertEmoji} onClose={() => setEmojiOpen(false)} />
       </footer>
 
@@ -2441,6 +2707,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               size={96}
             />
             <h3>{contactTitle(conversation.contact, conversation.isGroup)}</h3>
+            {conversation.isGroup && (
+              <span className="wa-username wa-group-count">
+                {details?.participants?.length ? `${details.participants.length} 位成员` : '群组'}
+              </span>
+            )}
             {!conversation.isGroup && contactSubtitle(conversation.contact) && (
               <span className="wa-username">{contactSubtitle(conversation.contact)}</span>
             )}
@@ -2507,14 +2778,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             <span>✎</span>
           </button>
 
-          {conversation.isGroup && (
-            <div className="wa-facts">
-              <div><span>群成员</span><strong>{details?.participants?.length ?? 0} 位</strong></div>
-              {details?.group?.owner && <div><span>群主</span><strong>{formatPhone(details.group.owner)}</strong></div>}
-              <div><span>限时消息</span><strong>已关闭</strong></div>
-            </div>
-          )}
-
           <div className="wa-section-head">
             <span>影音内容、链接和文档</span>
             <span>{details?.mediaCount ?? messages.filter((m) => m.type === 'image' || m.type === 'video').length}</span>
@@ -2550,26 +2813,112 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           </div>
 
           {conversation.isGroup && (
-            <>
-              <div className="wa-section-head">
-                <span>群成员</span>
-                <span>{details?.participants?.length ?? 0}</span>
+            <div className="wa-group">
+              <div className="wa-group-actions">
+                <button type="button" className="wa-action-row" onClick={() => setGroupAddOpen((v) => !v)}>
+                  <span className="wa-action-icon" aria-hidden="true">
+                    <IconPlus size={18} />
+                  </span>
+                  <span>添加成员</span>
+                </button>
+                {groupAddOpen && (
+                  <div className="wa-add-member">
+                    <input
+                      className="input"
+                      value={groupForm.member}
+                      onChange={(e) => setGroupForm({ ...groupForm, member: e.target.value })}
+                      placeholder="手机号，多个用逗号分隔"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          void groupAction('add');
+                          setGroupAddOpen(false);
+                        }
+                      }}
+                    />
+                    <button
+                      className="btn-mini btn-primary"
+                      onClick={() => {
+                        void groupAction('add');
+                        setGroupAddOpen(false);
+                      }}
+                    >
+                      添加
+                    </button>
+                  </div>
+                )}
+                <button type="button" className="wa-action-row" onClick={() => void loadInvite()}>
+                  <span className="wa-action-icon" aria-hidden="true">
+                    <IconLink size={18} />
+                  </span>
+                  <span>使用链接邀请加入群组</span>
+                </button>
+                {invite && (
+                  <div className="wa-invite-row">
+                    <input className="input" readOnly value={invite} onFocus={(e) => e.currentTarget.select()} />
+                    <button className="btn-mini btn-primary" onClick={() => void copyText(invite)}>
+                      复制
+                    </button>
+                  </div>
+                )}
               </div>
+
+              <div className="wa-section-head wa-members-head">
+                <span>{details?.participants?.length ?? 0} 位成员</span>
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  title="搜索成员"
+                  aria-label="搜索成员"
+                  onClick={() => {
+                    setMemberSearchOpen((v) => !v);
+                    setMemberQuery('');
+                  }}
+                >
+                  <IconSearch size={16} />
+                </button>
+              </div>
+              {memberSearchOpen && (
+                <div className="search wa-member-search">
+                  <IconSearch size={15} />
+                  <input
+                    value={memberQuery}
+                    onChange={(e) => setMemberQuery(e.target.value)}
+                    placeholder="搜索成员姓名或号码"
+                  />
+                  {memberQuery && (
+                    <button className="icon-btn tiny" onClick={() => setMemberQuery('')} title="清除搜索">
+                      ✕
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="wa-participants">
-                {participants.map((p) => (
-                  <button key={p.id} className="wa-participant" onClick={() => setMemberView(p)}>
-                    <Avatar name={participantName(p)} src={p.avatar} size={38} />
-                    <div>
-                      <strong>{participantName(p)}</strong>
-                      <span className="muted">
-                        {p.number ? formatPhone(p.number) : p.pushName ? `~${p.pushName}` : '号码未知'}
-                        {p.isSuperAdmin ? ' · 群主' : p.isAdmin ? ' · 管理员' : ''}
+                {participants
+                  .filter((p) => {
+                    const q = memberQuery.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      participantName(p).toLowerCase().includes(q) ||
+                      String(p.pushName ?? '').toLowerCase().includes(q) ||
+                      String(p.number ?? '').includes(q)
+                    );
+                  })
+                  .map((p) => (
+                    <button key={p.id} type="button" className="wa-participant" onClick={() => setMemberView(p)}>
+                      <Avatar name={participantName(p)} src={p.avatar} size={40} />
+                      <span className="wa-participant-main">
+                        <strong>{participantName(p)}</strong>
+                        {p.isSuperAdmin ? (
+                          <small className="wa-participant-role">群主</small>
+                        ) : p.isAdmin ? (
+                          <small className="wa-participant-role">群组管理员</small>
+                        ) : null}
                       </span>
-                    </div>
-                  </button>
-                ))}
-                {participants.length === 0 && (
-                  details?.error ? (
+                      {p.number && <span className="wa-participant-phone">{formatPhone(p.number)}</span>}
+                    </button>
+                  ))}
+                {participants.length === 0 &&
+                  (details?.error ? (
                     <div className="wa-participants-error">
                       <p className="form-error">群成员读取失败：{details.error}</p>
                       <button className="btn-mini" onClick={() => setDetailsRetry((n) => n + 1)}>
@@ -2577,11 +2926,20 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                       </button>
                     </div>
                   ) : (
-                    <p className="muted">正在读取群成员…</p>
-                  )
-                )}
+                    <p className="muted wa-member-empty">正在读取群成员…</p>
+                  ))}
+                {participants.length > 0 &&
+                  memberQuery.trim() &&
+                  !participants.some((p) => {
+                    const q = memberQuery.trim().toLowerCase();
+                    return (
+                      participantName(p).toLowerCase().includes(q) ||
+                      String(p.pushName ?? '').toLowerCase().includes(q) ||
+                      String(p.number ?? '').includes(q)
+                    );
+                  }) && <p className="muted wa-member-empty">没有匹配的成员</p>}
               </div>
-            </>
+            </div>
           )}
 
           {conversation.isGroup && (
@@ -2604,24 +2962,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   />
                 </Field>
                 <button className="btn btn-primary btn-block" onClick={saveGroup}>保存群资料</button>
-                <div className="kv">
-                  <input
-                    className="input input-inline"
-                    value={groupForm.member}
-                    onChange={(e) => setGroupForm({ ...groupForm, member: e.target.value })}
-                    placeholder="手机号，多个用逗号分隔"
-                  />
-                  <button className="btn-mini" onClick={() => groupAction('add')}>添加成员</button>
-                </div>
-                <button className="btn btn-ghost btn-block" onClick={loadInvite}>获取群邀请链接</button>
-                {invite && (
-                  <div className="kv">
-                    <input className="input input-inline" readOnly value={invite} />
-                    <button className="icon-btn" onClick={() => void copyText(invite)}>
-                      <IconCopy size={15} />
-                    </button>
-                  </div>
-                )}
                 <div className="kv">
                   <button className="btn-mini" onClick={revokeInvite}>重置邀请链接</button>
                   <button className="btn-mini" onClick={saveMemberLabel}>设置群昵称标签</button>
@@ -3097,7 +3437,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               保存
             </button>
           </div>
-          <div className="media-viewer-body" onClick={closeMedia}>
+          <div
+            className={`media-viewer-body${mediaView.kind === 'file' && !mediaView.loading && !mediaView.error ? ' doc-mode' : ''}`}
+            onClick={closeMedia}
+          >
             <div className="media-viewer-stage" onClick={(e) => e.stopPropagation()}>
               {mediaView.loading ? (
                 <div className="media-viewer-file media-viewer-loading">
@@ -3124,6 +3467,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   <div className="media-viewer-file">🎧 {mediaView.name}</div>
                   <audio src={mediaView.url} controls autoPlay />
                 </div>
+              ) : mediaView.blob ? (
+                <DocPreview blob={mediaView.blob} name={mediaView.name} type={mediaView.type} />
               ) : (
                 <div className="media-viewer-file">
                   <div>📄 {mediaView.name}</div>
