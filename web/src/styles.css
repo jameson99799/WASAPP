@@ -2876,3 +2876,17 @@ select.input-inline { display: block; }
 .rec-time { font-size: 15px; font-weight: 600; }
 .rec-hint { font-size: 12.5px; color: var(--wa-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .send-btn.mic-btn { background: var(--wa-green); color: #fff; }
+
+/* Mobile composer fit: flex children need min-width:0 or the textarea's
+   intrinsic width pushes the send/mic button past the right edge. */
+.composer-row { width: 100%; min-width: 0; }
+.composer-input { min-width: 0; }
+.composer-input textarea { min-width: 0; width: 100%; }
+@media (max-width: 520px) {
+  .composer { padding-left: 8px; padding-right: 14px; }
+  .composer-row { gap: 6px; }
+  .composer-input { gap: 2px; padding: 3px 2px; }
+  .composer-input .icon-btn { width: 32px; height: 32px; }
+  .composer-input textarea { padding: 7px 3px; flex: 1 1 40px; }
+  .send-btn { width: 40px; height: 40px; }
+}

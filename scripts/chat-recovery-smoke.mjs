@@ -90,6 +90,10 @@ try {
     child.stdout.on('data', (b) => { if (/Server listening/.test(String(b))) { clearTimeout(timer); resolve(); } });
   });
   const base = `http://127.0.0.1:${port}`;
+  // The microphone recorder lives on this origin: microphone=() in the policy
+  // silently denied getUserMedia without ever prompting.
+  const home = await fetch(base);
+  assert.match(String(home.headers.get('permissions-policy') ?? ''), /microphone=\(self\)/);
   assert.equal((await fetch(`${base}/api/conversations`)).status, 401);
   const login = await (await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"key":"recovery-key"}' })).json();
   const headers = { Authorization: `Bearer ${login.token}`, 'Content-Type': 'application/json' };

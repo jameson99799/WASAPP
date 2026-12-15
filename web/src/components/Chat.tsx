@@ -8,7 +8,7 @@ import { categoryLabel, filterTemplates, groupTemplates, showZhLine, templateCat
 import { openSaved, saveMedia } from '../mediaSave';
 import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
-import { ensureMicrophoneAccess, formatRecTime, pickVoiceMime, voiceExtension } from '../voice';
+import { describeMicError, ensureMicrophoneAccess, formatRecTime, microphonePermissionState, pickVoiceMime, voiceExtension } from '../voice';
 import { copyToClipboard } from '../clipboard';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
@@ -1556,17 +1556,43 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     if (recording || sendingVoice) return;
     try {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-        onToast('err', '当前环境不支持录音（需要安全的 HTTPS 连接与麦克风权限）');
+        onToast(
+          'err',
+          typeof window !== 'undefined' && !window.isSecureContext && !Capacitor.isNativePlatform()
+            ? '录音需要 HTTPS 安全连接：请通过 https:// 地址打开客服台后再试'
+            : '当前环境不支持录音（浏览器版本过旧或缺少麦克风接口）',
+        );
         return;
+      }
+      const native = Capacitor.isNativePlatform();
+      if (!native) {
+        const state = await microphonePermissionState();
+        if (state === 'denied') {
+          onToast(
+            'err',
+            '浏览器已禁止本站使用麦克风：请点击地址栏左侧的锁/设置图标 → 麦克风 → 允许，然后刷新页面（Windows 还需在 设置 → 隐私和安全性 → 麦克风 中允许浏览器访问）',
+          );
+          return;
+        }
       }
       const allowed = await ensureMicrophoneAccess();
       if (!allowed) {
-        onToast('err', '麦克风权限被拒绝，请在系统设置中允许后重试');
+        onToast('err', '麦克风权限未授予：请在手机 设置 → 应用 → 权限 → 麦克风 中允许后重试');
         return;
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch (first: any) {
+        // Some devices reject the processing hints; fall back to plain audio.
+        if (/^(TypeError|OverconstrainedError|NotSupportedError)$/.test(String(first?.name ?? ''))) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw first;
+        }
+      }
       const mime = pickVoiceMime();
       let rec: MediaRecorder;
       try {
@@ -1597,13 +1623,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         if (secs >= 300) void finishVoiceRecording();
       }, 250);
     } catch (e: any) {
-      const name = String(e?.name ?? '');
-      onToast(
-        'err',
-        /NotAllowed|Permission|Security/i.test(name) || /denied|permission/i.test(String(e?.message ?? ''))
-          ? '麦克风权限被拒绝，请在浏览器/系统设置中允许后重试'
-          : e?.message ?? '无法打开麦克风',
-      );
+      const state = Capacitor.isNativePlatform() ? 'unknown' : await microphonePermissionState();
+      onToast('err', describeMicError(e, state));
       cleanupVoiceRecorder();
     }
   }

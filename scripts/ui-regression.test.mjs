@@ -762,6 +762,20 @@ test('scrolling up is not snapped back when a new message arrives', async (t) =>
   assert.ok(after >= 260, `new message must not yank the reader down (distance ${after})`);
 });
 
+test('on a narrow phone the mic/send button stays inside the screen', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 360, height: 740, isMobile: true, hasTouch: true });
+  await page.waitForSelector('.conv');
+  await openChat(page, 'A');
+  await page.waitForSelector('.mic-btn');
+  const box = await page.evaluate(() => {
+    const btn = document.querySelector('.mic-btn').getBoundingClientRect();
+    const input = document.querySelector('.composer-input').getBoundingClientRect();
+    return { right: btn.right, width: window.innerWidth, inputRight: input.right, inputLeft: input.left };
+  });
+  assert.ok(box.right <= box.width - 4, `button must stay inside the viewport (${JSON.stringify(box)})`);
+  assert.ok(box.inputRight <= box.right, 'input and button do not overlap');
+});
 test('the mic button records and sends a voice message', async (t) => {
   const page = await pageFor(t);
   await openChat(page, 'A');

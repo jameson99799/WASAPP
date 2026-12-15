@@ -176,7 +176,10 @@ app.addHook('onSend', async (_req, reply, payload) => {
   reply.header('X-Content-Type-Options', 'nosniff');
   reply.header('X-Frame-Options', 'SAMEORIGIN');
   reply.header('Referrer-Policy', 'no-referrer');
-  reply.header('Permissions-Policy', 'geolocation=(self), microphone=(), camera=()');
+  // microphone=(self): the voice-message recorder runs on this origin. The
+  // old microphone=() made every browser reject getUserMedia with
+  // NotAllowedError before any permission prompt could appear.
+  reply.header('Permissions-Policy', 'geolocation=(self), microphone=(self), camera=(self)');
   if (!reply.getHeader('Content-Security-Policy')) {
     reply.header(
       'Content-Security-Policy',
