@@ -780,6 +780,12 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ④ **排查提示**：如果升级后仍收不到，查看接收端是否出现「等待此消息」；这代表 WhatsApp 已收到消息但媒体不可用，通常是 MIME/编码问题。也确认 OpenWA 版本 >= v0.7.17（`ptt` 支持）；可用 `curl -s http://127.0.0.1:12785/api/sessions/<id>/media/convert -H 'X-API-Key: …'` 检查网关能力。
     红线：**PTT 的 mimetype 必须带 `codecs=opus`**；**网关 201 只代表受理，不代表送达**；**语音容器和 MIME 必须同时正确**。
     验证：服务端 **247/247**（本机 Ogg/Opus 与无转码 Ogg 两条路径均断言发送体为 `audio/ogg; codecs=opus` 且 `ptt:true`），浏览器 106/106，冒烟通过。 APK 0.9.82 / code 131；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`E4F119CA3B9489F43DD29B464E80E94F9A30900C28E37359F3D9306690C37A48`。
+118. **语音对方收到了但显示下载箭头/无法正常播放**（0.9.83）：
+    ① **实测**：用无头浏览器 + 假麦克风录一段，拦截上传的 Blob 解析 Ogg 页：OpusHead 的输入采样率是 **44100 Hz**（浏览器麦克风默认 44.1k，`encoderSampleRate: 48000` 只影响编码器目标，不改变采集约束），OpusTags vendor 是 `RecorderJS`；Chrome/Chromium 能正常播放（duration 1.24s），但 WhatsApp 对语音容器/采样率/vendor 较严格（OpenClaw #144507：16k + vendor WhatsApp 才能在所有手机播放；Baileys #2648：iOS 还需要 code 3 分包），会出现「能收到、气泡有波形、但没有时长/播放不了」。
+    ② **修复**：`getUserMedia` 与 `opus-recorder` 的 `mediaTrackConstraints` 都加上 `sampleRate: 48000, channelCount: 1`（失败仍降级）；`sendMediaMessage` 只要网关转码可用就**总是**先调用 `POST /sessions/:id/media/convert/voice`（不再因为本机是 Ogg 就跳过），用 OpenWA 官方 ffmpeg 产物（mono、48 kHz、Opus、带时长/波形）发送；转码不可用时才回退本机 Ogg（此时 OpusHead 已是 48k）。
+    ③ **下一步（如果还有个别手机/客户端播不了）**：需要把 OpusHead 输入采样率改成 16000、OpusTags vendor 改为 `WhatsApp`，并按 Baileys #2648 把 Opus 包重新分包为 code 3（主要影响 iOS WhatsApp）；当前先按 OpenWA 官方转码路径验证。
+    红线：**语音录音的采集采样率必须显式约束**；**网关转码可用时优先用官方的 ffmpeg 产物，不要信任浏览器编码结果**。
+    验证：服务端 **247/247**（Ogg/Opus 录音在开启转码时断言走转换、发送体 `audio/ogg; codecs=opus` + `ptt:true`），浏览器 **106/106**（录音上传 `.ogg`）。 APK 0.9.83 / code 132；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`B9564476AFBDCCA458AB1433203CD23A64162DC965C34EB43FE3B8C821DC2724`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
