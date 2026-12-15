@@ -954,6 +954,16 @@ export function messageDto(row: MessageRow) {
           }
         })()
       : [],
+    // Per-sender reactions. Legacy rows only have the single 'reaction' text.
+    reactions: (() => {
+      const list: Array<{ senderId: string; emoji: string }> = [];
+      const map = parseReactionsJson(row.reactions_json);
+      for (const [senderId, emoji] of Object.entries(map)) {
+        if (emoji) list.push({ senderId, emoji });
+      }
+      if (list.length === 0 && row.reaction) list.push({ senderId: '', emoji: row.reaction });
+      return list;
+    })(),
     reaction: row.reaction,
     filename: row.filename ?? null,
     mimetype: row.mimetype ?? null,
@@ -999,7 +1009,7 @@ export function listMessages(conversationId: string, limit = 2000) {
     .prepare(
       `SELECT * FROM (SELECT id, conversation_id, wa_message_id, direction, type, text,
         translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json,
-        reaction, filename, mimetype, transcript, transcript_translation, starred, pinned,
+        reaction, reactions_json, filename, mimetype, transcript, transcript_translation, starred, pinned,
         forwarded, reply_to_wa_id, reply_to_text, status, created_at
         FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?) ORDER BY created_at ASC`,
     )
@@ -2387,6 +2397,29 @@ export async function sendMediaMessage(
   return { ...messageDto(row), voiceNote };
 }
 
+/** Parses messages.reactions_json into { senderId: emoji }. */
+export function parseReactionsJson(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      const emoji = String(value ?? '').trim();
+      if (emoji) out[String(key)] = emoji;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Distinct emoji summary stored in messages.reaction for old readers. */
+export function reactionSummary(map: Record<string, string>): string | null {
+  const distinct = Array.from(new Set(Object.values(map).filter(Boolean)));
+  return distinct.length > 0 ? distinct.join('') : null;
+}
+
 /** Adds/removes a reaction on one message */
 export async function reactToMessage(messageId: string, emoji: string) {
   const db = getDb();
@@ -2399,7 +2432,16 @@ export async function reactToMessage(messageId: string, emoji: string) {
   if (!provider.react) throw new Error('该账号类型不支持表情回应');
   if (!m.wa_message_id) throw new Error('这条消息缺少 WhatsApp ID，无法回应');
   await provider.react(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id, emoji);
-  db.prepare('UPDATE messages SET reaction = ? WHERE id = ?').run(emoji || null, messageId);
+  // Keep other people's reactions: own entry lives under the key 'me'.
+  const map = parseReactionsJson(m.reactions_json);
+  if (Object.keys(map).length === 0 && m.reaction) map.legacy = m.reaction;
+  if (emoji) map.me = emoji;
+  else delete map.me;
+  db.prepare('UPDATE messages SET reaction = ?, reactions_json = ? WHERE id = ?').run(
+    reactionSummary(map),
+    Object.keys(map).length > 0 ? JSON.stringify(map) : null,
+    messageId,
+  );
   const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId) as unknown as MessageRow;
   broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
   return messageDto(updated);

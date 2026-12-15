@@ -463,3 +463,91 @@ test('a staff list read also self-heals a stale stored status', async () => {
   }
   assert.equal(getDb().prepare('SELECT status FROM accounts WHERE id = ?').get(account.id).status, 'ready');
 });
+
+const webhookPost = (accountId, payload) =>
+  app.inject({
+    method: 'POST',
+    url: `/api/webhooks/openwa/${accountId}?secret=${encodeURIComponent(String(process.env.WEBHOOK_SECRET))}`,
+    payload,
+  });
+
+test('group reactions keep one entry per sender instead of overwriting each other', async () => {
+  const account = openwaAccount('group-reactions', 'sess-group-react');
+  const chatId = '120363000000000009@g.us';
+  const waId = 'wa-group-react-1';
+  let response = await webhookPost(account.id, {
+    event: 'message.received',
+    data: { id: waId, chatId, body: 'group hello', type: 'text', author: '111@c.us', pushName: 'Alice' },
+  });
+  assert.equal(response.statusCode, 200);
+  const readRow = () =>
+    getDb().prepare('SELECT reaction, reactions_json FROM messages WHERE wa_message_id = ?').get(waId);
+
+  response = await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reaction: '👍', senderId: '111@c.us' },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(JSON.parse(readRow().reactions_json), { '111@c.us': '👍' });
+
+  // A second member reacts: the first one must survive.
+  response = await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reaction: '❤️', senderId: '222@c.us' },
+  });
+  assert.equal(response.statusCode, 200);
+  let row = readRow();
+  assert.deepEqual(JSON.parse(row.reactions_json), { '111@c.us': '👍', '222@c.us': '❤️' });
+  assert.equal(row.reaction, '👍❤️');
+
+  // Removing one member's reaction leaves the other's in place.
+  response = await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reaction: '', senderId: '111@c.us' },
+  });
+  assert.equal(response.statusCode, 200);
+  row = readRow();
+  assert.deepEqual(JSON.parse(row.reactions_json), { '222@c.us': '❤️' });
+  assert.equal(row.reaction, '❤️');
+
+  // A post-apply snapshot replaces the map wholesale.
+  response = await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reaction: '😂', senderId: '333@c.us', reactions: { '222@c.us': '❤️', '333@c.us': '😂' } },
+  });
+  assert.equal(response.statusCode, 200);
+  row = readRow();
+  assert.deepEqual(JSON.parse(row.reactions_json), { '222@c.us': '❤️', '333@c.us': '😂' });
+});
+
+test('1:1 reactions from the customer and our own account coexist', async () => {
+  const account = openwaAccount('direct-reactions', 'sess-direct-react');
+  const chatId = '15550003333@c.us';
+  const waId = 'wa-direct-react-1';
+  let response = await webhookPost(account.id, {
+    event: 'message.received',
+    data: { id: waId, chatId, body: 'hello direct', type: 'text' },
+  });
+  assert.equal(response.statusCode, 200);
+  const readMsg = () =>
+    getDb().prepare('SELECT id, conversation_id FROM messages WHERE wa_message_id = ?').get(waId);
+  const msg = readMsg();
+  const conv = getDb().prepare('SELECT id, contact_id FROM conversations WHERE id = ?').get(msg.conversation_id);
+  const contactRow = getDb().prepare('SELECT wa_id FROM contacts WHERE id = ?').get(conv.contact_id);
+  const customerId = String(contactRow.wa_id);
+
+  await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reaction: '👍', senderId: customerId },
+  });
+  // Our own linked account (a different jid) reacts as well.
+  await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reaction: '🔥', senderId: '99999999999@c.us' },
+  });
+  const row = getDb().prepare('SELECT reaction, reactions_json FROM messages WHERE id = ?').get(msg.id);
+  const map = JSON.parse(row.reactions_json);
+  assert.equal(map[customerId], '👍');
+  assert.equal(map.me, '🔥');
+  assert.equal(row.reaction, '👍🔥');
+});

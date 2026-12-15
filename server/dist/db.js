@@ -229,6 +229,10 @@ function migrate(db) {
     add('messages', 'sender_name', 'TEXT');
     add('messages', 'sender_id', 'TEXT');
     add('messages', 'reaction', 'TEXT');
+    // v0.9.88: per-sender reaction map ({ senderId: emoji }) so several people
+    // reacting to one message do not overwrite each other (groups, and 1:1 with
+    // both sides reacting).
+    add('messages', 'reactions_json', 'TEXT');
     add('messages', 'transcript', 'TEXT');
     add('messages', 'transcript_translation', 'TEXT');
     add('messages', 'starred', 'INTEGER NOT NULL DEFAULT 0');

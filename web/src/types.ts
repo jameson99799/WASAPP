@@ -63,6 +63,8 @@ export interface Message {
   mentions: string[];
   signedCount?: number;
   reaction: string | null;
+  /** One entry per person who reacted (WhatsApp allows several on one message). */
+  reactions?: { senderId: string; emoji: string }[];
   /** Quoted message this one replies to (WhatsApp "reply to"). */
   replyTo?: {
     waMessageId: string;

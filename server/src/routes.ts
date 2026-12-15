@@ -18,6 +18,8 @@ import {
   healStaleAccountStatuses,
   forceKillAccount,
   invalidateGroupDetails,
+  parseReactionsJson,
+  reactionSummary,
   detectContactLanguage,
   createAccount,
   createConversationForContact,
@@ -2106,12 +2108,53 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (eventName === 'message.reaction') {
       const data = payload.data ?? {};
       const waId = String(data.messageId ?? data.id ?? '');
-      const reaction = String(data.reaction ?? '');
+      const reaction = String(data.reaction ?? '').trim();
       if (!waId) return { ok: true, ignored: true };
       const db = getDb();
       const row = findMessageByWaId(db, accountId, waId);
       if (row) {
-        db.prepare('UPDATE messages SET reaction = ? WHERE id = ?').run(reaction || null, row.id);
+        // OpenWA sends either the post-apply { senderId: emoji } snapshot
+        // (data.reactions) or a single change (data.senderId + data.reaction).
+        // Older code overwrote one 'reaction' column, so in a group the second
+        // member's emoji wiped the first one. Keep a per-sender map instead.
+        const map = parseReactionsJson(row.reactions_json);
+        if (Object.keys(map).length === 0 && row.reaction) map.legacy = String(row.reaction);
+        const snapshot = data.reactions && typeof data.reactions === 'object' && !Array.isArray(data.reactions)
+          ? data.reactions
+          : null;
+        if (snapshot) {
+          for (const key of Object.keys(map)) delete map[key];
+          for (const [sender, emoji] of Object.entries(snapshot)) {
+            const value = String(emoji ?? '').trim();
+            if (value) map[String(sender)] = value;
+          }
+        } else {
+          const sender = String(data.senderId ?? data.participant ?? data.author ?? '').trim();
+          const convInfo = db
+            .prepare('SELECT cv.is_group, ct.wa_id, ct.lid FROM conversations cv LEFT JOIN contacts ct ON ct.id = cv.contact_id WHERE cv.id = ?')
+            .get(row.conversation_id) as { is_group?: number; wa_id?: string | null; lid?: string | null } | undefined;
+          let key = 'me';
+          if (sender) {
+            if (convInfo?.is_group) {
+              key = sender;
+            } else {
+              // 1:1: anything sent by the customer's own id is theirs; any
+              // other sender id is our own linked account echoing back.
+              const ids = [convInfo?.wa_id, convInfo?.lid]
+                .map((v) => String(v ?? '').split('@')[0])
+                .filter(Boolean);
+              const bare = sender.split('@')[0];
+              key = ids.includes(sender) || ids.includes(bare) ? sender : 'me';
+            }
+          }
+          if (reaction) map[key] = reaction;
+          else delete map[key];
+        }
+        db.prepare('UPDATE messages SET reaction = ?, reactions_json = ? WHERE id = ?').run(
+          reactionSummary(map),
+          Object.keys(map).length > 0 ? JSON.stringify(map) : null,
+          row.id,
+        );
         const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
         broadcast({ type: 'message.updated', conversationId: updated.conversation_id, message: messageDto(updated) });
       }
@@ -3531,7 +3574,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.87',
+    version: '0.9.88',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

@@ -62,6 +62,7 @@ export interface MessageRow {
   sender_phone: string | null;
   mentions_json: string | null;
   reaction: string | null;
+  reactions_json?: string | null;
   transcript: string | null;
   transcript_translation: string | null;
   starred: number;

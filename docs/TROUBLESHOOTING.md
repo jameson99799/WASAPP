@@ -822,6 +822,11 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ② **修复**：`.emoji-tabs` 设 `flex:none; flex-wrap:wrap; overflow:visible`（分类按钮缩小内边距，11 个分类按钮在 380px 桌面一行、390px 手机两行，全部可见）；`.emoji-head/.emoji-cat-label/.emoji-hint` 也加 `flex:none`；「最近使用」网格加 `.recent` 类固定 `max-height:88px` 不再和主网格平分高度；主网格 `.emoji-grid.tall` 保持 `flex:1 1 auto; min-height:0; overflow-y:auto`；`EmojiPicker.tsx` 给主网格加 `ref`，`category/query/open` 变化时 `scrollTop = 0`。
     红线：**横向可滚动的分类条不能隐藏在无滚动条的裁切容器里**；**flex 列布局中固定区域必须 `flex:none`**；**切换列表数据源要重置滚动位置**。
     验证：浏览器回归断言桌面 1280 与手机 390 视口下 11 个分类按钮均在面板内且高度正常、行宽不溢出、滚动后切换分类 `scrollTop` 回到 0、网格高度可用；APK 包内 18 个网页文件与 `web/dist` 一致。
+124. **表情回应（reaction）被下一条气泡覆盖/多人回应互相覆盖（群聊明显，单聊同样存在）**（0.9.88）：
+    ① **视觉覆盖**：`.bubble-reaction` 用 `position:absolute; bottom:-11px` 悬在气泡底边之外，但 `.msg-row` 从未给这 11px 留出空间；下一条 `.msg-row` 紧贴着渲染，其气泡背景直接盖住上一条的回应徽章。群聊因为 `grouped` 行距更紧（`margin-top:-1px`）最容易看到；单聊连续短消息、图片/文件无 caption 气泡同样会被盖住。**修复**：带回应时消息行加 `.has-reaction` 类，`margin-bottom:15px`（`.grouped` 16px），徽章 `z-index:3`；`.bubble.type-image.no-caption > .bubble-reaction` 的 -10px 同样被覆盖。
+    ② **数据覆盖**：`messages` 只有一个 `reaction TEXT` 列，`message.reaction` webhook 直接 `UPDATE messages SET reaction = ?`；群里第 2 个人回应就把第 1 个人的覆盖掉（单聊里己方和对方同时回应也一样）。**修复**：新增 `reactions_json`（`{ senderId: emoji }`），`service.ts` 提供 `parseReactionsJson()`/`reactionSummary()`（`reaction` 列写去重后的 emoji 汇总，兼容旧读取方），`messageDto` 输出 `reactions: [{senderId, emoji}]`（旧数据回退到 `reaction`）。webhook 同时支持 OpenWA 的两种载荷：带 `reactions` 全量快照（整表替换）或 `senderId + reaction` 单个变更（只改该发送者这一项，`reaction:''` 即移除）；群聊按 `senderId` 做 key，单聊里与联系人 `wa_id/lid` 不匹配的 senderId 视为己方账号归到 `me`（`reactToMessage` 本地回应也写 `me`），不会出现重复条目。前端 `MessageList` 按 emoji 聚合：相同表情显示数量（👍2），不同表情并排成多个 chip。
+    红线：**悬浮在气泡外的装饰元素必须让所在行预留空间，并加 z-index**；**表情回应是多人多值数据，不能用单个字段覆盖**；**兼容旧 `reaction` 列的读出方**。
+    验证：服务端 **223/223**（新增 2 项：群聊 webhook 两位成员分别回应后 `reactions_json` 两项共存、移除一位不影响另一位、快照整表替换；单聊客户与己方账号回应共存且己方归 `me`），浏览器 **111/111**（新增：三人回应渲染为 `👍2` + `❤️` 两个 chip，带回应行有 ≥14px 底部留白，下一条气泡顶部不低于徽章底部），翻译性能 31/31，冒烟通过。 APK 0.9.88 / code 137；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`0C4BA98317502D42A0FAE9FF228BF3D0F464A2619BD10BCC4FF594D22740B88A`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

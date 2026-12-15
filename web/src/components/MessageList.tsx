@@ -268,12 +268,25 @@ const MessageRow = memo(function MessageRow({
   // the actual attachment, and that short line also collapsed the bubble so the
   // image rendered tiny. Show text only when it is a real caption.
   const showText = m.type === 'text' || (m.type !== 'contact' && (!mediaReady || (m.type !== 'document' && !placeholderText)));
+  // Reaction chips: one per distinct emoji with a count when several people
+  // picked the same one; legacy rows only carry m.reaction.
+  const reactionMap = new Map<string, number>();
+  for (const entry of m.reactions ?? []) {
+    const emoji = String(entry?.emoji ?? '').trim();
+    if (emoji) reactionMap.set(emoji, (reactionMap.get(emoji) ?? 0) + 1);
+  }
+  if (reactionMap.size === 0 && m.reaction) {
+    const raw = String(m.reaction).trim();
+    if (raw) reactionMap.set(raw, 1);
+  }
+  const reactionChips = Array.from(reactionMap.entries()).map(([emoji, count]) => ({ emoji, count }));
+  const hasReaction = reactionChips.length > 0;
 
   return (
     <>
       {newDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
       <div
-        className={`msg-row ${m.direction}${grouped ? ' grouped' : ''}${highlighted ? ' highlighted' : ''}`}
+        className={`msg-row ${m.direction}${grouped ? ' grouped' : ''}${highlighted ? ' highlighted' : ''}${hasReaction ? ' has-reaction' : ''}`}
         data-mid={m.id}
       >
         <div className={`bubble${mediaReady ? ` has-media type-${m.type} ${showText ? 'has-caption' : 'no-caption'}` : ''}`}>
@@ -362,7 +375,16 @@ const MessageRow = memo(function MessageRow({
               <span><WhatsAppText text={m.translation} /></span>
             </div>
           )}
-          {m.reaction && <div className="bubble-reaction">{m.reaction}</div>}
+          {hasReaction && (
+            <div className="bubble-reaction" title={reactionChips.map((c) => (c.count > 1 ? `${c.emoji} ×${c.count}` : c.emoji)).join(' ')}>
+              {reactionChips.map((c) => (
+                <span key={c.emoji} className="reaction-chip">
+                  {c.emoji}
+                  {c.count > 1 && <b>{c.count}</b>}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="bubble-meta">
             {/* Voice bubbles translate through "语音转文字"; "译" reveals it. */}
             {isAudioType(m.type) ? (

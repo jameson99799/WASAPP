@@ -917,6 +917,48 @@ test('emoji category tabs are all visible and switching starts the list at the t
   await page.evaluate(() => [...document.querySelectorAll('.emoji-tabs button')][0].click());
   await check();
 });
+test('reaction chips keep every emoji and stay clear of the next bubble', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push(
+    {
+      ...message('chat-a', 'Reacted message', 'reacted-1'),
+      reactions: [
+        { senderId: '111@c.us', emoji: '👍' },
+        { senderId: '222@c.us', emoji: '👍' },
+        { senderId: '333@c.us', emoji: '❤️' },
+      ],
+      reaction: '👍❤️',
+    },
+    message('chat-a', 'Next message right below', 'reacted-2'),
+  );
+  await openChat(page, 'A');
+  await page.waitForSelector('.msg-row.has-reaction .bubble-reaction');
+  const layout = await page.evaluate(() => {
+    const row = document.querySelector('.msg-row.has-reaction');
+    const badge = row.querySelector('.bubble-reaction');
+    const chips = [...badge.querySelectorAll('.reaction-chip')].map((el) => el.textContent.replace(/\s+/g, ''));
+    const rows = [...document.querySelectorAll('.msg-row')];
+    const next = rows[rows.indexOf(row) + 1];
+    const br = badge.getBoundingClientRect();
+    const nr = next.getBoundingClientRect();
+    const bubble = row.querySelector('.bubble').getBoundingClientRect();
+    return {
+      chips,
+      marginBottom: parseFloat(getComputedStyle(row).marginBottom),
+      badgeBottom: br.bottom,
+      nextTop: nr.top,
+      badgeTop: br.top,
+      bubbleBottom: bubble.bottom,
+      nextText: next.textContent,
+    };
+  });
+  assert.deepEqual(layout.chips, ['👍2', '❤️'], 'both emojis render with a count for duplicates');
+  assert.ok(layout.marginBottom >= 14, `reacted row reserves space under the bubble (${layout.marginBottom})`);
+  assert.ok(layout.badgeTop >= layout.bubbleBottom - 12, 'badge hangs just below the bubble');
+  assert.ok(layout.nextTop >= layout.badgeBottom, 'the next bubble never covers the reaction badge');
+  assert.match(layout.nextText, /Next message right below/);
+});
+
 test('the mic button records and sends a voice message', async (t) => {
   const page = await pageFor(t);
   await openChat(page, 'A');

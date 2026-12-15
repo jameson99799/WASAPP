@@ -929,14 +929,26 @@ ul { margin: 0; padding: 0; list-style: none; }
   position: absolute;
   bottom: -11px;
   right: 6px;
-  padding: 1px 5px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
   border-radius: 10px;
   background: var(--wa-panel);
   box-shadow: 0 1px 2px rgba(11, 20, 26, 0.18);
   font-size: 12.5px;
   line-height: 17px;
+  white-space: nowrap;
 }
+.reaction-chip { display: inline-flex; align-items: center; gap: 1px; }
+.reaction-chip b { font-size: 10.5px; font-weight: 600; color: var(--wa-text-2); }
 .msg-row.in .bubble-reaction { right: auto; left: 6px; }
+/* Leave room under a reacted bubble: the badge hangs 11px below it, and the
+ * next message bubble used to paint over the reaction (groups looked worst
+ * because grouped rows are packed tighter). Applies to 1:1 chats too. */
+.msg-row.has-reaction { margin-bottom: 15px; }
+.msg-row.has-reaction.grouped { margin-bottom: 16px; }
 
 /* 气泡底部：时间 + 勾 */
 .bubble-meta {
