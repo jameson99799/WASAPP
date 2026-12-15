@@ -55,6 +55,7 @@
 - **演示模式**：内置 mock 账号和四个多语言会话，无需真实 WhatsApp 即可测 UI/翻译
 - **二维码登录**：OpenWA 账号点「连接」直接显示二维码并轮询状态
 
+0.9.84 修复语音「音频文件出现问题，无法播放」：WhatsApp 客户端对语音容器比桌面播放器严格得多——它的原生语音是 **16 kHz 单声道 Opus**，且 `OpusTags` 的 vendor 字段必须是 **`WhatsApp`**；OpenWA 网关转码出来的是 48 kHz + `Lavf…`，本机 opus-recorder 是 44.1 kHz + `RecorderJS`，两者在浏览器里能播，但 WhatsApp 会直接判定损坏/无法播放。现在客服台服务端在本机 ffmpeg（已装）上把每条语音统一转成 16 kHz 单声道 Ogg/Opus，并在 Ogg 层重写 OpusHead 采样率为 16000、OpusTags vendor 为 `WhatsApp`（清空注释并重新计算 CRC-32）；本地 ffmpeg 不可用时才回退网关转码/原始音频。
 0.9.83 修复语音对方收到但无法播放：抓取本机录出的 Ogg 检查发现，浏览器麦克风默认按 **44100 Hz** 采集，OpusHead 里写的是 44100（OpusTags 为 RecorderJS）；Chrome 能播，但 WhatsApp 客户端可能显示下载箭头/点开无法播放。现在：① 录音约束强制 `sampleRate: 48000, channelCount: 1`；② 只要网关转码可用（你已开启 `MEDIA_CONVERSION_ENABLED`），所有语音录音——包括本机已编码的 Ogg——都先经 OpenWA `/media/convert/voice` 的 ffmpeg 规范化为标准 Ogg/Opus 再发送，确保容器/采样率/时长符合 WhatsApp 要求；转码不可用时才用本机 Ogg。请同时更新服务端与 APK。
 0.9.82 修复「语音发送成功但对方 WhatsApp 收不到/一直等待」：WhatsApp 的语音气泡（PTT）要求 `mimetype` 必须是 **`audio/ogg; codecs=opus`**，只写 `audio/ogg` 时网关仍返回成功，但对方客户端无法处理——表现为收不到、空白或“Waiting for this message”。本机录制的 Ogg/Opus 之前发的正是 `audio/ogg`，现已统一规范为 `audio/ogg; codecs=opus`（网关转码结果也做同样校验），并且只有真实 `OggS + OpusHead` 才允许带 `ptt`。发普通音频不受影响。
 0.9.81 语音消息改为**在手机/浏览器本机直接录制 Ogg/Opus**（新增 `opus-recorder` 与 `encoderWorker.min.js`），不再依赖 OpenWA 的 `MEDIA_CONVERSION_ENABLED`：录音完成后就是 WhatsApp 认可的真实语音气泡，服务端识别到 `OggS + OpusHead` 会原样发送（`ptt: true`），既省掉一次 ffmpeg 往返，也不需要改网关配置。若设备无法运行本机编码器（极老 WebView/无 WebAssembly），才回退到原来的 MediaRecorder + 网关转码；网关也没开转码时仍按真实容器发送普通可播放音频并明确提示。上一版提示的“网关未开语音转换”只会在这种回退路径出现，正常手机/电脑录音不会再看到。
@@ -79,7 +80,7 @@
 会话长按 3 秒（电脑右键或 Delete）可确认删除客服台本地记录；保留联系人和手机 WhatsApp 消息，后台同步不会立即恢复已删除会话。新消息或主动发起对话可重新显示。
 语音模型改为可搜索的点击选择列表；设置 → 账号的编辑按钮可修改账号备注。
 0.9.63 继续修复启动、聊天、媒体与翻译的等待：收件箱不再等待话术/设置读取完成，媒体按网关限速并合并重复请求，手动翻译优先于后台批量任务。旧登录/旧账号的迟到请求不再覆盖新工作区，员工 HTTP 与实时事件权限会随解绑或撤销立即收紧。验证结果与限制见 `docs/REVIEW.md`。
-本版 APK 为 0.9.83 / Android versionCode 132，沿用原签名覆盖安装（装好后请重新打开一次 App）；网页更新后按 Ctrl+F5。
+本版 APK 为 0.9.84 / Android versionCode 133，沿用原签名覆盖安装（装好后请重新打开一次 App）；网页更新后按 Ctrl+F5。
 踩坑记录与验证限制见 [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#v0943已同步-n-条横幅彻底移除)。
 
 ## 项目结构

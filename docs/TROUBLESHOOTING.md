@@ -786,6 +786,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **下一步（如果还有个别手机/客户端播不了）**：需要把 OpusHead 输入采样率改成 16000、OpusTags vendor 改为 `WhatsApp`，并按 Baileys #2648 把 Opus 包重新分包为 code 3（主要影响 iOS WhatsApp）；当前先按 OpenWA 官方转码路径验证。
     红线：**语音录音的采集采样率必须显式约束**；**网关转码可用时优先用官方的 ffmpeg 产物，不要信任浏览器编码结果**。
     验证：服务端 **247/247**（Ogg/Opus 录音在开启转码时断言走转换、发送体 `audio/ogg; codecs=opus` + `ptt:true`），浏览器 **106/106**（录音上传 `.ogg`）。 APK 0.9.83 / code 132；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`B9564476AFBDCCA458AB1433203CD23A64162DC965C34EB43FE3B8C821DC2724`。
+119. **语音能收到但对方提示「音频文件出现问题，因此此音频无法播放」**（0.9.84）：
+    ① **根因（已由多个项目实测确认）**：WhatsApp 原生语音 = Ogg/Opus、单声道、**16 kHz 输入采样率**，且 `OpusTags` vendor 必须是 **`WhatsApp`**（无注释）。OpenWA 网关的 ffmpeg 转码输出是 48 kHz + vendor `Lavf…`（OpenWA `ffmpeg.ts` 的 `voiceEncodeArgs` 写死 48000）；本机 opus-recorder 输出 44.1 kHz + vendor `RecorderJS`。这两类文件 Chrome/ffmpeg 都能播，但 WhatsApp 客户端会判成损坏/无法播放（OpenClaw PR #144507 的真实设备 A/B：48k+Lavf ❌、16k+Lavf ❌、16k+WhatsApp ✅；Baileys #2648 进一步指出 iOS 还要求 Opus TOC code 3 分包）。
+    ② **修复**：新增 `server/src/voice-normalize.ts`：`normalizeVoiceForWhatsApp()` 用本机 ffmpeg（`FFMPEG_PATH`/`/usr/bin/ffmpeg`/PATH，30 秒超时）把任意录音转成 `libopus 24k -ar 16000 -ac 1 -application voip` 的 Ogg，然后 `patchOggOpusForWhatsApp()` 解析 Ogg 页：把 OpusHead 的输入采样率写成 16000，把 OpusTags 页重写为 vendor=`WhatsApp`、comments=0（并同步 lacing/序号/CRC-32），其余音频页原样保留。转换失败/无 ffmpeg 时依次回退：OpenWA 网关 `/media/convert/voice` → 原始真实 Ogg/Opus → 普通音频。
+    ③ **为什么本地做**：用户已在同一台服务器装了 ffmpeg；网关的转码参数固定 48 kHz，无法通过 API 调整到 16 kHz/vendor，所以必须在发送前本地规范化。
+    ④ **如果个别 iPhone 仍拒绝**：下一步在 `voice-normalize.ts` 的 Ogg 层做 Opus code-3 重分包（合并同 config 的 code-0 帧为多帧包，重算 granule/CRC），目前先验证 16k+vendor 方案（覆盖 Android/Web/桌面）。
+    红线：**WhatsApp PTT 不只是 mimetype 正确，容器内部采样率与 vendor 也要匹配原生**；**网关返回的转码结果不能默认当作最终兼容品**；**修改 Ogg 页后必须重算 CRC 与页码**。
+    验证：服务端 **248/248**（新增：Ogg/Opus 页重写测试——OpusHead 16000、OpusTags vendor WhatsApp、0 注释），浏览器 106/106，冒烟通过。 APK 0.9.84 / code 133；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`61819CC08E9BCDFFBAE8582A477C628C29256D8A855EAD7EF9201E4EBCB7B116`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

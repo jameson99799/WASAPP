@@ -5,6 +5,7 @@ import { broadcast, setConversationAccountResolver } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
 import { parseMessageContent, parseQuotedMessage } from './message-content.js';
+import { normalizeVoiceForWhatsApp } from './voice-normalize.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 export function getSetting(key, fallback = '') {
@@ -2018,7 +2019,19 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         const oggOpus = isOgg && headBytes.includes('OpusHead');
         const sniffed = sniffContentType(file.buffer, file.mimetype);
         const actualAudio = /^audio\//i.test(sniffed) || sniffed === 'video/webm' || sniffed === 'video/mp4';
-        if (account.provider === 'openwa' && provider.convertVoice) {
+        // WhatsApp's own voice notes are 16 kHz mono Ogg/Opus with the OpusTags
+        // vendor set to "WhatsApp". Gateway ffmpeg output (48 kHz, vendor Lavf)
+        // and browser encoders (44.1 kHz, RecorderJS) are rejected by clients even
+        // though desktop players accept them — normalise locally when ffmpeg is
+        // present, then fall back to the gateway transcoder, then to the original.
+        const localVoice = await normalizeVoiceForWhatsApp(file.buffer).catch(() => null);
+        if (localVoice && localVoice.length > 0) {
+            sendBuffer = localVoice;
+            sendMime = 'audio/ogg; codecs=opus';
+            sendName = 'voice.ogg';
+            voiceNote = true;
+        }
+        if (!voiceNote && account.provider === 'openwa' && provider.convertVoice) {
             const pa = toProviderAccount(account);
             const sessionId = String(pa.config.sessionId ?? '');
             if (sessionId) {

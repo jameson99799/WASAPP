@@ -17,6 +17,7 @@ gatewayDb.close();
 const service = await import('../server/dist/service.js');
 const { addClient } = await import('../server/dist/ws.js');
 const { openWaProvider } = await import('../server/dist/providers/openwa.js');
+const { patchOggOpusForWhatsApp } = await import('../server/dist/voice-normalize.js');
 const translation = await import('../server/dist/translation.js');
 const { getDb } = await import('../server/dist/db.js');
 const db = getDb();
@@ -601,6 +602,37 @@ test('with gateway conversion disabled the recording still sends as plain audio'
   assert.equal(sendCall.body.mimetype, 'audio/webm');
   assert.equal(sendCall.body.ptt, undefined, 'no unplayable voice-note bubble');
   assert.equal(sent.filename, 'voice.webm');
+});
+test('Ogg/Opus voice notes are rewritten to 16 kHz with WhatsApp vendor tags', () => {
+  const page = (flags, granule, seq, data) => {
+    const header = Buffer.alloc(27 + 1);
+    header.write('OggS', 0, 'ascii');
+    header[5] = flags;
+    header.writeBigInt64LE(BigInt(granule), 6);
+    header.writeUInt32LE(7, 14);
+    header.writeUInt32LE(seq, 18);
+    header[26] = 1;
+    header[27] = data.length;
+    return Buffer.concat([header, data]);
+  };
+  const head = Buffer.alloc(19);
+  head.write('OpusHead', 0, 'ascii');
+  head[8] = 1; head[9] = 1;
+  head.writeUInt32LE(48000, 12);
+  const vendor = Buffer.from('Lavf60.16.100', 'ascii');
+  const tags = Buffer.alloc(8 + 4 + vendor.length + 4);
+  tags.write('OpusTags', 0, 'ascii');
+  tags.writeUInt32LE(vendor.length, 8);
+  vendor.copy(tags, 12);
+  tags.writeUInt32LE(0, 12 + vendor.length);
+  const input = Buffer.concat([page(2, 0, 0, head), page(0, 0, 1, tags), page(4, 960, 2, Buffer.from([0x78, 1, 2, 3, 4]))]);
+  const output = patchOggOpusForWhatsApp(input);
+  assert.equal(output.toString('ascii', 0, 4), 'OggS');
+  assert.equal(output.readUInt32LE(28 + 12), 16000, 'OpusHead input rate');
+  const second = output.indexOf('OpusTags');
+  const vendorLength = output.readUInt32LE(second + 8);
+  assert.equal(output.toString('ascii', second + 12, second + 12 + vendorLength), 'WhatsApp');
+  assert.equal(output.readUInt32LE(second + 12 + vendorLength), 0, 'no comments');
 });
 test('the gateway audit fixes send the documented field names', async () => {
   const { sanitizeName } = await import('../server/dist/providers/openwa.js');
