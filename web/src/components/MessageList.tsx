@@ -260,7 +260,10 @@ const MessageRow = memo(function MessageRow({
   const senderTitleText = senderTitle({ ...m, senderPhone: phone ?? null }, participants);
   const isMedia = m.type !== 'text' && MEDIA_TYPES.has(m.type);
   const mediaReady = isMedia && Boolean(m.waMessageId);
-  const placeholderText = /^\[[^\]]{1,12}\]$/.test(String(m.text ?? '').trim());
+  const placeholderText =
+    /^\[[^\]]{1,12}\]$/.test(String(m.text ?? '').trim()) ||
+    // voice notes never show caption text; older rows stored a bare "语音"
+    (isAudioType(m.type) && /^语音(消息)?$/.test(String(m.text ?? '').trim()));
   // Media rows used to show their storage placeholder ("[图片]", "[语音]") above
   // the actual attachment, and that short line also collapsed the bubble so the
   // image rendered tiny. Show text only when it is a real caption.

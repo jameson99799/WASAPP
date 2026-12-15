@@ -188,7 +188,7 @@ app.addHook('onSend', async (_req, reply, payload) => {
         "img-src 'self' data: blob:",
         "media-src 'self' data: blob:",
         "style-src 'self' 'unsafe-inline'",
-        "script-src 'self'",
+        "script-src 'self' 'wasm-unsafe-eval'",
         "connect-src 'self' ws: wss: http: https:",
         "font-src 'self' data:",
         "frame-ancestors 'self'",

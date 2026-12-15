@@ -1645,14 +1645,26 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             };
             rec.onstop = () => resolve(opusDataRef.current);
           });
-          await rec.start();
+          // If the encoder worker cannot start (older WebView, blocked
+          // WebAssembly, missing worker file), do not sit here forever:
+          // fall through to MediaRecorder and let the server normalise it.
+          await Promise.race([
+            rec.start(),
+            new Promise((_, reject) => window.setTimeout(() => reject(new Error('encoder-start-timeout')), 4000)),
+          ]);
           opusRecorderRef.current = rec;
           opusStopRef.current = stopped;
           opusStarted = true;
         }
       } catch {
-        // No WebAssembly/worker/support: fall back to MediaRecorder (the server
-        // still tries the gateway transcoder for those bytes).
+        // No WebAssembly/worker/support (or start timed out): release any
+        // half-started encoder and fall back to MediaRecorder — the server
+        // always normalises voice notes to WhatsApp's Ogg/Opus shape.
+        try {
+          opusRecorderRef.current?.close?.();
+        } catch {
+          /* ignore */
+        }
         opusRecorderRef.current = null;
         opusStopRef.current = null;
         opusStarted = false;

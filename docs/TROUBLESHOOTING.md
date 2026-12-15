@@ -793,6 +793,12 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ④ **如果个别 iPhone 仍拒绝**：下一步在 `voice-normalize.ts` 的 Ogg 层做 Opus code-3 重分包（合并同 config 的 code-0 帧为多帧包，重算 granule/CRC），目前先验证 16k+vendor 方案（覆盖 Android/Web/桌面）。
     红线：**WhatsApp PTT 不只是 mimetype 正确，容器内部采样率与 vendor 也要匹配原生**；**网关返回的转码结果不能默认当作最终兼容品**；**修改 Ogg 页后必须重算 CRC 与页码**。
     验证：服务端 **248/248**（新增：Ogg/Opus 页重写测试——OpusHead 16000、OpusTags vendor WhatsApp、0 注释），浏览器 106/106，冒烟通过。 APK 0.9.84 / code 133；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`61819CC08E9BCDFFBAE8582A477C628C29256D8A855EAD7EF9201E4EBCB7B116`。
+120. **手机 APK 语音正常，电脑浏览器仍不行；发出的语音气泡下多一行「语音」**（0.9.85）：
+    ① **电脑端根因**：`opus-recorder` 的编码器 worker 用 WebAssembly；服务端 CSP 为 `script-src 'self'`，Chromium 在 CSP 下禁止编译 WebAssembly（需要 `'wasm-unsafe-eval'`）。手机 APK 加载本地资源不经过服务端 CSP，因此正常；电脑浏览器里 worker 起不来，`Recorder.start()` 的 Promise 永不用 resolve，点击麦克风后界面停在等待、没有任何提示。0.9.85：CSP 改为 `script-src 'self' 'wasm-unsafe-eval'`；`rec.start()` 与 4 秒超时赛跑，超时/失败释放半启动的编码器并降级到 MediaRecorder（服务端 `normalizeVoiceForWhatsApp` 同样会转成 16k+WhatsApp vendor 的 Ogg/Opus）。新增带生产 CSP 的浏览器回归测试，断言在 CSP 下仍上传 `.ogg`。
+    ② **验证补强**：用 ffmpeg-static 在本地实际生成 `libopus -ar 16000 -ac 1` 的 Ogg，经 `patchOggOpusForWhatsApp` 重写后再用 Edge `<audio>` 元数据加载——原文件与改写文件都能播放（duration 1.17s），确认改写不会破坏浏览器解码。
+    ③ **气泡下方「语音」文字**：0.9.78–0.9.84 发送语音时把 `messages.text` 写成裸 `语音`，前端 `placeholderText` 只认 `[xxx]` 形式，于是把它当 caption 渲染在播放器下面。现在发送时改存 `placeholderForType(kind)`（`[语音]`），前端对音频类型里旧的裸 `语音`/`语音消息` 也按占位符隐藏。
+    红线：**CSP 限制 WebAssembly 时必须显式加 `'wasm-unsafe-eval'`，并给异步启动加超时兜底**；**语音没有 caption，text 必须存占位符格式**。
+    验证：服务端 **248/248**，浏览器 **107/107**（新增：生产 CSP 下录音仍成功并输出 `.ogg`），冒烟通过。 APK 0.9.85 / code 134；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`6644C203515D175D9AB1DDBC7769B579E3BAFC206C52873ECEFC900A9346555F`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

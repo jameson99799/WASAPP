@@ -2102,7 +2102,9 @@ export async function sendMediaMessage(accountId, conversationId, file) {
     }, file.clientId);
     const id = uid('m');
     const at = Date.now();
-    const text = file.caption || (kind === 'audio' && file.voice ? '语音' : sendName) || placeholderForType(kind);
+    // Voice notes carry no caption: use the "[语音]" placeholder so the bubble
+    // renders only the player (the old plain "语音" showed as a caption line).
+    const text = file.caption || (kind === 'audio' && file.voice ? placeholderForType(kind) : sendName) || placeholderForType(kind);
     db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, wa_chat_id, direction, type, text, translation, translated_lang, sender_name, sender_id, sender_phone, mentions_json, status, created_at, raw, filename, mimetype) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, conv.id, accountId, sent.id ?? null, conv.wa_chat_id, 'out', kind, text, null, null, null, null, null, null, 'sent', at, null, sendName ?? null, sendMime ?? null);
     // The send webhook may have stored the row first (INSERT OR IGNORE then did
     // nothing). Return that row instead of a null one — the old code crashed with

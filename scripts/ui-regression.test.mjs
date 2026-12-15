@@ -56,6 +56,7 @@ const server = createServer(async (req, res) => {
       if (!file.startsWith(dist)) { res.writeHead(404).end(); return; }
       const bytes = await readFile(file);
       res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' })[path.extname(file)] || 'application/octet-stream');
+      if (scenario?.cspHeader) res.setHeader('Content-Security-Policy', scenario.cspHeader);
       res.end(bytes);
       return;
     }
@@ -415,7 +416,7 @@ async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
   muteChatA = false, archivedChatA = false, unreadChatA = 0, forceHidden = false, holdSettings = null, probeStatus,
-  holdMediaRead = null, settings: settingsPatch = null,
+  holdMediaRead = null, settings: settingsPatch = null, cspHeader = '',
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
@@ -423,6 +424,7 @@ async function pageFor(t, {
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
     holdMediaRead,
+    cspHeader,
     accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: settingsPatch ?? {}, holdSettings, probeStatus,
     aiConfigs: withAi ? ['ai-one', 'ai-two'].map((id) => ({ id, name: id, url: 'http://ai.fixture/v1', model: 'translation-model', hasKey: true, keyHint: 'local', temperature: 0.2, systemPrompt: '', isDefault: id === 'ai-one' })) : [] };
   const page = await browser.newPage();
@@ -804,6 +806,23 @@ test('an audio message served as octet-stream still shows the player, not a file
   await page.waitForSelector('[data-mid="voice-octet"] audio', { timeout: 10000 });
   await new Promise((resolve) => setTimeout(resolve, 600));
   assert.equal(await page.$('[data-mid="voice-octet"] .file-card'), null, 'not a file card');
+});
+test('voice recording still starts under the production CSP (wasm-unsafe-eval)', async (t) => {
+  const page = await pageFor(t, {
+    cspHeader: "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws: wss: http: https:; font-src 'self' data:",
+  });
+  await openChat(page, 'A');
+  await page.waitForSelector('.mic-btn');
+  const errors = [];
+  page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+  await page.click('.mic-btn');
+  await page.waitForSelector('.recording-row', { timeout: 8000 });
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  await page.click('.rec-send');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('语音已发送'), { timeout: 15000 });
+  assert.ok(scenario.lastMediaUpload, 'an upload was sent under CSP');
+  assert.match(scenario.lastMediaUpload.raw, /name="file"; filename="voice-\d+\.ogg"/, 'the on-device Ogg encoder ran under CSP');
+  assert.ok(!errors.some((line) => /wasm|WebAssembly|Content Security Policy/i.test(line)), JSON.stringify(errors));
 });
 test('the mic button records and sends a voice message', async (t) => {
   const page = await pageFor(t);

@@ -94,6 +94,7 @@ try {
   // silently denied getUserMedia without ever prompting.
   const home = await fetch(base);
   assert.match(String(home.headers.get('permissions-policy') ?? ''), /microphone=\(self\)/);
+  assert.match(String(home.headers.get('content-security-policy') ?? ''), /script-src 'self' 'wasm-unsafe-eval'/, 'opus-recorder needs WebAssembly under CSP');
   assert.equal((await fetch(`${base}/api/conversations`)).status, 401);
   const login = await (await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"key":"recovery-key"}' })).json();
   const headers = { Authorization: `Bearer ${login.token}`, 'Content-Type': 'application/json' };
