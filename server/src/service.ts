@@ -6,8 +6,10 @@ import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSender, lookupStoredSenders } from './openwa-media.js';
 import { parseMessageContent, parseQuotedMessage } from './message-content.js';
 import { normalizeVoiceForWhatsApp } from './voice-normalize.js';
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { previewReady, writeImagePreview } from './media-preview.js';
 import type { AccountRow, ContactRow, ConversationRow, IncomingEvent, MessageRow } from './types.js';
 
 export function getSetting(key: string, fallback = ''): string {
@@ -2789,6 +2791,85 @@ export async function getMessageMedia(messageId: string, opts: { recover?: boole
   });
   mediaInFlight.set(inflightKey, run);
   return run;
+}
+
+function toArrayBuffer(bytes: Buffer): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function previewCachePaths(messageId: string) {  const dir = path.join(config.dataDir, 'media-preview');
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const key = messageId.replace(/[^A-Za-z0-9_-]/g, '_');
+  return { dir, bin: path.join(dir, `${key}.jpg`), tmp: path.join(dir, `${key}.tmp.jpg`) };
+}
+
+/**
+ * A small JPEG of a stored picture, used for the inline bubble.
+ *
+ * The bubble used to download the original 1–3 MB file, which on a China → US
+ * link took tens of seconds and starved the messages request of the chat the
+ * operator wanted to read. Previews are generated locally from the bytes we
+ * already cache, so the only network cost is a 40–80 KB response.
+ *
+ * Returns the original bytes whenever a preview cannot be produced (no ffmpeg,
+ * HEIC, a document) — the caller then behaves exactly as before.
+ */
+export async function getMessageMediaPreview(messageId: string) {
+  const row = getDb()
+    .prepare('SELECT type, filename, mimetype, text FROM messages WHERE id = ?')
+    .get(messageId) as { type?: string; filename?: string | null; mimetype?: string | null; text?: string | null } | undefined;
+  if (!row) return { status: 404, contentType: 'text/plain', bytes: new ArrayBuffer(0), detail: '消息不存在' };
+  const kind = normalizedMediaType(row.type ?? '', row.filename ?? null, row.mimetype ?? null, row.text ?? null);
+  // Documents and audio have no useful visual preview; the client never asks.
+  if (kind !== 'image' && kind !== 'sticker') {
+    const full = await getMessageMedia(messageId, { recover: false });
+    return { ...full, preview: false as const };
+  }
+
+  const paths = previewCachePaths(messageId);
+  if (previewReady(paths.bin)) {
+    try {
+      return { status: 200, contentType: 'image/jpeg', bytes: toArrayBuffer(readFileSync(paths.bin)), detail: 'preview-cache', preview: true as const };
+    } catch {
+      /* regenerate below */
+    }
+  }
+
+  // `recover: false` keeps the inline path off the slow CDN recovery: a picture
+  // whose bytes are gone shows its placeholder and the user's click retries.
+  const full = await getMessageMedia(messageId, { recover: false });
+  if (full.status !== 200) return { ...full, preview: false as const };
+  const source = mediaCachePaths(messageId).bin;
+  if (existsSync(source)) {
+    const ok = await writeImagePreview(source, paths.tmp);
+    if (ok) {
+      try {
+        renameSync(paths.tmp, paths.bin);
+      } catch {
+        /* a racing writer already published it */
+      }
+      if (previewReady(paths.bin)) {
+        try {
+          return { status: 200, contentType: 'image/jpeg', bytes: toArrayBuffer(readFileSync(paths.bin)), detail: 'preview', preview: true as const };
+        } catch {
+          /* fall through to the original */
+        }
+      }
+    }
+    try {
+      if (existsSync(paths.tmp)) unlinkSync(paths.tmp);
+    } catch {
+      /* best effort */
+    }
+  }
+  return { ...full, preview: false as const };
+}
+
+/** Cheap strong validator: media bytes never change for one message id. */
+export function mediaEtag(messageId: string, bytes: Buffer | ArrayBuffer): string {
+  const buf = bytes instanceof ArrayBuffer ? Buffer.from(bytes) : bytes;
+  const head = buf.subarray(0, 64 * 1024);
+  return `"${createHash('sha1').update(messageId).update(head).update(String(buf.length)).digest('base64url')}"`;
 }
 
 /** Deletes one message (locally and on WhatsApp). */

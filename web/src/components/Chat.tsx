@@ -12,7 +12,7 @@ import { describeMicError, ensureMicrophoneAccess, formatRecTime, microphonePerm
 import { copyToClipboard } from '../clipboard';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
-import { MediaInline, fetchMediaBlob, mediaKind } from './MediaInline';
+import { MediaInline, fetchMediaBlob, mediaKind, cachedMediaPreview } from './MediaInline';
 import { MessageList } from './MessageList';
 import { DocPreview } from './DocPreview';
 import { useStableCallback } from '../useStableCallback';
@@ -89,6 +89,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     kind: 'image' | 'video' | 'audio' | 'file';
     loading: boolean;
     error: string;
+    /** `url` is only the downscaled preview: never save it as the original. */
+    previewOnly?: boolean;
   } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [transcribing, setTranscribing] = useState<string[]>([]);
@@ -1474,7 +1476,20 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           : kind === 'audio'
             ? 'audio/ogg'
             : 'application/octet-stream';
-    setMediaView({ message, name, kind, type, url: '', blob: undefined, loading: true, error: '' });
+    // A picture bubble already holds the 960 px preview, so the viewer can show
+    // it immediately and swap in the original when that finishes downloading.
+    const preview = kind === 'image' ? cachedMediaPreview(message.id) : null;
+    setMediaView({
+      message,
+      name,
+      kind,
+      type,
+      url: preview?.url ?? '',
+      blob: undefined,
+      loading: true,
+      error: '',
+      previewOnly: Boolean(preview),
+    });
     void loadMediaView(message, name, kind, type);
   }
 
@@ -1499,7 +1514,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       const type = /^(audio|image|video)\//i.test(blob.type) ? blob.type : fallbackType;
       setMediaView((prev) =>
         prev && prev.message.id === message.id
-          ? { ...prev, url: blob.url, blob: blob.blob, type, name: prev.name || name, loading: false, error: '' }
+          ? { ...prev, url: blob.url, blob: blob.blob, type, name: prev.name || name, loading: false, error: '', previewOnly: false }
           : prev,
       );
     } catch (e: any) {
@@ -1532,6 +1547,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const view = mediaView;
     if (!view) return;
     if (view.loading) { onToast('ok', '文件还在读取，请稍候'); return; }
+    if (view.previewOnly) {
+      // Only the inline preview is on screen; the original must be downloaded
+      // before it can be saved or handed to another app.
+      void loadMediaView(view.message, view.name, view.kind, view.type);
+      onToast('ok', '原图还在下载，请稍候再保存');
+      return;
+    }
     if (!view.blob && !view.url) {
       void loadMediaView(view.message, view.name, view.kind, view.type);
       onToast('err', '文件还没读到，正在重试');
@@ -1561,6 +1583,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const view = mediaView;
     if (!view) return;
     if (view.loading) { onToast('ok', '文件还在读取，请稍候'); return; }
+    if (view.previewOnly) {
+      // Only the inline preview is on screen; the original must be downloaded
+      // before it can be saved or handed to another app.
+      void loadMediaView(view.message, view.name, view.kind, view.type);
+      onToast('ok', '原图还在下载，请稍候再保存');
+      return;
+    }
     if (!view.blob && !view.url) {
       void loadMediaView(view.message, view.name, view.kind, view.type);
       onToast('err', '文件还没读到，正在重试');
@@ -3640,7 +3669,14 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             <button className="media-viewer-close" onClick={closeMedia} aria-label="关闭">
               ✕
             </button>
-            <span className="media-viewer-title">{mediaView.name}</span>
+            <span className="media-viewer-title">
+              {mediaView.name}
+              {mediaView.previewOnly && mediaView.loading
+                ? '（预览，正在加载原图…）'
+                : mediaView.previewOnly && mediaView.error
+                  ? '（仅预览，原图加载失败，点保存重试）'
+                  : ''}
+            </span>
             <button
               className="media-viewer-save"
               disabled={mediaView.loading}
@@ -3658,7 +3694,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             onClick={closeMedia}
           >
             <div className="media-viewer-stage" onClick={(e) => e.stopPropagation()}>
-              {mediaView.loading ? (
+              {mediaView.loading && !(mediaView.previewOnly && mediaView.kind === 'image') ? (
                 <div className="media-viewer-file media-viewer-loading">
                   <span className="spinner" />
                   <span>正在读取文件…</span>

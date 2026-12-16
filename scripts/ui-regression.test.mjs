@@ -332,6 +332,7 @@ const server = createServer(async (req, res) => {
     }
     else if (/^\/messages\/[^/]+\/media$/.test(endpoint) && req.method === 'GET') {
       state.mediaReads = (state.mediaReads ?? 0) + 1;
+      (state.mediaRequests ??= []).push(`${endpoint}${url.search}`);
       if (state.holdMediaRead) {
         if (state.holdMediaRead.onStart) state.holdMediaRead.onStart();
         await state.holdMediaRead.promise;
@@ -340,7 +341,9 @@ const server = createServer(async (req, res) => {
         status = 502;
         result = { error: '媒体不可用', detail: 'fixture: media copy missing' };
       } else {
-        const custom = state.mediaPayloads?.[endpoint.split('/')[2]];
+        const id = endpoint.split('/')[2];
+        const isPreview = url.searchParams.get('preview') !== null;
+        const custom = (isPreview ? state.mediaPreviewPayloads?.[id] : undefined) ?? state.mediaPayloads?.[id];
         const bytes = custom?.bytes ?? FIXTURE_FILE;
         res.writeHead(200, { 'Content-Type': custom?.type ?? 'application/octet-stream', 'Content-Length': String(bytes.length) });
         res.end(bytes);
@@ -380,6 +383,9 @@ const server = createServer(async (req, res) => {
           state.messages[id].push(result);
         }
       } else {
+        if (url.searchParams.has('after') || url.searchParams.get('limit') === '120') {
+          (state.pollRequests ??= []).push(url.search);
+        }
         if (state.messageReads?.length && url.searchParams.get('limit') === '80') {
           const read = state.messageReads.shift();
           read.started.resolve();
@@ -1161,6 +1167,48 @@ test('clicking a document opens the viewer immediately, then the file', async (t
   assert.equal(scenario.mediaReads, 1, 'saving must not download the file again');
 });
 
+test('an image bubble loads the small preview; the viewer fetches the original only on click', async (t) => {
+  const page = await pageFor(t, { settings: { autoLoadImages: true } });
+  scenario.mediaPreviewPayloads = { 'img-preview': { bytes: Buffer.from('SMALL-PREVIEW'), type: 'image/jpeg' } };
+  scenario.mediaPayloads = { 'img-preview': { bytes: Buffer.from('ORIGINAL-FULL-BYTES'), type: 'image/jpeg' } };
+  scenario.messages['chat-a'].push({ ...message('chat-a', '现场照片', 'img-preview'), type: 'image', filename: 'photo.jpg', mimetype: 'image/jpeg' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="img-preview"] .media-image-wrap img', { timeout: 10000 });
+  const requests = () => scenario.mediaRequests ?? [];
+  assert.ok(requests().includes('/messages/img-preview/media?preview=1'), `bubble asks for the preview: ${JSON.stringify(requests())}`);
+  assert.ok(!requests().includes('/messages/img-preview/media'), 'the full-size image is not downloaded for the bubble');
+
+  const hold = deferred();
+  scenario.holdMediaRead = hold;
+  t.after(() => hold.resolve());
+  await page.click('[data-mid="img-preview"] .media-image-open');
+  await page.waitForSelector('.media-viewer img');
+  // The cached preview paints immediately, before the original arrives.
+  assert.match(await page.$eval('.media-viewer-title', (el) => el.textContent), /预览，正在加载原图/);
+  assert.equal(await page.$eval('.media-viewer-save', (el) => el.disabled), true);
+  for (let i = 0; i < 100 && !requests().includes('/messages/img-preview/media'); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(requests().includes('/messages/img-preview/media'), 'clicking the bubble requests the original');
+  scenario.holdMediaRead = null;
+  hold.resolve();
+  await page.waitForFunction(() => !document.querySelector('.media-viewer-title')?.textContent.includes('预览'), { timeout: 8000 });
+  assert.equal(await page.$eval('.media-viewer-save', (el) => el.disabled), false);
+  await page.evaluate(() => {
+    window.__downloads = [];
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download) window.__downloads.push(this.download);
+      else click.call(this);
+    };
+  });
+  const readsBeforeSave = scenario.mediaReads;
+  await page.evaluate(() => [...document.querySelectorAll('.media-viewer-save')].find((el) => el.textContent === '保存').click());
+  await page.waitForFunction(() => (window.__downloads || []).length > 0);
+  assert.deepEqual(await page.evaluate(() => window.__downloads), ['photo.jpg']);
+  assert.equal(scenario.mediaReads, readsBeforeSave, 'saving uses the original that is already loaded');
+});
+
 test('a document whose media is missing explains itself and can be retried', async (t) => {
   const page = await pageFor(t);
   scenario.mediaFailure = true;
@@ -1403,6 +1451,27 @@ test('the open chat polls with a cursor so a new message appears without refetch
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Polled without a socket'), { timeout: 8000 });
   // The incremental tick must not re-download the whole page every 4s.
   assert.ok(fullPolls.length <= 2, `history pages fetched: ${fullPolls.length}`);
+});
+
+test('a slow message poll never piles overlapping ticks into the connection pool', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  scenario.pollRequests = [];
+  const hold = deferred();
+  scenario.holdPoll = { conversationId: 'chat-a', started: deferred(), release: hold };
+  t.after(() => hold.resolve());
+  await scenario.holdPoll.started.promise;
+  const startedAt = scenario.pollRequests.length;
+  // More than one 4 s interval passes while the first poll is still held: an
+  // interval-driven tick would fire again here and fill the phone's connection
+  // pool with requests that never answer, delaying every other chat open.
+  await new Promise((resolve) => setTimeout(resolve, 5200));
+  assert.equal(scenario.pollRequests.length, startedAt, `no second poll while one is in flight: ${JSON.stringify(scenario.pollRequests)}`);
+  hold.resolve();
+  scenario.holdPoll = null;
+  // Once the slow request releases, the loop resumes with its next tick.
+  await new Promise((resolve) => setTimeout(resolve, 4600));
+  assert.ok(scenario.pollRequests.length > startedAt, 'polling resumes after the slow request releases');
 });
 
 test('a pinned chat keeps the server order when a new message arrives', async (t) => {

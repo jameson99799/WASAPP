@@ -146,10 +146,48 @@ export async function fetchMediaBlob(
   messageId: string,
   options: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<MediaBlob> {
+  return fetchMedia(messageId, 'full', options);
+}
+
+/**
+ * The inline bubble's copy of a picture: the server downscales the stored file
+ * to a 960 px JPEG, so a chat screen costs ~0.4 MB instead of 10–30 MB of
+ * cross-border downloads (which used to make the next chat open slowly too).
+ */
+export async function fetchMediaPreview(
+  messageId: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<MediaBlob> {
+  return fetchMedia(messageId, 'preview', options);
+}
+
+/** Whatever is already in memory for a message: the original wins over a preview. */
+export function cachedMedia(messageId: string): MediaBlob | null {
+  return (cache.get(messageId) ?? cache.get(previewKey(messageId))) as MediaBlob | null;
+}
+
+/**
+ * The preview URL, when it is already in memory. The viewer shows it while the
+ * original downloads, but never lets it be saved as if it were the original.
+ */
+export function cachedMediaPreview(messageId: string): MediaBlob | null {
+  return (cache.get(previewKey(messageId)) ?? null) as MediaBlob | null;
+}
+
+function previewKey(messageId: string): string {
+  return `${messageId}:preview`;
+}
+
+async function fetchMedia(
+  messageId: string,
+  variant: 'full' | 'preview',
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<MediaBlob> {
+  const key = variant === 'preview' ? previewKey(messageId) : messageId;
   options.signal?.throwIfAborted();
-  const cached = cache.get(messageId);
+  const cached = cache.get(key);
   if (cached) return cached as { url: string; type: string; blob: Blob };
-  let inflight = pending.get(messageId);
+  let inflight = pending.get(key);
   const existing = inflight;
   if (existing && !options.signal) {
     const signal = existing.controller.signal;
@@ -164,8 +202,9 @@ export async function fetchMediaBlob(
     const controller = new AbortController();
     const apiBase = getApiBase();
     const token = getToken();
+    const suffix = variant === 'preview' ? '?preview=1' : '';
     const task = schedule(async () => {
-      const res = await fetch(`${apiBase}/api/messages/${messageId}/media`, {
+      const res = await fetch(`${apiBase}/api/messages/${messageId}/media${suffix}`, {
         headers: { Authorization: `Bearer ${token}` },
         // The timeout covers the response body as well as its headers.
         // An explicit click may wait for a CDN recovery (30 s + queue); the
@@ -187,15 +226,15 @@ export async function fetchMediaBlob(
       const blob = await res.blob();
       controller.signal.throwIfAborted();
       const entry = { url: URL.createObjectURL(blob), type: blob.type || 'application/octet-stream', blob };
-      cachePut(messageId, entry);
+      cachePut(key, entry);
       failures.delete(messageId);
       return entry;
     }, controller.signal, !options.signal);
     const request: PendingMedia = { promise: task, controller, readers: 0 };
     request.promise = task.finally(() => {
-      if (pending.get(messageId) === request) pending.delete(messageId);
+      if (pending.get(key) === request) pending.delete(key);
     });
-    pending.set(messageId, request);
+    pending.set(key, request);
     inflight = request;
   }
   const request = inflight;
@@ -254,7 +293,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const [media, setMedia] = useState<{ url: string; type: string } | null>(
-    cache.get(message.id) ?? null,
+    cachedMedia(message.id),
   );
   const [error, setError] = useState<string>(failures.get(message.id) ?? '');
   const [loading, setLoading] = useState(false);
@@ -295,7 +334,11 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     if (!wantedImage && !wantedVideo && !wantedAudio) return;
     const controller = new AbortController();
     setLoading(true);
-    fetchMediaBlob(message.id, { signal: controller.signal })
+    // Pictures ask for the downscaled preview; the original is only downloaded
+    // when the operator opens the viewer. Video and voice notes still need their
+    // real bytes to play inline.
+    const load = wantedImage ? fetchMediaPreview : fetchMediaBlob;
+    load(message.id, { signal: controller.signal })
       .then((entry) => { if (!controller.signal.aborted) setMedia(entry); })
       .catch((e: any) => { if (!controller.signal.aborted) setError(e?.message ?? '媒体不可用'); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });

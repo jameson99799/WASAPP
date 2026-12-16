@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, authContext, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
-import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
@@ -1134,11 +1134,32 @@ export async function registerRoutes(app) {
     });
     app.get('/api/messages/:id/media', async (req, reply) => {
         const own = staffAccountId(req);
-        const accountId = messageAccountId(String(req.params.id));
+        const messageId = String(req.params.id);
+        const accountId = messageAccountId(messageId);
         if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, own))
             return reply;
         try {
-            const result = await getMessageMedia(req.params.id);
+            // Inline bubbles ask for the small preview (`?preview=1`); the viewer and
+            // downloads still ask for the original bytes. The preview is generated
+            // locally from the cached copy, so it costs 40–80 KB instead of 1–3 MB.
+            if (String(req.query.preview ?? '').trim() !== '') {
+                const preview = await getMessageMediaPreview(messageId);
+                if (preview.status !== 200) {
+                    return reply.code(preview.status === 404 ? 404 : 502).send({
+                        error: '预览不可用',
+                        status: preview.status,
+                        detail: preview.preview ? '' : '原图未能保存到本地，点击可重试下载',
+                    });
+                }
+                const bytes = Buffer.from(preview.bytes);
+                return reply
+                    .type(preview.contentType)
+                    .header('Cache-Control', 'private, max-age=2592000, immutable')
+                    .header('ETag', mediaEtag(messageId, bytes))
+                    .header('X-Media-Preview', preview.preview ? '1' : '0')
+                    .send(bytes);
+            }
+            const result = await getMessageMedia(messageId);
             if (result.status !== 200) {
                 const detail = String(result.detail ?? '').trim();
                 return reply.code(result.status === 404 ? 404 : 502).send({
@@ -1150,7 +1171,15 @@ export async function registerRoutes(app) {
                             : 'OpenWA 返回错误，请检查账号连接状态。'),
                 });
             }
-            return reply.type(result.contentType).header('Cache-Control', 'private, max-age=86400').send(Buffer.from(result.bytes));
+            // A message's media bytes never change, so the phone may keep them: one
+            // month without re-downloading is what makes reopening a chat cheap on a
+            // cross-border link.
+            const bytes = Buffer.from(result.bytes);
+            return reply
+                .type(result.contentType)
+                .header('Cache-Control', 'private, max-age=2592000, immutable')
+                .header('ETag', mediaEtag(messageId, bytes))
+                .send(bytes);
         }
         catch (e) {
             return fail(reply, e);
@@ -3615,7 +3644,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.93',
+        version: '0.9.94',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

@@ -573,20 +573,41 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     const request = ++requests.issued;
     const baseline = new Map((activeRef.current?.id === id ? messagesRef.current : messagesCache.current.get(id) ?? []).map((m) => [m.id, m]));
     const tokenAtStart = getToken();
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 20_000);
     if (activeRef.current?.id === id) setMessageLoad({ id, loading: true, error: '' });
+    // Two attempts: a stalled first request is the usual failure on a China → US
+    // link, and a smaller page often gets through while the operator is still
+    // looking at the cached tail of the chat instead of an error.
+    const attempt = async (limit: number, budgetMs: number) => {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), budgetMs);
+      try {
+        const page = await get<Message[]>(`/conversations/${id}/messages?limit=${limit}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!Array.isArray(page)) throw new Error('消息数据无效，请重试');
+        return page;
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    };
     let list: Message[];
     try {
-      list = await get<Message[]>(`/conversations/${id}/messages?limit=${MESSAGE_PAGE_LIMIT}`, { cache: 'no-store', signal: controller.signal });
-      if (!Array.isArray(list)) throw new Error('消息数据无效，请重试');
+      try {
+        list = await attempt(MESSAGE_PAGE_LIMIT, 20_000);
+      } catch (first: any) {
+        if (first?.code !== 'CLIENT_TIMEOUT') throw first;
+        list = await attempt(40, 15_000);
+      }
     } catch (e: any) {
       if (messageRequests.current.get(id) === requests && request === requests.issued && request > requests.applied && activeRef.current?.id === id && getToken() === tokenAtStart) {
-        setMessageLoad({ id, loading: false, error: controller.signal.aborted ? '消息加载超时，请重试' : e.message || '消息加载失败' });
+        setMessageLoad({
+          id,
+          loading: false,
+          error: e?.code === 'CLIENT_TIMEOUT' ? '网络较慢，消息加载超时，请点「重新读取」重试' : e.message || '消息加载失败',
+        });
       }
       throw e;
-    } finally {
-      window.clearTimeout(timeout);
     }
     // A later failure must not invalidate this successful snapshot. Only a
     // newer successfully applied response (or deletion/logout) can supersede it.
@@ -701,19 +722,33 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   useEffect(() => {
     if (!activeConv) return;
     let cancelled = false;
+    // One tick at a time. An interval that keeps firing while its previous
+    // request is still in flight (a stalled cross-border connection) fills the
+    // browser's per-host connection pool with requests that never answer, and
+    // then *everything* else — including opening another chat — queues behind
+    // them. That is what made a chat take 20–50 s to appear while the list was
+    // already up to date.
+    let busy = false;
+    let inflight: AbortController | null = null;
     const tick = async () => {
-      if (document.hidden) return;
+      if (document.hidden || busy) return;
       const conversationId = activeConv.id;
       const current = messagesRef.current;
       const newest = current.length > 0 ? current[current.length - 1] : null;
       // New messages only need the cursor query below. A full page is still
       // pulled every 12s so edits, reactions and deletions reconcile.
       const full = !newest || Date.now() - lastFullPollRef.current >= 12_000;
+      busy = true;
+      const controller = new AbortController();
+      inflight = controller;
+      // Hard budget per tick: a poll that hangs must release its socket within
+      // 8 s instead of waiting out the 90 s default.
+      const timer = window.setTimeout(() => controller.abort(), 8_000);
       try {
         if (full) {
           lastFullPollRef.current = Date.now();
           const baseline = new Map(current.map((m) => [m.id, m]));
-          const latest = await get<Message[]>(`/conversations/${conversationId}/messages?limit=120`);
+          const latest = await get<Message[]>(`/conversations/${conversationId}/messages?limit=120`, { signal: controller.signal });
           if (cancelled || activeRef.current?.id !== conversationId) return;
           updateConversationMessages(conversationId, (prev) => {
             const map = new Map(prev.map((m) => [m.id, m]));
@@ -738,6 +773,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         // the whole chat every tick.
         const added = await get<Message[]>(
           `/conversations/${conversationId}/messages?after=${newest!.createdAt}&afterId=${encodeURIComponent(newest!.id)}&limit=200`,
+          { signal: controller.signal },
         );
         if (cancelled || activeRef.current?.id !== conversationId || !Array.isArray(added) || added.length === 0) return;
         updateConversationMessages(conversationId, (prev) => {
@@ -769,6 +805,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         });
       } catch {
         /* transient poll failure */
+      } finally {
+        window.clearTimeout(timer);
+        if (inflight === controller) inflight = null;
+        busy = false;
       }
     };
     // 4s instead of 6s: the cursor request is tiny and this is the only path
@@ -777,6 +817,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      inflight?.abort();
     };
   }, [activeConv?.id]);
 

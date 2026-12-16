@@ -19,8 +19,16 @@ import type { Account, Conversation, Message } from './types';
 const WORKSPACE_KEY = 'wa_snapshot_v1';
 const MESSAGES_KEY = 'wa_msg_snapshot_v1';
 const MAX_CONVERSATIONS = 300;
-const MAX_MESSAGE_CONVERSATIONS = 12;
-const MAX_MESSAGES_PER_CONVERSATION = 40;
+/**
+ * Opening a chat must not depend on a fresh round trip: the operator works
+ * through dozens of conversations per shift, and a chat that has no snapshot
+ * shows an empty column until the (sometimes very slow) page arrives. 60 recent
+ * chats × 60 messages keeps the last few hours of work instant while staying
+ * inside the ~5 MB localStorage budget (guarded by MAX_SNAPSHOT_CHARS).
+ */
+const MAX_MESSAGE_CONVERSATIONS = 60;
+const MAX_MESSAGES_PER_CONVERSATION = 60;
+const MAX_SNAPSHOT_CHARS = 1_800_000;
 
 interface WorkspaceSnapshot {
   accountId: string;
@@ -95,10 +103,18 @@ export function saveMessageSnapshot(conversationId: string, messages: Message[])
       try { data = JSON.parse(raw) as MessageSnapshots; } catch { data = {}; }
     }
     data[conversationId] = { at: Date.now(), messages: visible };
-    const kept = Object.entries(data)
+    let kept = Object.entries(data)
       .sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0))
       .slice(0, MAX_MESSAGE_CONVERSATIONS);
-    localStorage.setItem(MESSAGES_KEY, JSON.stringify(Object.fromEntries(kept)));
+    let serialized = JSON.stringify(Object.fromEntries(kept));
+    // localStorage has a hard per-origin quota; when translations push the
+    // payload over the line, drop the oldest chats rather than throwing away the
+    // whole cache on QuotaExceededError.
+    while (kept.length > 1 && serialized.length > MAX_SNAPSHOT_CHARS) {
+      kept = kept.slice(0, kept.length - 1);
+      serialized = JSON.stringify(Object.fromEntries(kept));
+    }
+    localStorage.setItem(MESSAGES_KEY, serialized);
   } catch {
     /* quota or storage disabled */
   }
