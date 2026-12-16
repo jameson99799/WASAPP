@@ -2906,9 +2906,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             {!conversation.isGroup && contactSubtitle(conversation.contact) && (
               <span className="wa-username">{contactSubtitle(conversation.contact)}</span>
             )}
-            {conversation.isGroup && details?.group?.description && (
-              <span className="wa-username">{details.group.description}</span>
-            )}
             {!conversation.isGroup &&
               formatPhone(conversation.contact.waId) &&
               formatPhone(conversation.contact.waId) !== contactTitle(conversation.contact, false) && (
@@ -2920,7 +2917,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               </span>
             )}
             {presenceText && <span className="wa-time">{presenceText}</span>}
-            <div className="wa-actions">
+            <div className="wa-actions wa-contact-actions">
               <button
                 onClick={async () => {
                   const phone = formatPhone(conversation.contact.waId);
@@ -2928,7 +2925,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   await copyText(phone.replace(/\s/g, ''));
                 }}
               >
-                <span>📋</span>
+                <span className="wa-action-circle">📋</span>
                 <small>复制号码</small>
               </button>
               <button
@@ -2942,7 +2939,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   }
                 }}
               >
-                <span>🔄</span>
+                <span className="wa-action-circle">🔄</span>
                 <small>刷新资料</small>
               </button>
               <button
@@ -2950,11 +2947,34 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   openTplPanel();
                 }}
               >
-                <span>💬</span>
+                <span className="wa-action-circle">💬</span>
                 <small>话术</small>
               </button>
             </div>
           </div>
+
+          {/* WhatsApp Web 信息面板：头像头下方先是“关于 / 群描述”区（与名字区分开） */}
+          {conversation.isGroup && details?.group?.description && (
+            <div className="wa-about-block">
+              <div className="wa-section-head">群描述</div>
+              <p className="wa-about-text">{details.group.description}</p>
+              {(details.group.createdAt || details.group.owner) && (
+                <p className="wa-about-meta">
+                  {details.group.createdAt
+                    ? `创建于 ${new Date(details.group.createdAt).toLocaleString('zh-CN')}`
+                    : ''}
+                  {details.group.createdAt && details.group.owner ? ' · ' : ''}
+                  {details.group.owner ? `由 ${formatPhone(details.group.owner) || details.group.owner} 创建` : ''}
+                </p>
+              )}
+            </div>
+          )}
+          {!conversation.isGroup && conversation.contact.about && (
+            <div className="wa-about-block">
+              <div className="wa-section-head">关于</div>
+              <p className="wa-about-text">{conversation.contact.about}</p>
+            </div>
+          )}
 
           <button
             className="wa-note-row"
@@ -2969,7 +2989,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             <span>✎</span>
           </button>
 
-          <div className="wa-section-head">
+          <div className="wa-gap" aria-hidden="true" />
+          <div className="wa-section-head wa-media-head">
             <span>影音内容、链接和文档</span>
             <span>{details?.mediaCount ?? messages.filter((m) => m.type === 'image' || m.type === 'video').length}</span>
           </div>
@@ -2985,12 +3006,15 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             )}
           </div>
 
-          <div className="wa-row">
-            <span>⭐ 已加星标消息</span>
-            <span>{details?.starredCount ?? messages.filter((m) => m.starred).length}</span>
+          <div className="wa-gap" aria-hidden="true" />
+          <div className="wa-row wa-info-row">
+            <span className="wa-info-icon" aria-hidden="true">⭐</span>
+            <span className="wa-info-main"><strong>已加星标消息</strong></span>
+            <span className="wa-info-value">{details?.starredCount ?? messages.filter((m) => m.starred).length}</span>
           </div>
-          <div className="wa-row">
-            <span>🔔 静音通知</span>
+          <div className="wa-row wa-info-row">
+            <span className="wa-info-icon" aria-hidden="true">🔔</span>
+            <span className="wa-info-main"><strong>静音通知</strong></span>
             <button
               className={`switch ${conversation.muted ? 'on' : ''}`}
               onClick={() => applyFlag({ muted: !conversation.muted })}
@@ -2998,9 +3022,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               <span />
             </button>
           </div>
-          <div className="wa-row">
-            <span>⏳ 限时消息</span>
-            <span className="muted">已关闭</span>
+          <div className="wa-row wa-info-row">
+            <span className="wa-info-icon" aria-hidden="true">⏳</span>
+            <span className="wa-info-main"><strong>限时消息</strong></span>
+            <span className="wa-info-value muted">已关闭</span>
           </div>
 
           {conversation.isGroup && (
@@ -3300,7 +3325,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                     {memberRegion.name}当地时间 {localTime(memberRegion.tz)}
                   </span>
                 )}
-                <div className="wa-actions">
+                <div className="wa-actions wa-contact-actions">
                   <button
                     onClick={async () => {
                       const phone = memberView.number ? formatPhone(memberView.number) : '';
@@ -3308,7 +3333,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                       await copyText(phone.replace(/\s/g, ''));
                     }}
                   >
-                    <span>📋</span>
+                    <span className="wa-action-circle">📋</span>
                     <small>复制号码</small>
                   </button>
                   <button
@@ -3318,17 +3343,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                       taRef.current?.focus();
                     }}
                   >
-                    <span>@</span>
+                    <span className="wa-action-circle">@</span>
                     <small>提及</small>
                   </button>
                   {conversation.isGroup && (
                     <>
                       <button onClick={() => { void groupAction(memberView.isAdmin ? 'demote' : 'promote', memberView.waId); setMemberView(null); }}>
-                        <span>🛡️</span>
+                        <span className="wa-action-circle">🛡️</span>
                         <small>{memberView.isAdmin ? '取消管理员' : '设为管理员'}</small>
                       </button>
                       <button onClick={() => { if (window.confirm(`移出群成员 ${memberView.name}？`)) { void groupAction('remove', memberView.waId); setMemberView(null); } }}>
-                        <span>➖</span>
+                        <span className="wa-action-circle">➖</span>
                         <small>移出群</small>
                       </button>
                     </>

@@ -627,37 +627,73 @@ export function normalizeChatId(input) {
 const STATUS_RECIPIENT_RE = /^((?!10)[1-9]\d{4,19}@c\.us|\d+@lid)$/;
 const statusRecipientCache = new Map();
 /**
+ * One raw id → a gateway-valid status recipient, or ''. Gateway ids arrive as
+ * `<n>@c.us`, `<n>@s.whatsapp.net` (Baileys device-suffixed `<n>:<d>@…` too),
+ * `<n>@lid`, or bare digits; only the first and third forms pass the DTO's
+ * regex, so everything is normalised the same way chat ids are. Group,
+ * broadcast and newsletter ids are dropped by the regex.
+ */
+function statusRecipientId(raw) {
+    const id = normalizeChatId(String(raw ?? ''));
+    return STATUS_RECIPIENT_RE.test(id) ? id : '';
+}
+/**
  * OpenWA refuses a status post on the Baileys engine unless `recipients` (the
- * `statusJidList`) is supplied. Build it from the session's contacts and cache
- * it briefly — posting a story should not cost a 1000-row address-book read.
+ * `statusJidList`) is supplied (absent/empty → 400 "recipients is required to
+ * post a status on the Baileys engine"). Build it from the session's contacts
+ * UNION its chats — on Baileys the contacts route is only the saved address
+ * book, so chat partners known by pushName/LID would otherwise be missing —
+ * then cache briefly: posting a story should not cost a 1000-row read on
+ * every attempt. For a contact known by BOTH forms only the phone form is
+ * kept (the spec marks LID recipients best-effort); ids are otherwise
+ * deduplicated exactly — `@c.us` and `@lid` are different namespaces, so
+ * equal digits do NOT mean the same person. Capped at the DTO's 256 limit.
  */
 async function statusRecipients(account, sessionId) {
     const cached = statusRecipientCache.get(sessionId);
     if (cached && Date.now() - cached.at < 10 * 60 * 1000)
         return cached.ids;
-    let ids = [];
+    // Exact-id dedupe only: `<digits>@c.us` is a phone number while
+    // `<digits>@lid` is a privacy id from another namespace, so collapsing them
+    // by digits could drop a real recipient.
+    const seen = new Set();
+    const ids = [];
+    const offer = (raw) => {
+        const id = statusRecipientId(raw);
+        if (!id || seen.has(id) || ids.length >= 256)
+            return;
+        seen.add(id);
+        ids.push(id);
+    };
     try {
         const contacts = await listContacts(account, sessionId, 1000);
-        ids = contacts
-            .map((c) => String(c?.id ?? ''))
-            .filter((id) => STATUS_RECIPIENT_RE.test(id))
-            .slice(0, 256);
+        for (const c of contacts) {
+            const number = String(c?.number ?? '').replace(/\D/g, '');
+            const contactId = statusRecipientId(c?.id ?? c?.jid ?? c?.waId);
+            // One person, one recipient: with a phone number the LID form is
+            // redundant (and less reliable). A LID-only contact keeps its LID.
+            if (number)
+                offer(`${number}@c.us`);
+            if (!number || !contactId.endsWith('@lid'))
+                offer(contactId);
+            if (!number && String(c?.lid ?? '').includes('@lid'))
+                offer(c.lid);
+        }
     }
     catch {
-        ids = [];
+        /* chats below still give us an audience */
     }
-    if (ids.length === 0) {
+    if (ids.length < 256) {
         // Some Baileys accounts return an empty address book (contacts sync is
-        // opt-in). Fall back to the chat list, which the engine always holds, or
-        // the status post would fail with "recipients is required".
+        // opt-in). The chat list union covers those partners — without any
+        // recipient the status post fails outright on Baileys.
         try {
             const chats = await listChats(account, sessionId, 500);
-            ids = Array.from(new Set(chats
-                .map((chat) => normalizeChatId(String(chat?.id ?? '')))
-                .filter((id) => STATUS_RECIPIENT_RE.test(id)))).slice(0, 256);
+            for (const chat of chats)
+                offer(chat?.id ?? chat?.jid);
         }
         catch {
-            /* leave empty and let the gateway answer */
+            /* leave whatever we have and let the gateway answer */
         }
     }
     if (ids.length > 0)
@@ -1205,14 +1241,21 @@ export const openWaProvider = {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
+        const bodyText = String(text ?? '').trim().slice(0, 4096); // SendTextStatusDto @MaxLength(4096)
+        if (!bodyText)
+            throw new Error('动态文字不能为空');
         // `recipients` is mandatory on the Baileys engine; whatsapp-web.js ignores it.
         const recipients = await statusRecipients(account, sessionId);
         const enc = encodeURIComponent(sessionId);
+        // Only the documented route exists: POST …/status/send-text. (An older
+        // plain POST …/status attempt answered 404 and only buried the real
+        // gateway error.) The no-recipients retry covers whatsapp-web.js gateways
+        // that reject a recipients list the Baileys engine would have required.
         const attempts = [
-            { path: `/sessions/${enc}/status/send-text`, body: { text, ...(recipients.length > 0 ? { recipients } : {}) } },
-            { path: `/sessions/${enc}/status/send-text`, body: { text } },
-            { path: `/sessions/${enc}/status`, body: { text, ...(recipients.length > 0 ? { recipients } : {}) } },
+            { path: `/sessions/${enc}/status/send-text`, body: { text: bodyText, ...(recipients.length > 0 ? { recipients } : {}) } },
         ];
+        if (recipients.length > 0)
+            attempts.push({ path: `/sessions/${enc}/status/send-text`, body: { text: bodyText } });
         const errors = [];
         for (const attempt of attempts) {
             try {
@@ -1227,36 +1270,61 @@ export const openWaProvider = {
                 errors.push(`${attempt.path}: ${e?.message ?? '请求失败'}`);
             }
         }
-        throw new Error(`发送文字动态失败（${errors.join('；')}）`);
+        const clean = (s) => s.split(enc).join('…');
+        throw new Error(`发送文字动态失败：${clean(errors[0] ?? '请求失败')}${errors.length > 1 ? `（还有 ${errors.length - 1} 次尝试也失败）` : ''}`);
     },
     async sendStatusMedia(account, kind, media) {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
+        if (!media.base64)
+            throw new Error('动态媒体不能为空');
         // OpenWA SendImageStatusDto / SendVideoStatusDto / SendVoiceStatusDto wrap the
-        // media in a nested object; send-voice does not accept a caption.
+        // media in a nested object; send-voice does not accept a caption. Caption
+        // is capped at 1024 chars by the DTOs, and an empty mimetype must be
+        // omitted so the gateway applies its per-kind default instead of
+        // validating ''.
         const wrapper = kind === 'voice' ? 'audio' : kind;
-        const recipients = await statusRecipients(account, sessionId);
         const enc = encodeURIComponent(sessionId);
+        let { base64, mimetype } = media;
+        if (kind === 'voice') {
+            // A status voice note only plays as Ogg/Opus and neither engine
+            // transcodes — the spec says to convert first via media/convert/voice.
+            // Sniff the head bytes (never trust the claimed mimetype, same rule as
+            // chat voice notes) and convert anything that is not already Ogg/Opus;
+            // if the transcoder is off, fall back to the original bytes.
+            const head = Buffer.from(base64.slice(0, 800), 'base64');
+            const isOggOpus = head.toString('ascii', 0, 4) === 'OggS' && head.includes('OpusHead');
+            if (!isOggOpus) {
+                const converted = await postJson(account, `/sessions/${enc}/media/convert/voice`, { base64 }, 90_000).catch((e) => {
+                    // Still fall back to the original bytes, but leave a trace: a
+                    // silent null made "voice status will not play" impossible to explain.
+                    console.warn(`[openwa] status voice conversion failed: ${String(e?.message ?? e).split(enc).join('…')}`);
+                    return null;
+                });
+                if (converted?.base64) {
+                    base64 = String(converted.base64);
+                    mimetype = String(converted.mimetype ?? 'audio/ogg; codecs=opus');
+                }
+            }
+        }
+        const mediaInput = { base64, ...(mimetype ? { mimetype } : {}) };
+        const caption = kind !== 'voice' && media.caption ? String(media.caption).slice(0, 1024) : undefined;
+        const recipients = await statusRecipients(account, sessionId);
         const withRecipients = {
-            [wrapper]: { base64: media.base64, mimetype: media.mimetype },
-            ...(media.caption && kind !== 'voice' ? { caption: media.caption } : {}),
+            [wrapper]: mediaInput,
+            ...(caption ? { caption } : {}),
             ...(recipients.length > 0 ? { recipients } : {}),
-        };
-        const withoutRecipients = {
-            [wrapper]: { base64: media.base64, mimetype: media.mimetype },
-            ...(media.caption && kind !== 'voice' ? { caption: media.caption } : {}),
-        };
-        const plainStatus = {
-            type: kind,
-            [wrapper]: { base64: media.base64, mimetype: media.mimetype },
-            ...(media.caption && kind !== 'voice' ? { caption: media.caption } : {}),
         };
         const attempts = [
             { path: `/sessions/${enc}/status/send-${kind}`, body: withRecipients },
-            { path: `/sessions/${enc}/status/send-${kind}`, body: withoutRecipients },
-            { path: `/sessions/${enc}/status`, body: plainStatus },
         ];
+        if (recipients.length > 0) {
+            attempts.push({
+                path: `/sessions/${enc}/status/send-${kind}`,
+                body: { [wrapper]: mediaInput, ...(caption ? { caption } : {}) },
+            });
+        }
         const errors = [];
         for (const attempt of attempts) {
             try {
@@ -1271,7 +1339,8 @@ export const openWaProvider = {
                 errors.push(`${attempt.path}: ${e?.message ?? '请求失败'}`);
             }
         }
-        throw new Error(`发送${kind === 'image' ? '图片' : kind === 'video' ? '视频' : '语音'}动态失败（${errors.join('；')}）`);
+        const clean = (s) => s.split(enc).join('…');
+        throw new Error(`发送${kind === 'image' ? '图片' : kind === 'video' ? '视频' : '语音'}动态失败：${clean(errors[0] ?? '请求失败')}${errors.length > 1 ? `（还有 ${errors.length - 1} 次尝试也失败）` : ''}`);
     },
     async deleteStatus(account, statusId) {
         const sessionId = String(account.config.sessionId ?? '');

@@ -2157,6 +2157,30 @@ select.input {
 .wa-participant span { font-size: 12px; color: var(--wa-text-2); }
 .wa-note-row textarea { width: 100%; }
 
+/* WhatsApp Web 信息面板：灰色分区带 + 关于区 + 圆形操作按钮 + 行式设置 */
+.wa-gap { height: 10px; background: var(--wa-chrome); border-block: 1px solid var(--wa-border); }
+.wa-about-block { background: var(--wa-panel); }
+.wa-about-text { margin: 0; padding: 2px 16px 12px; font-size: 14.5px; line-height: 1.5; color: var(--wa-text); white-space: pre-wrap; word-break: break-word; }
+.wa-about-meta { margin: 0; padding: 0 16px 12px; font-size: 12.5px; color: var(--wa-text-3); }
+.wa-contact-hero .wa-contact-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 28px; margin: 14px 0 2px; }
+.wa-contact-actions button { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--wa-green-dark); font-size: 12px; cursor: pointer; }
+.wa-action-circle { width: 48px; height: 48px; border-radius: 50%; border: 1.5px solid var(--wa-green); background: var(--wa-panel); display: flex; align-items: center; justify-content: center; font-size: 20px; }
+.wa-contact-actions button:hover .wa-action-circle { background: var(--wa-green-soft); }
+.wa-media-head { display: flex; align-items: baseline; justify-content: space-between; }
+.wa-media-head span:last-child { color: var(--wa-text-2); font-weight: 400; }
+.wa-info-row .wa-info-icon { width: 38px; height: 38px; border-radius: 50%; background: var(--wa-panel-alt); display: inline-flex; align-items: center; justify-content: center; font-size: 17px; flex: none; }
+.wa-info-row .wa-info-main { flex: 1; min-width: 0; }
+.wa-info-row .wa-info-value { margin-left: auto; flex: none; font-size: 13px; }
+.wa-info-row .switch { margin-left: auto; flex: none; }
+
+/* WhatsApp「个人资料」页：居中大头像 + 相机角标 */
+.wa-own-profile-hero { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 0 16px; margin-bottom: 14px; border-bottom: 1px solid var(--wa-border); text-align: center; }
+.wa-own-avatar { position: relative; padding: 0; border: 0; border-radius: 50%; background: none; box-shadow: none; cursor: pointer; }
+.wa-own-avatar-badge { position: absolute; right: 2px; bottom: 2px; width: 36px; height: 36px; border-radius: 50%; background: var(--wa-green); display: flex; align-items: center; justify-content: center; font-size: 16px; border: 3px solid var(--wa-panel); }
+.wa-own-profile-name { font-size: 19px; font-weight: 600; color: var(--wa-text); }
+.wa-own-profile-hint { font-size: 12.5px; color: var(--wa-text-3); }
+.wa-own-profile-actions { justify-content: center; }
+
 /* =============================================================== 登录页 ==== */
 .login {
   min-height: 100dvh;

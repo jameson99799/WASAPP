@@ -54,12 +54,40 @@ const OLD_SHAPE = [
 ];
 
 const gatewayHits = [];
+const statusSends = [];
+const statusContacts = [
+  { id: '15550001111:3@s.whatsapp.net', number: '15550001111' },
+  { id: '456@lid' },
+  { id: '555@lid', number: '15550002222' },
+  { id: '111@g.us' },
+  { id: '15550003333@c.us', number: '15550003333' },
+];
 let gatewayMode = 'new';
 let gatewayStatus = 200;
 let rateLimited = true;
 const gateway = createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   gatewayHits.push({ method: req.method, path: url.pathname });
+  if (url.pathname.endsWith('/status/send-text')) {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      statusSends.push(JSON.parse(raw || '{}'));
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'status-sent-1' }));
+    });
+    return;
+  }
+  if (url.pathname.endsWith('/contacts')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(statusContacts));
+    return;
+  }
+  if (url.pathname.endsWith('/chats')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify([{ id: '15550004444@s.whatsapp.net' }, { id: '120363000000000001@g.us' }]));
+    return;
+  }
   if (/\/status\/[^/]+\/media$/.test(url.pathname)) {
     res.writeHead(200, { 'Content-Type': 'image/jpeg' });
     res.end(Buffer.from('%JPEG%', 'utf8'));
@@ -93,6 +121,23 @@ const db = getDb();
 const token = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { key: 'shape-local-key' } }).then((r) => r.json().token);
 const headers = { authorization: `Bearer ${token}` };
 const account = service.createAccount({ name: 'shape', provider: 'openwa', config: { baseUrl: gatewayBase, sessionId: 'sess-1' } });
+
+test('status recipients normalise ids, keep @lid and @c.us apart and prefer one form per contact', async () => {
+  const { openWaProvider } = await import('../server/dist/providers/openwa.js');
+  const pa = service.toProviderAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(account.id));
+  statusSends.length = 0;
+  await openWaProvider.sendStatusText(pa, 'hello status');
+  assert.equal(statusSends.length, 1, 'one send-text request');
+  assert.deepEqual(statusSends[0].recipients, [
+    '15550001111@c.us', // device suffix stripped + @s.whatsapp.net mapped
+    '456@lid', // LID-only contact keeps its privacy id
+    '15550002222@c.us', // contact with both a LID and a number: only the phone form
+    '15550003333@c.us',
+    '15550004444@c.us', // from the chat list union
+  ]);
+  assert.ok(!statusSends[0].recipients.includes('111@g.us'), 'group ids are not status recipients');
+  assert.ok(!statusSends[0].recipients.includes('555@lid'), 'the redundant LID of a numbered contact is dropped');
+});
 
 test('new store-backed status shape parses into the UI list', async () => {
   gatewayMode = 'new';

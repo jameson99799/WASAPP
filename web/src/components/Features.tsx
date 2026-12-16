@@ -1295,10 +1295,22 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
               <textarea
                 className="input textarea"
                 rows={3}
-                value={statusText}
+                maxLength={statusFile ? 1024 : 4096}
+                value={statusFile && statusKind === 'voice' ? '' : statusText}
                 onChange={(e) => setStatusText(e.target.value)}
-                placeholder={statusFile ? '给这条图片/视频写点说明（可留空）…' : '分享一条动态…'}
+                disabled={Boolean(statusFile) && statusKind === 'voice'}
+                placeholder={
+                  statusFile && statusKind === 'voice'
+                    ? '语音动态不带说明文字'
+                    : statusFile
+                      ? '给这条图片/视频写点说明（可留空）…'
+                      : '分享一条动态…'
+                }
               />
+              <p className="field-hint">
+                {statusText.length}/{statusFile ? 1024 : 4096}
+                {statusFile && statusKind === 'voice' ? '（语音动态不带说明文字）' : ''}
+              </p>
               {statusFile && (
                 <div className="feature-action-row">
                   <span className="badge-soft">🧷 {statusFile.name}</span>
@@ -1347,7 +1359,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 </button>
                 <input ref={statusFileRef} type="file" hidden onChange={pickStatusFile} />
               </div>
-              <p className="field-hint">只填文字 = 文字动态；选了图片/视频后，上面写的文字会作为这条媒体的说明一起发布。</p>
+              <p className="field-hint">只填文字 = 文字动态；选了图片/视频后，上面写的文字会作为这条媒体的说明一起发布（语音动态无说明）。非 Ogg/Opus 的语音文件发布时会自动转成 WhatsApp 语音格式；若网关未开启转码（MEDIA_CONVERSION_ENABLED），语音可能无法播放。</p>
             </div>
 
             {/* WhatsApp 式动态：我的动态 + 最近更新，点开进入全屏查看器 */}
@@ -2085,18 +2097,30 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
         {tab === 'profile' && (
           <>
             <div className="feature-grid two">
-              <div className="settings-card">
-                <div className="card-head">
-                  <div className="card-title"><strong>我的资料</strong></div>
-                </div>
-                <div className="feature-action-row">
-                  <button className="btn-mini" onClick={() => avatarRef.current?.click()}>
-                    上传头像
+              <div className="settings-card wa-own-profile">
+                {/* WhatsApp「个人资料」页式：居中大头像（点按更换）+ 昵称/签名表单 */}
+                <div className="wa-own-profile-hero">
+                  <button
+                    type="button"
+                    className="wa-own-avatar"
+                    onClick={() => avatarRef.current?.click()}
+                    aria-label="更换头像"
+                    title="更换头像"
+                  >
+                    <Avatar name={profile.name || accounts.find((a) => a.id === accountId)?.name || '我'} size={120} />
+                    <span className="wa-own-avatar-badge" aria-hidden="true">📷</span>
                   </button>
-                  <button className="btn-mini danger" onClick={() => void removeAvatar()}>
-                    删除头像
-                  </button>
-                  <input ref={avatarRef} type="file" accept="image/*" hidden onChange={uploadAvatar} />
+                  <div className="wa-own-profile-name">{profile.name || accounts.find((a) => a.id === accountId)?.name || '我'}</div>
+                  <div className="wa-own-profile-hint">点头像更换照片</div>
+                  <div className="feature-action-row wa-own-profile-actions">
+                    <button className="btn-mini" onClick={() => avatarRef.current?.click()}>
+                      上传头像
+                    </button>
+                    <button className="btn-mini danger" onClick={() => void removeAvatar()}>
+                      删除头像
+                    </button>
+                    <input ref={avatarRef} type="file" accept="image/*" hidden onChange={uploadAvatar} />
+                  </div>
                 </div>
                 <Field label={`昵称（${profile.name.length}/25）`}>
                   <input
@@ -2118,6 +2142,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 <button className="btn btn-primary btn-block" disabled={profileSaving} onClick={() => void saveProfile()}>
                   {profileSaving ? '保存中…' : '保存资料'}
                 </button>
+                <p className="field-hint">昵称和签名将同步到你的 WhatsApp 账号，所有联系人可见。</p>
               </div>
 
               <div className="settings-card">
