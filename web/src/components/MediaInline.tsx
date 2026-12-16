@@ -9,32 +9,59 @@ type MediaBlob = { url: string; type: string; blob: Blob };
 type PendingMedia = { promise: Promise<MediaBlob>; controller: AbortController; readers: number };
 const pending = new Map<string, PendingMedia>();
 let active = 0;
-const queue: Array<{ run: () => void; signal: AbortSignal; priority: boolean }> = [];
+let activeAuto = 0;
+type QueueJob = { run: () => void; signal: AbortSignal; priority: boolean; order: number };
+const queue: QueueJob[] = [];
+let pumpScheduled = false;
+
+function sortQueue() {
+  // Explicit taps first; automatic loads newest (bottom) first, then backwards.
+  queue.sort((a, b) => Number(b.priority) - Number(a.priority) || b.order - a.order);
+}
 
 function pumpQueue() {
+  sortQueue();
   while (active < 3 && queue.length > 0) {
-    // Automatic loading uses two slots; explicit clicks may use the third.
-    if (active >= 2 && !queue[0].priority) break;
-    const job = queue.shift();
-    if (!job) break;
+    sortQueue();
+    const job = queue[0];
+    // Automatic media loads run strictly one at a time (newest visible first) so
+    // the latest bubble finishes before the older ones start. Explicit clicks
+    // may use the remaining slots and never wait behind automatic loads.
+    if (!job.priority && activeAuto >= 1) break;
+    queue.shift();
     active += 1;
+    if (!job.priority) activeAuto += 1;
     job.run();
   }
 }
 
-function schedule<T>(task: () => Promise<T>, signal: AbortSignal, priority = false): Promise<T> {
+function schedulePump() {
+  if (pumpScheduled) return;
+  pumpScheduled = true;
+  // Let every visible bubble of this frame enqueue before picking the first:
+  // otherwise the oldest child effect would start before the newest bubbles
+  // are even in the queue.
+  window.setTimeout(() => {
+    pumpScheduled = false;
+    pumpQueue();
+  }, 0);
+}
+
+function schedule<T>(task: () => Promise<T>, signal: AbortSignal, priority = false, order = 0): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const cancel = () => {
       const index = queue.indexOf(job);
       if (index >= 0) queue.splice(index, 1);
       reject(signal.reason);
     };
-    const job = { signal, priority, run: () => {
+    const job: QueueJob = { signal, priority, order, run: () => {
+      const countsAsAuto = !job.priority;
       signal.removeEventListener('abort', cancel);
       task()
         .then(resolve, reject)
         .finally(() => {
           active -= 1;
+          if (countsAsAuto) activeAuto -= 1;
           pumpQueue();
         });
     } };
@@ -42,7 +69,8 @@ function schedule<T>(task: () => Promise<T>, signal: AbortSignal, priority = fal
     signal.addEventListener('abort', cancel, { once: true });
     if (priority) queue.unshift(job);
     else queue.push(job);
-    pumpQueue();
+    if (priority) pumpQueue();
+    else schedulePump();
   });
 }
 
@@ -101,6 +129,8 @@ interface Props {
   message: Message;
   auto: boolean;
   onOpen: () => void;
+  /** Position in the chat (larger = newer); automatic loads prioritise bottom-up. */
+  order?: number;
 }
 
 function isImage(type: string) {
@@ -144,7 +174,7 @@ function extOf(name: string | null | undefined): string {
 
 export async function fetchMediaBlob(
   messageId: string,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; order?: number } = {},
 ): Promise<MediaBlob> {
   return fetchMedia(messageId, 'full', options);
 }
@@ -156,7 +186,7 @@ export async function fetchMediaBlob(
  */
 export async function fetchMediaPreview(
   messageId: string,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; order?: number } = {},
 ): Promise<MediaBlob> {
   return fetchMedia(messageId, 'preview', options);
 }
@@ -181,7 +211,7 @@ function previewKey(messageId: string): string {
 async function fetchMedia(
   messageId: string,
   variant: 'full' | 'preview',
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; order?: number } = {},
 ): Promise<MediaBlob> {
   const key = variant === 'preview' ? previewKey(messageId) : messageId;
   options.signal?.throwIfAborted();
@@ -194,7 +224,6 @@ async function fetchMedia(
     const index = queue.findIndex((job) => job.signal === signal);
     if (index >= 0) {
       queue[index].priority = true;
-      if (index > 0) queue.unshift(...queue.splice(index, 1));
       pumpQueue();
     }
   }
@@ -229,7 +258,7 @@ async function fetchMedia(
       cachePut(key, entry);
       failures.delete(messageId);
       return entry;
-    }, controller.signal, !options.signal);
+    }, controller.signal, !options.signal, options.order ?? 0);
     const request: PendingMedia = { promise: task, controller, readers: 0 };
     request.promise = task.finally(() => {
       if (pending.get(key) === request) pending.delete(key);
@@ -286,7 +315,7 @@ function FileCard({ message, error, onOpen }: { message: Message; error: string;
   );
 }
 
-export function MediaInline({ message, auto, onOpen }: Props) {
+export function MediaInline({ message, auto, onOpen, order = 0 }: Props) {
   const wantedImage = isImage(message.type);
   const wantedVideo = isVideo(message.type);
   const wantedAudio = isAudio(message.type) && !looksLikeDocument(message);
@@ -315,7 +344,9 @@ export function MediaInline({ message, auto, onOpen }: Props) {
         // a playing voice note keeps sounding after the user scrolls away.
         setVisible(entries.some((entry) => entry.isIntersecting));
       },
-      { rootMargin: '240px' },
+      // Only what is actually on screen: no off-screen prefetch. Scrolling to
+      // an older bubble is what queues it, newest visible bubbles go first.
+      { rootMargin: '0px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -338,7 +369,7 @@ export function MediaInline({ message, auto, onOpen }: Props) {
     // when the operator opens the viewer. Video and voice notes still need their
     // real bytes to play inline.
     const load = wantedImage ? fetchMediaPreview : fetchMediaBlob;
-    load(message.id, { signal: controller.signal })
+    load(message.id, { signal: controller.signal, order })
       .then((entry) => { if (!controller.signal.aborted) setMedia(entry); })
       .catch((e: any) => { if (!controller.signal.aborted) setError(e?.message ?? '媒体不可用'); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });

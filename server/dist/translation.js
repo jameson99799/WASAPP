@@ -247,10 +247,84 @@ export async function withAiSlot(fn, options = {}) {
         releaseAiSlot(options);
     }
 }
+/**
+ * Long drafts used to pin max_tokens at the provider's 4096 ceiling and got
+ * truncated mid-sentence; the preview and the sent message then only held the
+ * visible fragment. Split the source into ~1200-char pieces at natural
+ * boundaries (paragraph / line / sentence / punctuation / whitespace), keeping
+ * every whitespace character so joining the translated pieces preserves the
+ * original layout. Text within the limit stays one request.
+ */
+const TRANSLATION_CHUNK_CHARS = 1200;
+function splitTranslationChunks(text, maxChars = TRANSLATION_CHUNK_CHARS) {
+    if (text.length <= maxChars)
+        return [text];
+    const boundaries = [
+        /(\n{2,})/,
+        /(\n)/,
+        /([。！？!?；;])/,
+        /([.。!?！？;；,，、])/,
+        /(\s+)/,
+    ];
+    for (const boundary of boundaries) {
+        const pieces = text.split(boundary).filter((piece) => piece.length > 0);
+        if (pieces.length <= 1)
+            continue;
+        const out = [];
+        let current = '';
+        for (const piece of pieces) {
+            if (piece.length > maxChars) {
+                if (current) {
+                    out.push(current);
+                    current = '';
+                }
+                out.push(...splitTranslationChunks(piece, maxChars));
+                continue;
+            }
+            if (current && current.length + piece.length > maxChars) {
+                out.push(current);
+                current = piece;
+            }
+            else {
+                current += piece;
+            }
+        }
+        if (current)
+            out.push(current);
+        if (out.length > 1)
+            return out;
+    }
+    const out = [];
+    for (let i = 0; i < text.length; i += maxChars)
+        out.push(text.slice(i, i + maxChars));
+    return out;
+}
+/** Splits out whitespace so only the meaningful text goes to the model. */
+function translationParts(text) {
+    return splitTranslationChunks(text).map((raw) => {
+        const trimmed = raw.trim();
+        if (!trimmed)
+            return { lead: raw, core: '', trail: '' };
+        const start = raw.indexOf(trimmed);
+        return {
+            lead: raw.slice(0, start),
+            core: trimmed,
+            trail: raw.slice(start + trimmed.length),
+        };
+    });
+}
+function translationMaxTokens(text) {
+    // Room for target-language expansion (e.g. zh -> pt/en) while staying inside
+    // the 4096-token ceiling many OpenAI-compatible relays accept.
+    return Math.min(4096, Math.max(320, Math.ceil(text.length * 3) + 128));
+}
+function truncatedError() {
+    return Object.assign(new Error('翻译结果被截断（内容过长），请重试'), { code: 'AI_TRUNCATED' });
+}
 async function requestTranslation(cfg, text, target, plain) {
     // Cap generation length: relays + reasoning models otherwise happily burn
     // thousands of tokens on a one-line message, which is the main "slow" factor.
-    const maxTokens = Math.min(4096, Math.max(320, Math.ceil(text.length * 1.6) + 96));
+    const maxTokens = translationMaxTokens(text);
     const buildBody = (withLimit) => ({
         model: cfg.model,
         temperature: cfg.temperature ?? 0.2,
@@ -300,6 +374,8 @@ async function requestTranslation(cfg, text, target, plain) {
     catch {
         throw Object.assign(new Error(`AI 接口返回非 JSON：${raw.slice(0, 200)}`), { code: 'AI_BAD_JSON' });
     }
+    if (String(json?.choices?.[0]?.finish_reason ?? '') === 'length')
+        throw truncatedError();
     const content = json?.choices?.[0]?.message?.content ?? json?.output_text ?? '';
     return cleanTranslation(stripThinkingContent(typeof content === 'string' ? content : JSON.stringify(content)));
 }
@@ -480,37 +556,50 @@ export async function translateText(input) {
             return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
     }
     return runTranslationJob(cfg, key, input.target, input.priority, input.useCache !== false && !input.noCache, 'plain', undefined, async (options) => {
-        let lastError = null;
-        let plain = false;
-        for (let attempt = 1; attempt <= 3; attempt += 1) {
-            try {
-                const translated = await withAiSlot(() => requestTranslation(cfg, text, input.target, plain), options);
-                if (!translated)
-                    throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-                if (looksLikeRefusal(translated) && !plain) {
-                    plain = true;
-                    lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
-                    await sleep(400 * attempt);
-                    continue;
-                }
-                return translated;
+        const parts = translationParts(text);
+        const translatedParts = [];
+        for (const part of parts) {
+            if (!part.core) {
+                translatedParts.push(part.lead + part.trail);
+                continue;
             }
-            catch (error) {
-                lastError = error;
-                const retryable = error?.code === 'AI_NETWORK' ||
-                    error?.code === 'AI_BAD_JSON' ||
-                    error?.code === 'AI_EMPTY' ||
-                    error?.code === 'AI_REFUSAL' ||
-                    error?.status === 429 ||
-                    (Number(error?.status) >= 500 && Number(error?.status) < 600);
-                if (attempt < 3 && retryable) {
-                    await sleep(600 * attempt);
-                    continue;
+            let chunkTranslated = '';
+            let lastError = null;
+            let plain = false;
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+                try {
+                    const translated = await withAiSlot(() => requestTranslation(cfg, part.core, input.target, plain), options);
+                    if (!translated)
+                        throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+                    if (looksLikeRefusal(translated) && !plain) {
+                        plain = true;
+                        lastError = Object.assign(new Error('模型拒绝翻译，正在用更直接的提示重试'), { code: 'AI_REFUSAL' });
+                        await sleep(400 * attempt);
+                        continue;
+                    }
+                    chunkTranslated = translated;
+                    break;
                 }
-                throw error;
+                catch (error) {
+                    lastError = error;
+                    const retryable = error?.code === 'AI_NETWORK' ||
+                        error?.code === 'AI_BAD_JSON' ||
+                        error?.code === 'AI_EMPTY' ||
+                        error?.code === 'AI_REFUSAL' ||
+                        error?.status === 429 ||
+                        (Number(error?.status) >= 500 && Number(error?.status) < 600);
+                    if (attempt < 3 && retryable) {
+                        await sleep(600 * attempt);
+                        continue;
+                    }
+                    throw error;
+                }
             }
+            if (!chunkTranslated)
+                throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+            translatedParts.push(part.lead + chunkTranslated + part.trail);
         }
-        throw lastError ?? Object.assign(new Error('翻译失败'), { code: 'AI_UNKNOWN' });
+        return translatedParts.join('');
     });
 }
 /** Streaming variant used by the draft composer (same behaviour as the browser extension). */
@@ -532,9 +621,9 @@ export async function streamTranslateText(input, onDelta) {
             return { text: hit.translated, cached: true, configId: cfg.id, configName: cfg.name, target: input.target };
         }
     }
-    const maxTokens = Math.min(4096, Math.max(320, Math.ceil(text.length * 1.6) + 96));
-    /** Runs one streaming request; `plain` drops the custom prompt for refusals. */
-    const run = async (plain, withLimit, emit) => {
+    /** Runs one streaming request for one chunk; `plain` drops the custom prompt. */
+    const run = async (plain, withLimit, chunkText, emit) => {
+        const maxTokens = translationMaxTokens(chunkText);
         const body = JSON.stringify({
             model: cfg.model,
             temperature: cfg.temperature ?? 0.2,
@@ -542,7 +631,7 @@ export async function streamTranslateText(input, onDelta) {
             ...(withLimit ? { max_tokens: maxTokens } : {}),
             messages: [
                 { role: 'system', content: plain ? plainPromptFor(input.target) : promptFor(cfg, input.target) },
-                { role: 'user', content: `${instructionFor(input.target)}\n\n\`\`\`\n${text}\n\`\`\`` },
+                { role: 'user', content: `${instructionFor(input.target)}\n\n\`\`\`\n${chunkText}\n\`\`\`` },
             ],
         });
         let res;
@@ -575,6 +664,7 @@ export async function streamTranslateText(input, onDelta) {
         }
         const contentType = res.headers.get('content-type') ?? '';
         let full = '';
+        let truncated = false;
         if (contentType.includes('text/event-stream') && res.body) {
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
@@ -595,7 +685,10 @@ export async function streamTranslateText(input, onDelta) {
                         continue;
                     try {
                         const parsed = JSON.parse(payload);
-                        const delta = parsed?.choices?.[0]?.delta?.content;
+                        const choice = parsed?.choices?.[0];
+                        if (String(choice?.finish_reason ?? '') === 'length')
+                            truncated = true;
+                        const delta = choice?.delta?.content;
                         if (typeof delta === 'string' && delta) {
                             full += delta;
                             // Reasoning models stream think blocks first; only surface content
@@ -615,24 +708,43 @@ export async function streamTranslateText(input, onDelta) {
             const raw = await res.text();
             try {
                 const json = JSON.parse(raw);
+                if (String(json?.choices?.[0]?.finish_reason ?? '') === 'length')
+                    truncated = true;
                 full = String(json?.choices?.[0]?.message?.content ?? json?.output_text ?? '');
             }
             catch {
                 full = raw;
             }
         }
+        if (truncated)
+            throw truncatedError();
         return cleanTranslation(stripThinkingContent(full));
     };
     return runTranslationJob(cfg, key, input.target, input.priority, !input.noCache, 'stream', onDelta, async (options, emit) => {
-        let translated = await withAiSlot(() => run(false, true, emit), options);
-        // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
-        if (looksLikeRefusal(translated)) {
-            await sleep(400);
-            translated = await withAiSlot(() => run(true, true, emit), options);
+        const parts = translationParts(text);
+        let completed = '';
+        for (const part of parts) {
+            if (!part.core) {
+                completed += part.lead + part.trail;
+                emit(completed);
+                continue;
+            }
+            const prefix = completed + part.lead;
+            const runChunk = (plain) => withAiSlot(() => run(plain, true, part.core, (partial) => emit(prefix + partial)), options);
+            let translated = await runChunk(false);
+            // Mirror the non-streaming path: a short refusal gets one plain-prompt retry.
+            if (looksLikeRefusal(translated)) {
+                await sleep(400);
+                translated = await runChunk(true);
+            }
+            if (!translated)
+                throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
+            completed = prefix + translated + part.trail;
+            emit(completed);
         }
-        if (!translated)
+        if (!completed.trim())
             throw Object.assign(new Error('AI 返回了空译文'), { code: 'AI_EMPTY' });
-        return translated;
+        return completed;
     });
 }
 export async function testConfig(cfg) {

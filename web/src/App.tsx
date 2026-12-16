@@ -316,6 +316,8 @@ export default function App() {
   const listRequestRef = useRef(0);
   const workspaceRefreshRef = useRef(0);
   const deletedConversationIds = useRef(new Set<string>());
+  /** In-memory per-account conversation lists so switching accounts paints instantly. */
+  const conversationListCache = useRef<Map<string, Conversation[]>>(new Map());
   const listRefreshTimer = useRef<number | null>(null);
   const messageSnapshotTimer = useRef<number | null>(null);
   const listSnapshotAt = useRef(0);
@@ -348,16 +350,31 @@ export default function App() {
     // switch (the server also refuses foreign account ids). An empty staff
     // binding (after "解除绑定") lets the admin-style fallback run again.
     if (currentStaffAccountId()) return;
-    const next = String(id ?? '');    accountRef.current = next;
-    // Invalidate and hide the previous account's list synchronously. React's
-    // state update is asynchronous, so an in-flight response must not remain
-    // visible while the newly selected account is loading.
+    const next = String(id ?? '');
+    // Remember the list we are leaving (including optimistic preview updates)
+    // so switching back paints immediately while the refresh runs.
+    if (accountRef.current && conversationsRef.current.length > 0) {
+      conversationListCache.current.set(accountRef.current, conversationsRef.current);
+    }
+    accountRef.current = next;
+    // Invalidate the previous request: its response must never overwrite the
+    // newly selected account.
     listRequestRef.current++;
-    conversationsRef.current = [];
+    // Switching accounts used to clear the list to blank and wait 5–20 s for a
+    // full list over the cross-border link on every switch. Paint that account's
+    // cached list at once; the live refresh replaces it in the background.
+    const cachedList = next
+      ? (conversationListCache.current.get(next) ?? loadWorkspaceSnapshot(next)?.conversations ?? [])
+      : [];
+    const visibleCached = cachedList.filter(
+      (c) => c.accountId === next && !deletedConversationIds.current.has(c.id),
+    );
+    if (visibleCached.length > 0) conversationListCache.current.set(next, visibleCached);
+    conversationsRef.current = visibleCached;
     if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
     else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
     setActiveAccount(next);
-    setConversations([]);
+    setConversations(visibleCached);
     openRequestRef.current++;
     activeRef.current = null;
     messagesRef.current = [];
@@ -475,6 +492,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // calling in, an older response must never overwrite a newer list.
     if (requestId !== listRequestRef.current || getToken() !== tokenAtStart || filter !== accountRef.current) return list;
     const nextList = list.filter((c) => !deletedConversationIds.current.has(c.id));
+    conversationListCache.current.set(filter, nextList);
     // A sync storm fires this several times a second; a payload that changes
     // nothing must not re-render every row (hundreds on a busy account).
     const changed = !sameConversationList(conversationsRef.current, nextList);
@@ -691,6 +709,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       : [];
     if (current() && requestId === listRequestRef.current && next === accountRef.current) {
       const nextConvs = convs.filter((c) => !deletedConversationIds.current.has(c.id));
+      if (next) conversationListCache.current.set(next, nextConvs);
       setConversations((prev) => (sameConversationList(prev, nextConvs) ? prev : nextConvs));
       listSnapshotAt.current = Date.now();
       saveWorkspaceSnapshot(next, accountsRef.current, nextConvs);
@@ -1756,6 +1775,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     setQuery('');
     setSearchResults([]);
     messagesCache.current.clear();
+    conversationListCache.current.clear();
     clearMediaCache();
     clearSnapshots();
     setSettingsOpen(false);

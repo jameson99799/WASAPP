@@ -294,7 +294,6 @@ export function EmojiPicker({ open, onPick, onClose }: { open: boolean; onPick: 
         ))}
         {visible.length === 0 && <p className="muted" style={{ padding: 16 }}>没有匹配的表情</p>}
       </div>
-      <p className="emoji-hint">WhatsApp 没有单独的“表情接口”，表情是标准 Unicode 字符，可直接插入消息。</p>
     </div>
   );
 }

@@ -78,7 +78,7 @@ const server = createServer(async (req, res) => {
     }
     if (endpoint === '/translate') {
       state.translateFallbackRequests = (state.translateFallbackRequests ?? 0) + 1;
-      result = { text: 'Recovered draft translation' };
+      result = { text: state.translateReply ?? 'Recovered draft translation' };
     }
     else if (endpoint === '/auth/login') {
       state.staff = true;
@@ -362,6 +362,12 @@ const server = createServer(async (req, res) => {
         const isPreview = url.searchParams.get('preview') !== null;
         const custom = (isPreview ? state.mediaPreviewPayloads?.[id] : undefined) ?? state.mediaPayloads?.[id];
         const bytes = custom?.bytes ?? FIXTURE_FILE;
+        if (state.mediaDelayMs) {
+          state.mediaActive = (state.mediaActive ?? 0) + 1;
+          state.mediaMaxActive = Math.max(state.mediaMaxActive ?? 0, state.mediaActive);
+          await new Promise((resolve) => setTimeout(resolve, state.mediaDelayMs));
+          state.mediaActive -= 1;
+        }
         res.writeHead(200, { 'Content-Type': custom?.type ?? 'application/octet-stream', 'Content-Length': String(bytes.length) });
         res.end(bytes);
         return;
@@ -396,7 +402,12 @@ const server = createServer(async (req, res) => {
         if (state.holdSend.fail) { status = 502; result = { error: 'Fixture send failed' }; }
         else {
           const sendId = state.uniqueSendIds ? `sent-${(state.sendSeq = (state.sendSeq ?? 0) + 1)}` : 'sent-a';
-          result = { ...message(id, input.text, sendId), direction: 'out' };
+          const sent = typeof input.sendText === 'string' && input.sendText ? input.sendText : input.text;
+          result = {
+            ...message(id, sent, sendId),
+            direction: 'out',
+            ...(input.sendText ? { translation: input.text, translatedLang: input.targetLang ?? null } : {}),
+          };
           state.messages[id].push(result);
         }
       } else {
@@ -469,6 +480,18 @@ const server = createServer(async (req, res) => {
       result = state.syncJob?.conversationId === convId
         ? state.syncJob
         : { conversationId: convId, status: 'idle', total: 0, fetched: 0, inserted: 0 };
+    }
+    else if (/^\/messages\/[^/]+\/transcribe$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      const m = Object.values(state.messages).flat().find((item) => item.id === id);
+      state.transcribeRequests = (state.transcribeRequests ?? 0) + 1;
+      if (m) {
+        m.transcript = 'Voice transcript from fixture';
+        result = { ...m };
+      } else {
+        status = 404;
+        result = { error: '消息不存在' };
+      }
     }
     else if (endpoint.endsWith('/translate')) {
       const id = endpoint.split('/')[2];
@@ -994,6 +1017,8 @@ test('emoji category tabs are all visible and switching starts the list at the t
     assert.equal(layout.count, 11);
     assert.equal(layout.clipped, 0, 'every category button is fully inside the panel');
     assert.ok(layout.sw <= layout.cw + 1, 'category row does not overflow horizontally');
+    assert.equal(await page.$('.emoji-hint'), null, 'the interface note no longer takes space');
+    assert.doesNotMatch(await page.$eval('.emoji-pop', (el) => el.textContent || ''), /表情接口/);
     await page.evaluate(() => { const g = document.querySelector('.emoji-grid.tall'); g.scrollTop = 120; [...document.querySelectorAll('.emoji-tabs button')].find((b) => b.title === '动物').click(); });
     await new Promise((resolve) => setTimeout(resolve, 120));
     const after = await page.evaluate(() => { const g = document.querySelector('.emoji-grid.tall'); return { top: g.scrollTop, h: g.clientHeight, cells: g.querySelectorAll('.emoji-cell').length, label: [...document.querySelectorAll('.emoji-cat-label')].pop()?.textContent || '' }; });
@@ -2759,4 +2784,118 @@ test('an unbound staff member binds its own WhatsApp from the settings page', as
   assert.equal(createdBody.name, '小王的售后号');
   assert.equal(createdBody.provider, 'openwa');
   assert.equal(await page.evaluate(() => localStorage.getItem('wa_staff_account')), 'acc-staff-new');
+});
+
+test('switching to a visited account paints its cached list before the slow refresh answers', async (t) => {
+  const page = await pageFor(t, { includeAccountB: true });
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
+  // First visit to account B loads and caches its list.
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 1 && document.querySelector('.conv-name-text')?.textContent === 'Customer C');
+  await clickText(page, '.list-wrap .chips button', 'account-a');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2 && document.querySelector('.conv-name-text')?.textContent === 'Customer A');
+  // Hold the next B request: the cached row must already be visible while the
+  // refresh is still in flight (that used to wait 5–20 s on every switch).
+  const holdB = { accountId: 'account-b', started: deferred(), release: deferred() };
+  scenario.holdList = holdB;
+  t.after(() => holdB.release.resolve());
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await holdB.started.promise;
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 1 && document.querySelector('.conv-name-text')?.textContent === 'Customer C');
+  holdB.release.resolve();
+  scenario.holdList = null;
+  await page.waitForNetworkIdle();
+  assert.deepEqual(await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent)), ['Customer C']);
+
+  // Per-account snapshots survive a reload, so a cold start switches instantly too.
+  await clickText(page, '.list-wrap .chips button', 'account-a');
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2 && document.querySelector('.conv-name-text')?.textContent === 'Customer A');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
+  const holdReloadB = { accountId: 'account-b', started: deferred(), release: deferred() };
+  scenario.holdList = holdReloadB;
+  t.after(() => holdReloadB.release.resolve());
+  await clickText(page, '.list-wrap .chips button', 'account-b');
+  await holdReloadB.started.promise;
+  await page.waitForFunction(() => document.querySelector('.conv-name-text')?.textContent === 'Customer C');
+  holdReloadB.release.resolve();
+  scenario.holdList = null;
+});
+
+test('visible media loads newest-first one at a time and off-screen media waits for scroll', async (t) => {
+  const page = await pageFor(t, { settings: { autoLoadImages: true } });
+  await page.setViewport({ width: 390, height: 740, isMobile: true, hasTouch: true });
+  scenario.mediaDelayMs = 25;
+  const pushImage = (id, createdAt) => scenario.messages['chat-a'].push({
+    ...message('chat-a', '[图片]', id), type: 'image', filename: `${id}.jpg`, mimetype: 'image/jpeg', createdAt,
+  });
+  pushImage('img-oldest', 1500);
+  for (let i = 0; i < 45; i += 1) {
+    scenario.messages['chat-a'].push({ ...message('chat-a', `Filler ${i}`, `filler-${i}`), createdAt: 1600 + i });
+  }
+  pushImage('img-mid', 1700);
+  pushImage('img-new', 1701);
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="img-new"] .media-image-wrap img', { timeout: 10000 });
+  await page.waitForSelector('[data-mid="img-mid"] .media-image-wrap img', { timeout: 10000 });
+  const loaded = () => (scenario.mediaRequests ?? [])
+    .filter((url) => url.includes('?preview=1'))
+    .map((url) => url.split('/messages/')[1]?.split('/')[0]);
+  assert.deepEqual(loaded(), ['img-new', 'img-mid'], 'newest visible picture loads first, then the next one down');
+  assert.equal(await page.$('[data-mid="img-oldest"] .media-image-wrap img'), null, 'off-screen picture is not prefetched');
+  assert.equal(scenario.mediaMaxActive, 1, 'automatic media loads run one at a time');
+  await page.evaluate(() => { document.querySelector('.messages').scrollTop = 0; });
+  await page.waitForSelector('[data-mid="img-oldest"] .media-image-wrap img', { timeout: 10000 });
+  assert.equal(loaded().at(-1), 'img-oldest', 'scrolling the older picture into view loads it then');
+});
+
+test('a sent voice note shows only the player and translate icon; tapping it transcribes then translates', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[语音]', 'voice-out'), type: 'ptt', direction: 'out', status: 'sent' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="voice-out"]');
+  assert.equal(await page.$('[data-mid="voice-out"] .voice-box'), null, 'no transcript placeholder on a sent voice note');
+  assert.doesNotMatch(await page.$eval('[data-mid="voice-out"]', (el) => el.textContent || ''), /语音转文字/);
+  assert.ok(await page.$('[data-mid="voice-out"] .msg-trans'), 'the translate icon sits under the voice box');
+  await page.click('[data-mid="voice-out"] .msg-trans');
+  await page.waitForSelector('[data-mid="voice-out"] .voice-transcript', { timeout: 8000 });
+  await page.waitForSelector('[data-mid="voice-out"] .bubble-trans', { timeout: 8000 });
+  assert.equal(scenario.transcribeRequests, 1);
+  assert.equal(scenario.translateRequests.at(-1).id, 'voice-out');
+  assert.match(await page.$eval('[data-mid="voice-out"]', (el) => el.textContent || ''), /Voice transcript from fixture/);
+  assert.match(await page.$eval('[data-mid="voice-out"] .bubble-trans', (el) => el.textContent || ''), /New translation/);
+});
+
+test('a long draft translation stays complete and readable on a phone and sends in full', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 390, height: 740, isMobile: true, hasTouch: true });
+  const longSource = '这是一段很长的需要完整翻译的原文内容。'.repeat(28);
+  const longTranslation = '这是完整的长译文，手机端应能阅读全部内容并原样发送。'.repeat(28);
+  scenario.translateReply = longTranslation;
+  scenario.holdSend = { started: deferred(), release: deferred(), fail: false };
+  scenario.holdSend.release.resolve();
+  await openChat(page, 'A');
+  await page.focus('.composer textarea');
+  await page.type('.composer textarea', longSource);
+  await page.waitForFunction(() => !document.querySelector('.composer-input .icon-btn.accent')?.disabled, { timeout: 8000 });
+  await page.click('.composer-input .btn-translate, .composer-input .icon-btn.accent');
+  await page.waitForFunction((expected) => document.querySelector('.preview-bar .preview-text')?.textContent?.includes(expected), { timeout: 8000 }, longTranslation);
+  const layout = await page.evaluate(() => {
+    const bar = document.querySelector('.preview-bar');
+    const text = document.querySelector('.preview-bar .preview-text');
+    const rect = bar.getBoundingClientRect();
+    const textRect = text.getBoundingClientRect();
+    return {
+      full: text.textContent || '',
+      barRight: rect.right, textRight: textRect.right, width: window.innerWidth,
+      overflowY: getComputedStyle(text).overflowY,
+    };
+  });
+  assert.ok(layout.full.includes(longTranslation), 'the entire translation is rendered in the preview');
+  assert.ok(layout.barRight <= layout.width + 1 && layout.textRight <= layout.width + 1, JSON.stringify(layout));
+  assert.equal(layout.overflowY, 'auto', 'a very long preview scrolls instead of being cut off');
+  await clickText(page, '.preview-bar button', '发送译文');
+  await page.waitForFunction((expected) => document.querySelector('.messages')?.textContent?.includes(expected), { timeout: 8000 }, longTranslation);
+  const sent = await page.evaluate(() => [...document.querySelectorAll('.msg-row.out .bubble-text')].pop()?.textContent || '');
+  assert.equal(sent, longTranslation, 'the sent message contains the full translation, not just the visible part');
 });

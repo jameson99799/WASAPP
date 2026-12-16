@@ -617,3 +617,43 @@ test('background ASR shares the same ceiling and yields to an interactive draft'
   assert.ok(results.slice(2, 6).every((r) => r.text === 'Voice transcript'));
   assert.match(requests[0].url, /chat\/completions$/);
 });
+
+test('a long draft is translated in complete chunks instead of being cut at the token cap', async () => {
+  const paragraphs = Array.from({ length: 6 }, (_, i) => `第${i + 1}段：` + '这是一段需要完整翻译的长文字。'.repeat(28));
+  const source = paragraphs.join('\n\n');
+  assert.ok(source.length > 2500);
+  respond = async (_request, index) => response(`【译文${index}】`);
+  const result = await translation.translateText({ text: source, target: 'en' });
+  assert.ok(requests.length >= 2, `expected chunked requests, got ${requests.length}`);
+  const sourceChunks = requests.map((r) => {
+    const content = r.body.messages[1].content;
+    return content.slice(content.indexOf('```\n') + 4, content.lastIndexOf('\n```'));
+  });
+  assert.ok(sourceChunks.every((chunk) => chunk.length <= 1200), JSON.stringify(sourceChunks.map((c) => c.length)));
+  assert.equal(sourceChunks.join('').replace(/\s+/g, ''), source.replace(/\s+/g, ''), 'chunks cover the source without loss');
+  assert.ok(requests.every((r) => r.body.max_tokens > 0 && r.body.max_tokens <= 4096));
+  for (let i = 1; i <= requests.length; i += 1) assert.ok(result.text.includes(`【译文${i}】`));
+  assert.ok(result.text.includes('\n\n'), 'paragraph separators survive chunk translation');
+});
+
+test('streaming a long draft emits every chunk and the final text matches the complete translation', async () => {
+  const source = Array.from({ length: 5 }, (_, i) => `Paragraph ${i} ` + 'long sentence '.repeat(40)).join('\n\n');
+  respond = async (_request, index) => new Response(
+    new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: `[[${index}]]` } }] })}\n\ndata: [DONE]\n\n`),
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  );
+  const partials = [];
+  const result = await translation.streamTranslateText({ text: source, target: 'zh' }, (p) => partials.push(p));
+  assert.ok(requests.length >= 2, `expected chunked stream requests, got ${requests.length}`);
+  assert.ok(partials.at(-1)?.includes('[[1]]') && partials.at(-1)?.includes(`[[${requests.length}]]`));
+  assert.equal(result.text, partials.at(-1));
+  assert.ok(result.text.includes('\n\n'));
+});
+
+test('a provider length cutoff is reported instead of sending a half translation', async () => {
+  respond = async () => Response.json({ choices: [{ message: { content: '被截断的译文' }, finish_reason: 'length' }] });
+  await assert.rejects(
+    () => translation.translateText({ text: 'A message that the model truncates', target: 'zh' }),
+    (error) => error.code === 'AI_TRUNCATED',
+  );
+});

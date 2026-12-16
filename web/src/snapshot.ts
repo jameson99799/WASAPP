@@ -19,6 +19,8 @@ import type { Account, Conversation, Message } from './types';
 const WORKSPACE_KEY = 'wa_snapshot_v1';
 const MESSAGES_KEY = 'wa_msg_snapshot_v1';
 const MAX_CONVERSATIONS = 300;
+const MAX_WORKSPACE_ACCOUNTS = 6;
+const MAX_WORKSPACE_CHARS = 1_500_000;
 /**
  * Opening a chat must not depend on a fresh round trip: the operator works
  * through dozens of conversations per shift, and a chat that has no snapshot
@@ -30,7 +32,20 @@ const MAX_MESSAGE_CONVERSATIONS = 60;
 const MAX_MESSAGES_PER_CONVERSATION = 60;
 const MAX_SNAPSHOT_CHARS = 1_800_000;
 
-interface WorkspaceSnapshot {
+interface AccountWorkspaceSnapshot {
+  accounts: Account[];
+  conversations: Conversation[];
+  at: number;
+}
+
+interface WorkspaceSnapshots {
+  stamp: string;
+  /** Keyed by WhatsApp account id so switching accounts is instant too. */
+  accounts: Record<string, AccountWorkspaceSnapshot>;
+}
+
+/** Legacy single-account snapshot (0.9.95 and earlier). */
+interface LegacyWorkspaceSnapshot {
   accountId: string;
   accounts: Account[];
   conversations: Conversation[];
@@ -54,10 +69,17 @@ export function loadWorkspaceSnapshot(accountId: string): { accounts: Account[];
   try {
     const raw = localStorage.getItem(WORKSPACE_KEY);
     if (!raw) return null;
-    const data = JSON.parse(raw) as WorkspaceSnapshot;
-    if (!data || data.stamp !== stamp() || data.accountId !== accountId) return null;
-    if (!Array.isArray(data.accounts) || !Array.isArray(data.conversations)) return null;
-    return { accounts: data.accounts, conversations: data.conversations, at: Number(data.at) || 0 };
+    const data = JSON.parse(raw) as WorkspaceSnapshots | LegacyWorkspaceSnapshot;
+    if (!data || data.stamp !== stamp()) return null;
+    if (Array.isArray((data as any).accounts)) {
+      // 0.9.95 and earlier stored one account at the top level.
+      const legacy = data as LegacyWorkspaceSnapshot;
+      if (legacy.accountId !== accountId || !Array.isArray(legacy.conversations)) return null;
+      return { accounts: legacy.accounts, conversations: legacy.conversations, at: Number(legacy.at) || 0 };
+    }
+    const entry = (data as WorkspaceSnapshots).accounts?.[accountId];
+    if (!entry || !Array.isArray(entry.accounts) || !Array.isArray(entry.conversations)) return null;
+    return { accounts: entry.accounts, conversations: entry.conversations, at: Number(entry.at) || 0 };
   } catch {
     return null;
   }
@@ -66,13 +88,35 @@ export function loadWorkspaceSnapshot(accountId: string): { accounts: Account[];
 export function saveWorkspaceSnapshot(accountId: string, accounts: Account[], conversations: Conversation[]): void {
   if (!accountId || !stamp()) return;
   try {
-    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
-      accountId,
-      accounts,
-      conversations: conversations.slice(0, MAX_CONVERSATIONS),
-      at: Date.now(),
-      stamp: stamp(),
-    } satisfies WorkspaceSnapshot));
+    const raw = localStorage.getItem(WORKSPACE_KEY);
+    let map: Record<string, AccountWorkspaceSnapshot> = {};
+    if (raw) {
+      try {
+        const data = JSON.parse(raw) as WorkspaceSnapshots & Partial<LegacyWorkspaceSnapshot>;
+        if (data?.stamp === stamp()) {
+          if (data.accounts && !Array.isArray(data.accounts)) {
+            map = data.accounts;
+          } else if (Array.isArray(data.accounts) && data.accountId && Array.isArray(data.conversations)) {
+            map[data.accountId] = { accounts: data.accounts, conversations: data.conversations, at: Number(data.at) || 0 };
+          }
+        }
+      } catch {
+        map = {};
+      }
+    }
+    map[accountId] = { accounts, conversations: conversations.slice(0, MAX_CONVERSATIONS), at: Date.now() };
+    // Keep only the most recently visited accounts; trimming the oldest keeps
+    // the inbox cache usable instead of hitting QuotaExceededError for all.
+    let kept = Object.entries(map)
+      .sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0))
+      .slice(0, MAX_WORKSPACE_ACCOUNTS);
+    const build = () => JSON.stringify({ stamp: stamp(), accounts: Object.fromEntries(kept) } satisfies WorkspaceSnapshots);
+    let serialized = build();
+    while (kept.length > 1 && serialized.length > MAX_WORKSPACE_CHARS) {
+      kept = kept.slice(0, kept.length - 1);
+      serialized = build();
+    }
+    localStorage.setItem(WORKSPACE_KEY, serialized);
   } catch {
     /* quota or storage disabled: the live refresh still works */
   }

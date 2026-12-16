@@ -2185,9 +2185,25 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
   }
 
-  /** Voice translation uses the existing transcript; ASR has its own action. */
-  function showVoiceTranslation(m: Message) {
-    void translateOne(m.id, shownTranslations.has(m.id));
+  /** Voice translate: transcribe first when the bubble has no text yet. */
+  async function showVoiceTranslation(m: Message) {
+    if (translating.includes(m.id) || transcribing.includes(m.id)) return;
+    const current = messages.find((item) => item.id === m.id) ?? m;
+    if (!current.transcript) {
+      setTranscribing((prev) => [...prev, m.id]);
+      onToast('ok', '正在把语音转成文字并翻译…');
+      try {
+        const updated = await post<Message>(`/messages/${m.id}/transcribe`);
+        onMessageUpdated(updated);
+        if (!updated?.transcript) return;
+      } catch (e: any) {
+        onToast('err', e.message);
+        return;
+      } finally {
+        setTranscribing((prev) => prev.filter((id) => id !== m.id));
+      }
+    }
+    await translateOne(m.id, shownTranslations.has(m.id));
   }
 
   async function openContact() {

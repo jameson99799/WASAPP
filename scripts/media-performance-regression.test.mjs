@@ -343,7 +343,7 @@ test('abandoned inline media cannot keep the next chat behind two hung transfers
   }
 });
 
-test('a manual click promotes an already queued automatic download', async () => {
+test('a manual click runs ahead of queued automatic downloads', async () => {
   const media = await import('../web/src/components/MediaInline.tsx');
   const original = globalThis.fetch;
   const started = [];
@@ -363,8 +363,8 @@ test('a manual click promotes an already queued automatic download', async () =>
   let timer;
   try {
     const clicked = await Promise.race([click, new Promise((resolve) => { timer = setTimeout(() => resolve(null), 500); })]);
-    assert.ok(clicked, 'two automatic downloads must leave capacity for a manual click');
-    assert.match(started[2], /CLICKQUEUED01/, 'the click must precede unrelated queued automatic loads');
+    assert.ok(clicked, 'a capped automatic queue must leave a slot for a manual click');
+    assert.match(started[0], /CLICKQUEUED01/, 'the click runs ahead of unrelated queued automatic loads');
     assert.equal(started.filter((url) => url.includes('CLICKQUEUED01')).length, 1);
   } finally {
     clearTimeout(timer);

@@ -187,6 +187,8 @@ interface RowProps {
   /** Same sender and direction as the message above: WhatsApp drops the tail
    *  and tightens the gap instead of repeating the bubble pointer. */
   grouped: boolean;
+  /** Position in the chat; larger is newer and loads media first. */
+  order: number;
   isGroup: boolean;
   participants: GroupParticipant[];
   senderPhones: Record<string, string>;
@@ -221,6 +223,7 @@ const MessageRow = memo(function MessageRow({
   accountId,
   previous,
   grouped,
+  order,
   isGroup,
   participants,
   senderPhones,
@@ -325,7 +328,7 @@ const MessageRow = memo(function MessageRow({
             </button>
           )}
           {m.type !== 'text' && MEDIA_TYPES.has(m.type) && m.waMessageId && (
-            <MediaInline message={m} auto={auto} onOpen={() => onOpenMedia(m)} />
+            <MediaInline message={m} auto={auto} order={order} onOpen={() => onOpenMedia(m)} />
           )}
           {m.type === 'contact' ? (
             <ContactCard text={m.text} accountId={accountId} onStart={onStartChat} onSave={onSaveContact} />
@@ -334,7 +337,7 @@ const MessageRow = memo(function MessageRow({
               <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
             )
           )}
-          {(m.type === 'audio' || m.type === 'voice' || m.type === 'ptt') && (
+          {(m.type === 'audio' || m.type === 'voice' || m.type === 'ptt') && (m.transcript || m.direction !== 'out') && (
             <div className="voice-box">
               {m.transcript ? (
                 <>
@@ -386,18 +389,16 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
           <div className="bubble-meta">
-            {/* Voice bubbles translate through "语音转文字"; "译" reveals it. */}
+            {/* Voice bubbles: "译" transcribes (when needed) and translates. */}
             {isAudioType(m.type) ? (
-              m.transcript && (
-                <button
-                  className="msg-trans"
-                  title={shownTranslations.has(m.id) ? '重新翻译语音文字（忽略缓存）' : '翻译语音文字'}
-                  disabled={translating}
-                  onClick={() => onVoiceTranslate(m)}
-                >
-                  {translating ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
-                </button>
-              )
+              <button
+                className="msg-trans"
+                title={shownTranslations.has(m.id) ? '重新翻译语音（忽略缓存）' : '翻译语音'}
+                disabled={translating || transcribing}
+                onClick={() => onVoiceTranslate(m)}
+              >
+                {translating || transcribing ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
+              </button>
             ) : (
               <button
                 className="msg-trans"
@@ -496,6 +497,7 @@ function MessageListImpl({
               accountId={accountId}
               previous={previous}
               grouped={grouped}
+              order={index}
               highlighted={highlightId === m.id}
             isGroup={isGroup}
             participants={participants}
