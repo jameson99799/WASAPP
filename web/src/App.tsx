@@ -71,6 +71,20 @@ function sameConversation(a: Conversation, b: Conversation): boolean {
   return Boolean(ad && bd && ad === bd);
 }
 
+/** Same order the server returns (pinned first, then newest activity).
+ *  Applying it locally keeps an optimistic row from jumping to a slot the next
+ *  list refresh immediately undoes — the "pinned chat flashes and comes back"
+ *  glitch came from inserting pinned rows at a hand-computed index. */
+function sortConversations(list: Conversation[]): Conversation[] {
+  return list
+    .slice()
+    .sort(
+      (a, b) =>
+        (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
+        Number(b.lastMessageAt || 0) - Number(a.lastMessageAt || 0),
+    );
+}
+
 /** Persisted workspace account: every list and write action is scoped to it. */
 const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
 /** First paint window. Rendering 200 bubbles was slow on a phone; older
@@ -157,6 +171,10 @@ export default function App() {
   }, []);
   const settingsOpenRef = useRef(false);
   settingsOpenRef.current = settingsOpen;
+  // Read receipts must know whether the chat pane (not just the app) is on
+  // screen; the socket handler is created once, so it reads a ref.
+  const tabRef = useRef<Tab>('chats');
+  tabRef.current = tab;
 
   /** Bottom-nav page switch: also closes the full-screen settings overlay. */
   function switchTab(next: Tab) {
@@ -405,7 +423,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   /** Applies a conversation DTO locally so toggles feel instant. */
   function applyConversationUpdate(updated: Conversation) {
     setConversations((prev) => {
-      const next = prev.map((c) => (c.id === updated.id ? updated : c));
+      const next = prev.some((c) => c.id === updated.id)
+        ? sortConversations(prev.map((c) => (c.id === updated.id ? updated : c)))
+        : prev;
       return sameConversationList(prev, next) ? prev : next;
     });
     if (conversationsRef.current.some((c) => c.id === updated.id)) {
@@ -418,7 +438,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   }
 
   const listFetchRef = useRef<{ filter: string; promise: Promise<Conversation[]> } | null>(null);
-  const refreshConversations = useCallback(async (acc?: string) => {
+  const refreshConversations = useCallback(async (acc?: string, opts?: { fresh?: boolean }) => {
     const filter = acc === undefined ? accountRef.current : acc;
     // Never request the whole database: an empty filter would merge accounts.
     if (!filter) {
@@ -430,7 +450,15 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // burst can queue more. Join the request already on the wire instead of
     // downloading the same list again on a slow link.
     const inflight = listFetchRef.current;
-    if (inflight && inflight.filter === filter) return inflight.promise;
+    if (inflight && inflight.filter === filter) {
+      if (!opts?.fresh) return inflight.promise;
+      // A realtime event arrived while this list was already on the wire: that
+      // response was built before the event, so waiting for it would drop the
+      // update (the list stayed stale until the next unrelated refresh).
+      await inflight.promise.catch(() => {});
+      if (listFetchRef.current === inflight) listFetchRef.current = null;
+      return refreshConversations(filter, { fresh: false });
+    }
     const promise = loadConversationList(filter);
     listFetchRef.current = { filter, promise };
     void promise.finally(() => {
@@ -523,9 +551,20 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     listRefreshTimer.current = window.setTimeout(() => {
       listRefreshTimer.current = null;
       lastListRefreshAt.current = Date.now();
-      void refreshConversations().catch(() => {});
+      void refreshConversations(undefined, { fresh: true }).catch(() => {});
     }, wait);
   }, [refreshConversations]);
+
+  const readReceiptTimer = useRef(0);
+  /** Acknowledges the open chat shortly after it shows an inbound message, so
+   *  the badge never climbs while the operator is looking at the conversation. */
+  const scheduleReadReceipt = useCallback((conversationId: string) => {
+    if (readReceiptTimer.current) window.clearTimeout(readReceiptTimer.current);
+    readReceiptTimer.current = window.setTimeout(() => {
+      readReceiptTimer.current = 0;
+      void post(`/conversations/${conversationId}/read`).catch(() => {});
+    }, 1200);
+  }, []);
 
   async function refreshConversationMessages(id: string) {
     if (deletedConversationIds.current.has(id)) return;
@@ -654,42 +693,87 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     messagesRef.current = messages;
   }, [messages]);
 
-  const wsOpenRef = useRef(false);
-  const lastPollAtRef = useRef(0);
+  /** Timestamp of the last frame the socket actually delivered. `readyState`
+   *  stays OPEN on a half-open connection, so this is the only honest signal
+   *  that the socket is still carrying events. */
+  const lastWsFrameRef = useRef(0);
+  const lastFullPollRef = useRef(0);
   useEffect(() => {
     if (!activeConv) return;
     let cancelled = false;
     const tick = async () => {
       if (document.hidden) return;
-      // A healthy socket already delivers every change; this poll is only a
-      // safety net, so run it every 30s instead of every 6s while connected.
-      if (wsOpenRef.current && Date.now() - lastPollAtRef.current < 30_000) return;
-      lastPollAtRef.current = Date.now();
+      const conversationId = activeConv.id;
+      const current = messagesRef.current;
+      const newest = current.length > 0 ? current[current.length - 1] : null;
+      // New messages only need the cursor query below. A full page is still
+      // pulled every 12s so edits, reactions and deletions reconcile.
+      const full = !newest || Date.now() - lastFullPollRef.current >= 12_000;
       try {
-        const baseline = new Map(messagesRef.current.map((m) => [m.id, m]));
-        const latest = await get<Message[]>(`/conversations/${activeConv.id}/messages?limit=120`);
-        if (cancelled || activeRef.current?.id !== activeConv.id) return;
-        updateConversationMessages(activeConv.id, (prev) => {
-          const map = new Map(prev.map((m) => [m.id, m]));
-          let changed = false;
-          for (const message of latest) {
-            const current = map.get(message.id);
-            if (!current && baseline.has(message.id)) continue;
-            if (current && current !== baseline.get(message.id)) continue;
-            if (JSON.stringify(map.get(message.id)) !== JSON.stringify(message)) {
-              map.set(message.id, message);
-              changed = true;
+        if (full) {
+          lastFullPollRef.current = Date.now();
+          const baseline = new Map(current.map((m) => [m.id, m]));
+          const latest = await get<Message[]>(`/conversations/${conversationId}/messages?limit=120`);
+          if (cancelled || activeRef.current?.id !== conversationId) return;
+          updateConversationMessages(conversationId, (prev) => {
+            const map = new Map(prev.map((m) => [m.id, m]));
+            let changed = false;
+            for (const message of latest) {
+              const known = map.get(message.id);
+              if (!known && baseline.has(message.id)) continue;
+              if (known && known !== baseline.get(message.id)) continue;
+              if (JSON.stringify(known) !== JSON.stringify(message)) {
+                map.set(message.id, message);
+                changed = true;
+              }
             }
+            if (!changed) return prev;
+            return sortMessages(Array.from(map.values()));
+          });
+          setMessageLoad({ id: conversationId, loading: false, error: '' });
+          return;
+        }
+        // Cursor poll: a few hundred bytes, so a new message lands within a few
+        // seconds even when the phone's socket is dead — without re-downloading
+        // the whole chat every tick.
+        const added = await get<Message[]>(
+          `/conversations/${conversationId}/messages?after=${newest!.createdAt}&afterId=${encodeURIComponent(newest!.id)}&limit=200`,
+        );
+        if (cancelled || activeRef.current?.id !== conversationId || !Array.isArray(added) || added.length === 0) return;
+        updateConversationMessages(conversationId, (prev) => {
+          let next = prev;
+          for (const message of added) {
+            const existing = next.findIndex((m) => m.id === message.id);
+            if (existing >= 0) {
+              if (next[existing] === message) continue;
+              next = next.slice();
+              next[existing] = message;
+              continue;
+            }
+            // The send POST resolves after its gateway echo, so the poll can
+            // see the confirmed row first: fold it into the optimistic bubble
+            // instead of rendering two.
+            if (message.direction === 'out') {
+              const pending = next.findIndex(
+                (m) => m.status === 'pending' && m.direction === 'out' && m.text === message.text,
+              );
+              if (pending >= 0) {
+                next = next.slice();
+                next[pending] = message;
+                continue;
+              }
+            }
+            next = insertMessageSorted(next, message);
           }
-          if (!changed) return prev;
-          return sortMessages(Array.from(map.values()));
+          return next;
         });
-        setMessageLoad({ id: activeConv.id, loading: false, error: '' });
       } catch {
         /* transient poll failure */
       }
     };
-    const timer = window.setInterval(tick, 6000);
+    // 4s instead of 6s: the cursor request is tiny and this is the only path
+    // that still works when the socket is half-open.
+    const timer = window.setInterval(tick, 4000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -843,13 +927,15 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
 
     const attach = (socket: WebSocket) => {
       socket.onopen = () => {
-        wsOpenRef.current = true;
+        lastWsFrameRef.current = Date.now();
         backoff = 3000;
         // Catch up on everything missed while the socket was down.
         void refreshConversations().catch(() => {});
+        void refreshActiveMessages().catch(() => {});
       };
       socket.onmessage = (event) => {
         if (closed || getToken() !== token) return;
+        lastWsFrameRef.current = Date.now();
         let evt: any;
         try {
           evt = JSON.parse(event.data);
@@ -900,6 +986,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             });
           }
           if (evt.type === 'message.new' && msg.direction !== 'out') {
+            // The chat is on screen, so acknowledge it right away: otherwise the
+            // unread badge climbs while the operator is reading the conversation.
+            if (tabRef.current === 'chats' && !document.hidden && activeRef.current?.id === conversationId) {
+              scheduleReadReceipt(conversationId);
+            }
             const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
             // The frame carries the mute state, so a conversation muted from
             // another device is respected even before the list refresh lands.
@@ -929,6 +1020,16 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         } else if (evt.type === 'conversation.deleted') {
           discardConversation(String(evt.conversationId));
         } else if (evt.type === 'conversation.updated') {
+          // The frame carries the whole row (unread, pin, mute, archive), so a
+          // read on the PC clears this device's badge immediately instead of
+          // after the next list download. While this chat is the one on screen
+          // it cannot be unread, so never flash a badge on it.
+          const snapshot = (evt as any).conversation as Conversation | undefined;
+          if (snapshot?.id) {
+            const viewing =
+              !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === snapshot.id;
+            applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
+          }
           debouncedRefreshList();
         } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
           debouncedRefreshList();
@@ -989,7 +1090,6 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
       };
       socket.onclose = () => {
-        wsOpenRef.current = false;
         if (closed) return;
         // Exponential backoff: 3s → 30s cap, instead of hammering every 3s.
         retry = window.setTimeout(connect, backoff);
@@ -1013,16 +1113,27 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         });
     };
 
-    // Keep NAT/proxy timeouts from silently dropping the idle socket.
+    // Keep NAT/proxy timeouts from silently dropping the idle socket, and use
+    // the pong as a liveness probe. A dropped half-open socket still reports
+    // OPEN; without this the client never reconnects and every realtime update
+    // falls back to the HTTP poll (the "PC sent, phone took 10+ seconds" bug).
     const ping = window.setInterval(() => {
-      if (socket && socket.readyState === WebSocket.OPEN) {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastWsFrameRef.current > 40_000) {
+        backoff = 1000;
         try {
-          socket.send(JSON.stringify({ type: 'ping' }));
+          socket.close();
         } catch {
-          /* next tick retries */
+          /* onclose reconnects */
         }
+        return;
       }
-    }, 25_000);
+      try {
+        socket.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        /* next tick retries */
+      }
+    }, 15_000);
     // React immediately when the network comes back instead of waiting out the backoff.
     const onOnline = () => {
       if (closed) return;
@@ -1037,6 +1148,18 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     const wake = () => {
       if (closed || document.hidden) return;
       void refreshConversations().catch(() => {});
+      // Back from the background: a socket that stayed OPEN but went silent is
+      // dead (the phone suspended the WebView). Rebuild it now instead of
+      // waiting for the ping timeout to notice.
+      if (socket && socket.readyState === WebSocket.OPEN && Date.now() - lastWsFrameRef.current > 20_000) {
+        backoff = 1000;
+        try {
+          socket.close();
+        } catch {
+          /* onclose reconnects */
+        }
+        return;
+      }
       if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
         if (retry) window.clearTimeout(retry);
         retry = null;
@@ -1050,7 +1173,6 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     connect();
     return () => {
       closed = true;
-      wsOpenRef.current = false;
       if (retry) window.clearTimeout(retry);
       window.clearInterval(ping);
       window.removeEventListener('online', onOnline);
@@ -1174,6 +1296,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       const currentLastAt = Number(current.lastMessage?.createdAt ?? 0);
       // Never let a late/older confirmation move the preview backwards.
       if (current.lastMessage && incomingAt < currentLastAt && message.direction !== 'out') return list;
+      const viewing = !document.hidden && activeRef.current?.id === current.id;
       const updated: Conversation = {
         ...current,
         lastMessage: {
@@ -1183,14 +1306,19 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           createdAt: incomingAt,
         },
         lastMessageAt: Math.max(Number(current.lastMessageAt ?? 0), incomingAt),
+        // Incoming message on a chat the operator is not looking at: bump the
+        // badge here, together with the notification, instead of waiting for a
+        // full list download (that wait is why the badge lagged on a phone).
+        unread:
+          message.direction === 'in' && !viewing
+            ? Math.max(0, Number(current.unread) || 0) + 1
+            : current.unread,
       };
-      const rest = list.filter((_, i) => i !== index);
-      // Pinned chats stay in front; the updated chat becomes the newest of its group.
-      let insertAt = rest.findIndex((c) => !c.pinned);
-      if (updated.pinned) insertAt = rest.filter((c) => c.pinned).length;
-      if (insertAt < 0) insertAt = rest.length;
-      rest.splice(insertAt, 0, updated);
-      return rest;
+      const next = list.slice();
+      next[index] = updated;
+      // Same order as the server: a pinned row stays where the next refresh
+      // will put it instead of flashing to a different slot and back.
+      return sortConversations(next);
     };
     const nextRef = apply(conversationsRef.current);
     if (nextRef !== conversationsRef.current) conversationsRef.current = nextRef;

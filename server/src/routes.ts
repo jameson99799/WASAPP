@@ -134,6 +134,7 @@ import {
   searchMessages,
   searchInConversation,
   listMessagesBefore,
+  listMessagesAfter,
   listPinnedMessages,
   sendAlbum,
   sendContactCard,
@@ -835,7 +836,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const own = staffAccountId(req);
     const dto = conversationDto((req.params as any).id);
     if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
-    const { limit } = req.query as any;
+    const { limit, after, afterId } = req.query as any;
+    // The open chat polls this endpoint every few seconds. With `after` it only
+    // gets what arrived since the newest bubble it already has (a few hundred
+    // bytes); without it the caller wants a full page of history.
+    if (after !== undefined) {
+      return listMessagesAfter(
+        (req.params as any).id,
+        Number(after) || 0,
+        String(afterId ?? ''),
+        Math.min(Number(limit) || 200, 500),
+      );
+    }
     return listMessages((req.params as any).id, Math.min(Number(limit) || 2000, 5000));
   });
 
@@ -3630,7 +3642,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.92',
+    version: '0.9.93',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

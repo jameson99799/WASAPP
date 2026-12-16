@@ -187,8 +187,9 @@ OpenWA 要求 `name` 唯一且仅 `[a-zA-Z0-9-]`，重名返回 `409`。
 1. **消息列表虚拟滚动**（现在最多一次渲染 800 条 `MessageBubble` + 多张图片）。
    用 `content-visibility: auto` + `contain-intrinsic-size` 即可拿到 80% 收益（零依赖），
    或上 `@tanstack/react-virtual`。这是手机端卡顿的第一来源。
-2. **双通道数据同步**：目前 WS（实时）+ 每 6s 轮询（`App.tsx:225`）+ 列表刷新去抖，三套并存。
-   页面可见时轮询 6s 对省电/服务器都不友好；建议改成"WS 在线时停轮询，仅 WS 断开后回退到 20s 轮询"。
+2. **双通道数据同步**：WS（实时）+ 打开会话的轮询 + 列表刷新去抖并存。0.9.92 曾按本文建议改成「WS 在线时停轮询」，
+   结果手机上半开 socket 仍报 `OPEN`，轮询被压到 30 秒，消息反而慢十几秒（0.9.93 回退）。**`readyState` 不能当真**：
+   现在按「最后一帧时间」判活（应用层 ping/pong），打开会话 4 秒游标增量 + 12 秒整页对账。
 3. **设计令牌收敛**：`styles.css` 996 行单文件、`prefers-color-scheme` 分散在 9 处。
    建议提炼成 `tokens.css`（颜色/间距/字号/圆角/阴影）+ `components/*.css`，并补一个 `prefers-reduced-motion`。
 4. **i18n**：界面字符串全硬编码中文（README 面向海外客户）。至少要抽 `t()` 字典，

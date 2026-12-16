@@ -57,7 +57,9 @@ const account = service.createAccount({ name: 'Recovery fixture', provider: 'ope
 service.updateAccountConfig(account.id, {}, 'connected');
 service.setSetting(`dirSyncAt:${account.id}`, String(Date.now()));
 const conv = service.ensureConversation(account.id, groupId, 'Recovery fixture group', true);
-service.ensureConversation(account.id, '15550009391@c.us', 'Second fixture');
+const second = service.ensureConversation(account.id, '15550009391@c.us', 'Second fixture');
+// One row of history so the cursor check below has a predecessor to look after.
+service.ingest(account.id, { waChatId: '15550009391@c.us', timestamp: Date.now() - 60_000, type: 'text', text: 'Second chat history', waMessageId: 'recovery-second-history' }, { silent: true, translate: false });
 const source = (event) => service.ingest(account.id, { waChatId: groupId, isGroup: true, timestamp: Date.now(), senderId: phone, ...event }, { silent: true, translate: false });
 const text = source({ type: 'text', text: 'Confirm the delivery address', waMessageId: 'recovery-text' });
 const voice = source({ type: 'ptt', text: '[语音]', waMessageId: 'recovery-voice' });
@@ -120,6 +122,22 @@ assert.match(String(indexRes.headers.get('cache-control') ?? ''), /no-store/, 'i
     assert.ok(res.ok, JSON.stringify(result));
     return result;
   };
+  // The client cannot see protocol-level pings, so the server answers an
+  // application ping. Without a pong a half-open socket looks healthy and every
+  // update silently waits for the HTTP poll.
+  const wsLib = createRequire(path.join(root, 'server/package.json'))('ws');
+  const ticket = await json('/ws-ticket', { method: 'POST', body: '{}' });
+  const realtime = new wsLib.WebSocket(`${base.replace(/^http/, 'ws')}/ws?ticket=${encodeURIComponent(ticket.ticket)}`);
+  const frames = [];
+  realtime.on('message', (data) => { try { frames.push(JSON.parse(String(data))); } catch { /* ignore */ } });
+  await once(realtime, 'open');
+  realtime.send(JSON.stringify({ type: 'ping' }));
+  const pongDeadline = Date.now() + 4000;
+  while (!frames.some((frame) => frame.type === 'pong') && Date.now() < pongDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(frames.some((frame) => frame.type === 'pong'), 'the realtime socket answers ping with pong');
+  realtime.close();
   assert.match((await json('/version')).version, /^0\.9\.\d+$/);
   const first = await json(`/messages/${text.id}/translate`, { method: 'POST', body: '{}' });
   const count = aiCalls;
@@ -136,6 +154,25 @@ assert.match(String(indexRes.headers.get('cache-control') ?? ''), /no-store/, 'i
   const rows = await json(`/conversations/${conv.id}/messages?limit=200`);
   assert.equal(rows.find((m) => m.id === zip.id).filename, 'photo.zip');
   assert.equal(rows.find((m) => m.id === zip.id).type, 'document');
+  // The open chat polls with an (created_at, id) cursor: it must return the
+  // rows that arrived after the newest bubble, never the whole page every tick.
+  // The extra message goes to the second chat so the group-chat UI steps below
+  // see exactly the messages they always did.
+  const cursorBody = JSON.stringify({ event: 'message.received', data: { id: 'recovery-cursor', chatId: '15550009391@c.us', type: 'text', text: 'Cursor new message', timestamp: Date.now() - 30_000 } });
+  const cursorHook = await fetch(`${base}/api/webhooks/openwa/${account.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-OpenWA-Signature': `sha256=${createHmac('sha256', 'recovery-webhook-secret').update(cursorBody).digest('hex')}` }, body: cursorBody });
+  assert.equal(cursorHook.status, 200);
+  let all = [];
+  for (let i = 0; i < 20; i += 1) {
+    all = await json(`/conversations/${second.id}/messages?limit=200`);
+    if (all.some((m) => m.waMessageId === 'recovery-cursor')) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const cursorIndex = all.findIndex((m) => m.waMessageId === 'recovery-cursor');
+  assert.ok(cursorIndex > 0, 'the webhook row is ingested');
+  const previous = all[cursorIndex - 1];
+  const added = await json(`/conversations/${second.id}/messages?after=${previous.createdAt}&afterId=${encodeURIComponent(previous.id)}&limit=200`);
+  assert.ok(added.some((m) => m.waMessageId === 'recovery-cursor'), 'the cursor returns the new row');
+  assert.ok(added.length < all.length, 'the cursor returns a delta, not the whole page');
   const downloaded = await fetch(`${base}/api/messages/${zip.id}/media`, { headers });
   assert.equal(downloaded.status, 200);
   assert.match(downloaded.headers.get('content-type'), /application\/zip/);

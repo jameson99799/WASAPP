@@ -164,6 +164,21 @@ app.get(
     } catch {
       /* ignore */
     }
+    // The browser cannot observe protocol-level pings, so an application ping
+    // gets an explicit pong. Without it a half-open socket (still reporting
+    // OPEN) looks perfectly healthy, the client never reconnects, and every
+    // update silently waits for the HTTP poll — which is exactly the "PC sent,
+    // phone took 10+ seconds" symptom on mobile networks.
+    socket.on('message', (raw: any) => {
+      try {
+        const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+        if (!text.includes('ping')) return;
+        if (JSON.parse(text)?.type !== 'ping') return;
+        socket.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+      } catch {
+        /* malformed frame or a socket that just closed */
+      }
+    });
   },
 );
 

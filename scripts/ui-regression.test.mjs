@@ -153,12 +153,16 @@ const server = createServer(async (req, res) => {
           : {};
         return ({ ...c, ...preview, ...(state.groupDetails && c.id === 'chat-a' ? { isGroup: true } : {}),
         ...(state.unreadIds?.[c.id] !== undefined ? { unread: state.unreadIds[c.id] } : {}),
+        pinned: state.pinnedIds ? state.pinnedIds.has(c.id) : c.pinned,
         muted: state.mutedIds ? state.mutedIds.has(c.id) : c.muted,
         archived: state.archivedIds ? state.archivedIds.has(c.id) : c.archived,
         contact: { ...c.contact,
         ...(state.sameNames ? { name: 'Shared display name' } : {}),
         ...(state.avatars?.[c.id] ? { avatar: state.avatars[c.id] } : {}),
-      } }); });
+      } }); })
+      // Same order the real server uses, so a client-side reorder is visible.
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+        || Number(b.lastMessageAt || 0) - Number(a.lastMessageAt || 0));
     else if (endpoint === '/avatar') {
       state.avatarRequests = (state.avatarRequests ?? 0) + 1;
       res.writeHead(404).end('expired');
@@ -414,7 +418,17 @@ const server = createServer(async (req, res) => {
           state.holdMessages.started.resolve();
           await state.holdMessages.release.promise;
         }
-        result = state.messages[id] || [];
+        const rows = state.messages[id] || [];
+        const after = url.searchParams.get('after');
+        if (after === null) {
+          result = rows;
+        } else {
+          // Mirror listMessagesAfter: strictly newer than the (createdAt, id) cursor.
+          const at = Number(after) || 0;
+          const afterId = url.searchParams.get('afterId') || '';
+          result = rows.filter((m) => Number(m.createdAt) > at
+            || (Number(m.createdAt) === at && Boolean(afterId) && m.id > afterId));
+        }
       }
     } else if (endpoint.endsWith('/presence')) result = { state: 'unavailable', lastSeen: null, groupOnlineCount: null };
     else if (endpoint.endsWith('/details')) result = state.groupDetails ?? { participants: [], senderPhones: {}, senderAvatars: {} };
@@ -483,7 +497,7 @@ after(async () => {
 async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
-  muteChatA = false, archivedChatA = false, unreadChatA = 0, forceHidden = false, holdSettings = null, probeStatus,
+  muteChatA = false, archivedChatA = false, unreadChatA = 0, pinnedChats = [], forceHidden = false, holdSettings = null, probeStatus,
   holdMediaRead = null, settings: settingsPatch = null, cspHeader = '',
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
@@ -491,6 +505,7 @@ async function pageFor(t, {
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
+    pinnedIds: pinnedChats.length ? new Set(pinnedChats) : null,
     holdMediaRead,
     cspHeader,
     accounts: [...structuredClone(accounts), ...structuredClone(extraAccounts)], deleted: new Set(), deleteRequests: [], settings: settingsPatch ?? {}, holdSettings, probeStatus,
@@ -1368,17 +1383,70 @@ test('message polling applies edits even when message count and last ID stay the
   assert.match(await page.$eval('.messages', (el) => el.textContent), /Edited message A/);
 });
 
-test('a healthy WebSocket turns the 6s message poll into a 30s safety net', async (t) => {
+test('the open chat polls with a cursor so a new message appears without refetching history', async (t) => {
   const page = await pageFor(t);
-  let polls = 0;
-  page.on('request', (req) => { if (req.url().includes('/messages?limit=120')) polls += 1; });
+  const cursorPolls = [];
+  const fullPolls = [];
+  page.on('request', (req) => {
+    const url = req.url();
+    if (url.includes('/messages?after=')) cursorPolls.push(url);
+    else if (url.includes('/messages?limit=120')) fullPolls.push(url);
+  });
   await openChat(page, 'A');
-  for (let i = 0; i < 50 && ws.clients.size === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.ok(ws.clients.size > 0, 'the fixture socket is connected');
-  await new Promise((resolve) => setTimeout(resolve, 7000));
-  assert.equal(polls, 1, `the safety net still runs once (saw ${polls})`);
-  await new Promise((resolve) => setTimeout(resolve, 6500));
-  assert.equal(polls, 1, `the next 6s tick is throttled while the socket is open (saw ${polls})`);
+  // Wait for one cursor tick, then deliver a message that only the poll can see
+  // (no websocket frame is sent): it must show up within a few seconds.
+  for (let i = 0; i < 150 && cursorPolls.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(cursorPolls.length > 0, 'the open chat asked for messages after its newest one');
+  assert.ok(cursorPolls[0].includes('afterId='), 'the cursor carries the message id, not just a timestamp');
+  const fresh = { ...message('chat-a', 'Polled without a socket', 'chat-a-polled'), createdAt: 9000 };
+  scenario.messages['chat-a'].push(fresh);
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('Polled without a socket'), { timeout: 8000 });
+  // The incremental tick must not re-download the whole page every 4s.
+  assert.ok(fullPolls.length <= 2, `history pages fetched: ${fullPolls.length}`);
+});
+
+test('a pinned chat keeps the server order when a new message arrives', async (t) => {
+  const page = await pageFor(t, { pinnedChats: ['chat-a', 'chat-b'] });
+  await openChat(page, 'A');
+  const order = () => page.evaluate(() => [...document.querySelectorAll('.conv .conv-name-text')]
+    .map((el) => el.textContent.trim()).filter((text) => /^Customer /.test(text)));
+  assert.deepEqual(await order(), ['Customer A', 'Customer B'], 'both pinned, A already newest');
+  const incoming = { ...message('chat-b', 'Pinned ping', 'chat-b-pinned'), createdAt: Date.now() };
+  scenario.messages['chat-b'].push(incoming);
+  for (const socket of ws.clients) {
+    socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-b', message: incoming,
+      accountId: 'account-a', contactName: 'Customer B' }));
+  }
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Pinned ping'));
+  assert.deepEqual(await order(), ['Customer B', 'Customer A'], 'the row moves straight to the slot the server will confirm');
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.deepEqual(await order(), ['Customer B', 'Customer A'], 'and the list refresh does not move it back');
+});
+
+test('an incoming message bumps the unread badge before any list response lands', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'B');
+  scenario.holdList = { started: deferred(), release: deferred() };
+  t.after(() => scenario.holdList?.release.resolve());
+  const incoming = { ...message('chat-a', 'Badge without a fetch', 'chat-a-badge'), createdAt: Date.now() };
+  scenario.messages['chat-a'].push(incoming);
+  scenario.unreadIds = { 'chat-a': 1 };
+  for (const socket of ws.clients) {
+    socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-a', message: incoming,
+      accountId: 'account-a', contactName: 'Customer A' }));
+  }
+  // The list request that follows is held open: only local state can show this.
+  await scenario.holdList.started.promise;
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'));
+    return Boolean(row?.querySelector('.badge'));
+  }, { timeout: 3000 });
+  const row = await page.evaluate(() => [...document.querySelectorAll('.conv')]
+    .find((el) => el.textContent.includes('Customer A'))?.textContent || '');
+  assert.match(row, /Badge without a fetch/, 'the row preview is patched locally too');
+  scenario.holdList.release.resolve();
+  scenario.holdList = null;
+  scenario.unreadIds = null;
 });
 
 test('finished bulk task releases the send button and refreshes saved records', async (t) => {

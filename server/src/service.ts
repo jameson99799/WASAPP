@@ -4677,6 +4677,36 @@ export function listMessagesBefore(conversationId: string, beforeCreatedAt: numb
   };
 }
 
+/**
+ * Messages strictly newer than the (created_at, id) cursor.
+ *
+ * The open chat only needs what arrived since it last looked; re-downloading a
+ * fixed 120-row page every few seconds was the biggest repeated payload on a
+ * phone link and the reason a message could appear seconds late.
+ */
+export function listMessagesAfter(conversationId: string, afterCreatedAt: number, afterId = '', limit = 200) {
+  const db = getDb();
+  const cap = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 500);
+  const after = Number.isFinite(afterCreatedAt) && afterCreatedAt > 0 ? afterCreatedAt : 0;
+  // (created_at, id) is the cursor: several messages can share a millisecond,
+  // and a bare timestamp would either repeat or skip the boundary rows.
+  const rows = (afterId
+    ? db
+        .prepare(
+          `SELECT * FROM messages
+            WHERE conversation_id = ? AND (created_at > ? OR (created_at = ? AND id > ?))
+            ORDER BY created_at ASC, id ASC LIMIT ?`,
+        )
+        .all(conversationId, after, after, afterId, cap)
+    : db
+        .prepare(
+          `SELECT * FROM messages WHERE conversation_id = ? AND created_at > ?
+            ORDER BY created_at ASC, id ASC LIMIT ?`,
+        )
+        .all(conversationId, after, cap)) as unknown as MessageRow[];
+  return rows.map(messageDto);
+}
+
 /** Messages flagged as pinned in this conversation (newest first). */
 export function listPinnedMessages(conversationId: string, limit = 5) {
   const rows = getDb()

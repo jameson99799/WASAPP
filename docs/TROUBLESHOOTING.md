@@ -127,7 +127,7 @@
 4. **查看器类型**：按消息类型决定渲染成图片/视频/语音/文件，**不能按 blob.type**（OpenWA 的 MIME 可能是错的）。
 5. **设置开关**：`<button class="switch on">`，CSS 必须有 `.switch.on` 样式；所有开关尺寸统一；开关改变必须"UI 可见 + 功能真正生效"。
 6. **手机端**：头部/输入区自适应；APK 支持覆盖更新、原生保存媒体、通知；访问密钥/服务器地址可在后台修改复制。
-7. **前端资源固定**：`/assets/app.js`、`/assets/index.css` 固定文件名 + 长缓存，`index.html` no-store —— 否则发版后白屏（缓存了旧 HTML 引用不存在的 hash 文件名）。
+7. **前端资源命名**：`/assets/[name]-[hash].js|css` 内容哈希文件名 + 一年 `immutable`，`index.html` 永久 `no-store` —— 改回固定文件名 + 长缓存会发版后白屏/继续用旧代码；`immutable` 不能给 `index.html` 与根目录固定名文件（worker/icon/manifest）。
 
 ---
 
@@ -869,8 +869,15 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ② **本次代码侧已落地**：静态服务对 Vite 哈希资源（`/assets/*`）加 `Cache-Control: public, max-age=31536000, immutable`（此前只有 index.html 的 no-store，每次回访都回源校验；注意 @fastify/static 会在 setHeaders 之后写自己的 Cache-Control，必须传 `cacheControl:false` 才不被覆盖）。压缩优选 Brotli：API 响应由 onSend 钩子现压，但静态文件是流式发送、钩子根本压不到——改为构建时生成 `.gz/.br` 同名文件（`web/scripts/compress-dist.mjs`，已挂进 `npm run build`），服务端开 `preCompressed:true` 直接发文件；实测 app.js 503KB → gz 157KB / br 142KB。nginx 示例补 TLS 会话复用（`ssl_session_cache shared:SSL:10m`、1 天）与 HSTS。
     ③ **服务器侧（不改代码）**：DNS 从 Cloudflare 免费解析换 DNSPod（TTL 60s，境内解析 10-20ms 级，CF 免费 DNS 境内经常 100ms+ 且不稳定）；内核开 BBR（`sysctl -w net.ipv4.tcp_congestion_control=bbr`，跨境丢包环境收益明显）；确认 nginx 实际在跑 HTTP/2（`curl -I https://域名/health` 看 `http/2`）。
     ④ **线路侧（花钱见效，按序）**：腾讯云 EdgeOne 全球加速（免备案，TLS 在就近边缘终止、回源走优化骨干，哈希静态资源边缘强缓存）先灰度验证；或换香港 CN2 GIA/精品 BGP 机型（晚高峰差距最大）；有 ICP 备案条件时再考虑大陆轻量机做前置反代中转（TLS 在境内终止 + 与源站常驻 keepalive 长连接）。注意 OpenWA（Baileys）要连 WhatsApp，整站搬回大陆不可行——搬的只能是前置/加速层。
-    ⑤ **仍未做（需单独排期）**：WebSocket 正常时停掉 6 秒轮询（半开连接场景需配合服务端心跳探活再改，直接关有丢消息风险）；大视频走服务器中转下载（双程跨境，保可靠性优先于速度）。
+    ⑤ **仍未做（需单独排期）**：WebSocket 正常时停掉 6 秒轮询 —— **0.9.93 已处理，见本目录条目 129**（不再用 `readyState` 判活，轮询改为游标增量）；大视频走服务器中转下载（双程跨境，保可靠性优先于速度）。
     红线：**不要为了提速关掉上游校验/把 API 走明文 HTTP**；**静态资源长缓存只给哈希文件名**，index.html 与根目录文件（worker/icon/manifest）不吃 immutable。
+129. **0.9.92 之后整体变慢：通知到了但未读角标与列表慢、消息不秒加载、电脑发的消息手机十几秒才显示、置顶会话闪一下又还原**（0.9.93）：
+    ① **根因（半开 socket 被当真）**：0.9.92 为省流量把打开会话的 6 秒轮询在 `ws.readyState === OPEN` 时降成 30 秒兜底。手机 WebView 切后台/换网后 socket 经常是**半开**的——`readyState` 仍报 `OPEN`，实际早已不收帧，于是每条新消息都要等 30 秒后的兜底轮询，正好对上「十几秒才显示」。红线：**不能用 `readyState` 判定连接可用**，只能按「最后一帧时间」判活（配合服务端应用层 pong）。
+    ② **轮询改游标**：打开会话恢复 4 秒一次，但请求带 `?after=&afterId=` 只取新增（几百字节，不再每次重下 120 条）；服务端新增 `GET /api/conversations/:id/messages?after=&afterId=&limit=`，按 `(created_at, id)` 升序、上限 500——同一毫秒内多条消息靠 id 续读，不重不漏；另外每 12 秒拉一页对账，编辑/撤回/回应的更新仍能生效。
+    ③ **探活与重连**：`/ws` 对 `{type:'ping'}` 回 `{type:'pong'}`；客户端 15 秒发一次 ping，40 秒没收到任何帧就主动关闭重连；回到前台或网络恢复时若 20 秒无帧立即重建（不等 ping 超时）。
+    ④ **未读与预览**：原来 `message.new` 只更新预览不加未读，角标必须等全量列表回来——弱网下就是「通知到了、角标不动」。现在本地立即 +1 并更新预览；正在看的会话 1.2 秒后补发 `POST /conversations/:id/read`，边看边涨的情况也不会出现；`conversation.updated` 直接套用整行快照（另一台设备已读能立刻清角标）；列表刷新撞上在飞请求时补发一次，避免事件被旧响应吞掉。
+    ⑤ **置顶闪烁**：`updateConversationPreview` 原来把置顶会话插到「置顶块末尾」，而服务端排序是 `pinned DESC, last_message_at DESC`，于是先跳错位、下一次列表刷新又拉回。现在客户端统一 `sortConversations`，与服务端同序；`applyConversationUpdate` 也走同一排序。
+    验证：服务端 **237/237**（新增 `scripts/message-poll-cursor-regression.test.mjs`：游标边界同毫秒按 id、不重复不含游标行、空游标、上限 500），浏览器 **115/115**（把「30 秒兜底」用例换成「游标轮询几秒内出消息」「列表请求被 hold 时角标与预览立即出现」「两条置顶会话收到新消息后仍保持置顶在前」），翻译性能 31/31，冒烟通过（新增 pong 与游标断言）。APK 0.9.93 / code 142。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
