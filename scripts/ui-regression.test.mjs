@@ -163,6 +163,23 @@ const server = createServer(async (req, res) => {
       // Same order the real server uses, so a client-side reorder is visible.
       .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
         || Number(b.lastMessageAt || 0) - Number(a.lastMessageAt || 0));
+    else if (endpoint === '/activity') {
+      state.activityRequests = (state.activityRequests ?? 0) + 1;
+      const items = state.activityItems ?? [];
+      const after = url.searchParams.get('after');
+      if (after === null) {
+        const maxRow = items.reduce((max, item) => Math.max(max, Number(item.row) || 0), 0);
+        result = { messages: [], cursor: { row: maxRow, id: '' } };
+      } else {
+        const afterRow = Number(after) || 0;
+        const afterId = url.searchParams.get('afterId') || '';
+        const picked = items
+          .filter((item) => Number(item.row) > afterRow || (afterId !== '' && Number(item.row) === afterRow && item.id !== afterId))
+          .sort((a, b) => Number(a.row) - Number(b.row));
+        const last = picked[picked.length - 1];
+        result = { messages: picked, cursor: last ? { row: last.row, id: last.id } : { row: afterRow, id: afterId } };
+      }
+    }
     else if (endpoint === '/avatar') {
       state.avatarRequests = (state.avatarRequests ?? 0) + 1;
       res.writeHead(404).end('expired');
@@ -485,7 +502,20 @@ const server = createServer(async (req, res) => {
   }
 });
 const ws = new WebSocketServer({ server });
-ws.on('connection', (socket) => socket.send(JSON.stringify({ type: 'hello', ts: Date.now() })));
+ws.on('connection', (socket) => {
+  // Mirror the server's application-level ping/pong: the WebView uses a pong
+  // to judge liveness, so a fixture that never answers would make every test
+  // look like a stalled link after ~12 s.
+  socket.on('message', (raw) => {
+    try {
+      const msg = JSON.parse(String(raw));
+      if (msg?.type === 'ping') socket.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+    } catch {
+      /* non-JSON frame */
+    }
+  });
+  socket.send(JSON.stringify({ type: 'hello', ts: Date.now() }));
+});
 before(async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -1472,6 +1502,34 @@ test('a slow message poll never piles overlapping ticks into the connection pool
   // Once the slow request releases, the loop resumes with its next tick.
   await new Promise((resolve) => setTimeout(resolve, 4600));
   assert.ok(scenario.pollRequests.length > startedAt, 'polling resumes after the slow request releases');
+});
+
+test('a message missed by the socket reaches the list and notification through the activity poll', async (t) => {
+  const page = await pageFor(t, { forceHidden: true });
+  for (let i = 0; i < 60 && !(scenario.activityRequests > 0); i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(scenario.activityRequests > 0, 'the activity poll starts with the page');
+  const late = { ...message('chat-b', 'Missed by socket', 'activity-msg-1'), createdAt: Date.now() };
+  scenario.messages['chat-b'].push(late);
+  scenario.activityItems = [{
+    row: 1, id: late.id, conversationId: 'chat-b', accountId: 'account-a',
+    contactName: 'Customer B', isGroup: false, muted: false, message: late,
+  }];
+  // No WS frame is sent: the fallback poll alone must surface the message.
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Missed by socket'), { timeout: 8000 });
+  await page.waitForFunction(
+    () => (window.__notifLog || []).some((entry) => entry.includes('Customer B') && entry.includes('Missed by socket')),
+    { timeout: 8000 },
+  );
+  // The same message arriving over the socket afterwards must not notify twice.
+  for (const socket of ws.clients) {
+    socket.send(JSON.stringify({
+      type: 'message.new', conversationId: 'chat-b', accountId: 'account-a',
+      contactName: 'Customer B', muted: false, message: late,
+    }));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const log = await page.evaluate(() => (window.__notifLog || []).filter((entry) => entry.includes('Missed by socket')));
+  assert.equal(log.length, 1, JSON.stringify(log));
 });
 
 test('a pinned chat keeps the server order when a new message arrives', async (t) => {

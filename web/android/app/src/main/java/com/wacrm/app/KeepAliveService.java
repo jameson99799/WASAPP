@@ -20,13 +20,18 @@ import androidx.core.app.NotificationCompat;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
+import okhttp3.Call;
+import okhttp3.Callback;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -40,6 +45,10 @@ import okhttp3.WebSocketListener;
  * 进程被系统杀死后 START_STICKY 在新进程里重建本服务，此时没有 WebView，
  * 本服务立即用自己的 WebSocket 重连，新消息直接发原生通知，点击直达对应会话。
  * 手机重启后由 BootReceiver 拉起。退出登录时由 KeepAlivePlugin.stop() 停止。
+ *
+ * 在直连中国大陆→美国的链路上，WebSocket 经常「假在线」：TCP 不报错但帧已停，
+ * 要几十秒才会被 ping 超时发现。本服务同时每 4 秒轮询 /api/activity（只返回
+ * 新增入站消息，几百字节），所以即使 socket 卡死，通知也能在数秒内到达。
  */
 public class KeepAliveService extends Service {
     public static final String CHANNEL_ID = "wa-service";
@@ -60,12 +69,19 @@ public class KeepAliveService extends Service {
     private PowerManager.WakeLock wakeLock;
     private Handler handler;
     private OkHttpClient httpClient;
-    private WebSocket socket;
+    /** Short-timeout client for HTTP polls (the WS client has no read timeout). */
+    private OkHttpClient pollClient;
+    private volatile WebSocket socket;
     private long backoffMs = 0;
     /** 连接时刻：重连后不带历史消息回来，只通知之后到达的。 */
     private long connectedAt = 0;
     private final Map<String, String> nameCache = new HashMap<>();
     private final Deque<String> recentIds = new ArrayDeque<>();
+    /** Rowid cursor of GET /api/activity; -1 means "establish baseline on next poll". */
+    private volatile long activityRow = -1;
+    private volatile String activityId = "";
+    private volatile int activityGeneration = 0;
+    private final Runnable pollTask = this::pollActivity;
 
     @Override
     public void onCreate() {
@@ -83,6 +99,7 @@ public class KeepAliveService extends Service {
         thread.start();
         handler = new Handler(thread.getLooper());
         connect();
+        handler.post(pollTask);
     }
 
     @Override
@@ -97,7 +114,11 @@ public class KeepAliveService extends Service {
         KeepAliveService current = instance;
         if (current == null) return;
         if (alive) current.handler.post(current::closeCurrent);
-        else current.handler.post(current::connect);
+        else current.handler.post(() -> {
+            if (!current.running) return;
+            current.connect();
+            current.resetActivity();
+        });
     }
 
     private synchronized void connect() {
@@ -108,13 +129,21 @@ public class KeepAliveService extends Service {
         if (base.isEmpty() || token.isEmpty()) return;
         closeCurrent();
         String wsUrl = base.replaceFirst("^http", "ws")
-            + "/ws?token=" + URLEncoder.encode(token, java.nio.charset.StandardCharsets.UTF_8);
+            + "/ws?token=" + URLEncoder.encode(token, StandardCharsets.UTF_8);
         if (httpClient == null) {
-            // 30s 心跳由服务器发；okhttp 自动回 pong。太快的重连靠 backoff 压住。
+            // 8s ping：漏掉一次 pong 下一次 ping 就会断开（约 16s），而不是旧版
+            // 25s 心跳要 ~50s 才发现直连链路上的假在线 socket。
             httpClient = new OkHttpClient.Builder()
-                .pingInterval(25, java.util.concurrent.TimeUnit.SECONDS)
-                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .pingInterval(8, TimeUnit.SECONDS)
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build();
+            // WebSocket 客户端 readTimeout=0，不能拿它做 HTTP 轮询，否则一个
+            // 卡死的请求会永远占住回调线程。
+            pollClient = new OkHttpClient.Builder()
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(6, TimeUnit.SECONDS)
+                .callTimeout(8, TimeUnit.SECONDS)
                 .build();
         }
         Request request = new Request.Builder().url(wsUrl).build();
@@ -122,43 +151,138 @@ public class KeepAliveService extends Service {
     }
 
     private synchronized void closeCurrent() {
-        if (socket != null) {
-            try { socket.close(1000, "handover"); } catch (Exception ignored) { }
-            socket = null;
+        WebSocket current = socket;
+        socket = null;
+        if (current != null) {
+            try { current.close(1000, "handover"); } catch (Exception ignored) { }
         }
     }
 
     private final WebSocketListener listener = new WebSocketListener() {
         @Override
         public void onOpen(WebSocket webSocket, Response response) {
+            if (webSocket != socket) return;
             backoffMs = 0;
             connectedAt = System.currentTimeMillis() - 5000;
-            synchronized (recentIds) { recentIds.clear(); }
             refreshNames();
         }
 
         @Override
         public void onMessage(WebSocket webSocket, String text) {
+            if (webSocket != socket) return;
             handleFrame(text);
         }
 
         @Override
         public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+            if (webSocket != socket) return;
+            socket = null;
             scheduleReconnect();
         }
 
         @Override
         public void onClosed(WebSocket webSocket, int code, String reason) {
+            if (webSocket != socket) return;
+            socket = null;
             scheduleReconnect();
         }
     };
 
     private void scheduleReconnect() {
-        if (webAlive || handler == null) return;
-        // 15s cap instead of 60s: a network blip must not cost a minute of
-        // notifications. Backoff still protects the server from flapping.
-        backoffMs = backoffMs == 0 ? 2000 : Math.min(backoffMs * 2, 15_000);
-        handler.postDelayed(this::connect, backoffMs);
+        Handler h = handler;
+        if (webAlive || h == null || !running) return;
+        // 1s first retry, 6s cap: a fresh TCP/TLS connection often works while
+        // the old one is silently stalled on a lossy direct cross-border link.
+        backoffMs = backoffMs == 0 ? 1000 : Math.min(backoffMs * 2, 6_000);
+        h.postDelayed(this::connect, backoffMs);
+    }
+
+    /** Restarts the activity cursor from the current high-water mark. */
+    private void resetActivity() {
+        activityGeneration++;
+        activityRow = -1;
+        activityId = "";
+        pollActivity();
+    }
+
+    private void schedulePoll(long delayMs) {
+        Handler h = handler;
+        if (h == null) return;
+        h.removeCallbacks(pollTask);
+        if (!webAlive && running) h.postDelayed(pollTask, delayMs);
+    }
+
+    /**
+     * HTTP fallback: polls /api/activity every 4s and notifies for new inbound
+     * messages. Runs independently of the WebSocket, so a half-open socket on
+     * a direct China -> US link no longer delays notifications by ~50s.
+     */
+    private void pollActivity() {
+        if (webAlive || !running) return;
+        SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String base = prefs.getString(KEY_BASE, "");
+        String token = prefs.getString(KEY_TOKEN, "");
+        OkHttpClient client = pollClient;
+        if (base.isEmpty() || token.isEmpty() || client == null) {
+            schedulePoll(4000);
+            return;
+        }
+        final int generation = activityGeneration;
+        final long row = activityRow;
+        final String id = activityId;
+        String url = base + "/api/activity" + (row >= 0
+            ? "?after=" + row + "&afterId=" + URLEncoder.encode(id == null ? "" : id, StandardCharsets.UTF_8)
+            : "");
+        Request request = new Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer " + token)
+            .build();
+        client.newCall(request).enqueue(new Callback() {
+            @Override
+            public void onFailure(Call call, IOException e) {
+                schedulePoll(4000);
+            }
+
+            @Override
+            public void onResponse(Call call, Response response) {
+                int count = 0;
+                try {
+                    if (response.isSuccessful() && response.body() != null) {
+                        String body = response.body().string();
+                        if (!webAlive && running && generation == activityGeneration) {
+                            JSONObject data = new JSONObject(body);
+                            JSONObject cursor = data.optJSONObject("cursor");
+                            if (cursor != null) {
+                                activityRow = cursor.optLong("row", activityRow);
+                                activityId = cursor.optString("id", activityId);
+                            }
+                            JSONArray messages = data.optJSONArray("messages");
+                            if (messages != null) {
+                                count = messages.length();
+                                for (int i = 0; i < count; i++) {
+                                    JSONObject item = messages.optJSONObject(i);
+                                    if (item == null) continue;
+                                    JSONObject message = item.optJSONObject("message");
+                                    if (message == null) continue;
+                                    handleIncoming(
+                                        item.optString("conversationId", ""),
+                                        item.optString("contactName", ""),
+                                        message,
+                                        item.optBoolean("muted", false),
+                                        item.optBoolean("isGroup", false),
+                                        false);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                    count = 0;
+                } finally {
+                    response.close();
+                }
+                schedulePoll(count >= 50 ? 300 : 4000);
+            }
+        });
     }
 
     private void handleFrame(String raw) {
@@ -174,38 +298,66 @@ public class KeepAliveService extends Service {
             }
             if (!"message.new".equals(type)) return;
             if (webAlive) return;
-            // The frame itself carries the mute state, so a stale local list
-            // cannot produce a notification for a muted chat.
-            if (evt.optBoolean("muted", false)) return;
             String conversationId = evt.optString("conversationId", "");
-            if (isMuted(conversationId)) return;
             JSONObject message = evt.optJSONObject("message");
             if (conversationId.isEmpty() || message == null) return;
-            if ("out".equals(message.optString("direction"))) return;
-            String id = strOrNull(message, "id");
-            long createdAt = message.optLong("createdAt", 0);
-            if (createdAt > 0 && createdAt < connectedAt) return;
-            if (id != null) {
-                synchronized (recentIds) {
-                    if (recentIds.contains(id)) return;
-                    recentIds.addFirst(id);
-                    while (recentIds.size() > 64) recentIds.removeLast();
-                }
-            }
-            // JSON null 会被 optString 读成字面量 "null"，必须显式排除。
-            String text = strOrNull(message, "translation");
-            if (text == null || text.isEmpty()) text = strOrNull(message, "text");
-            text = text == null ? "" : text.replaceAll("[\\x00-\\x1f]", "").replaceAll("\\s+", " ").trim();
-            if (text.isEmpty()) text = "收到新消息";
-            if (message.optBoolean("isGroup")) {
-                String sender = strOrNull(message, "senderName");
-                if (sender != null && !sender.isEmpty() && !"群成员".equals(sender)) text = sender + "：" + text;
-            }
-            String title = nameCache.get(conversationId);
-            postNotification(conversationId, title == null || title.isEmpty() ? "WA 客服台" : title, text);
+            boolean isGroup = evt.optBoolean("isGroup", message.optBoolean("isGroup", false));
+            handleIncoming(
+                conversationId,
+                evt.optString("contactName", ""),
+                message,
+                evt.optBoolean("muted", false),
+                isGroup,
+                true);
         } catch (Exception ignored) {
             /* 非消息帧（hello 等）直接忽略 */
         }
+    }
+
+    /**
+     * One notification path for both the socket and the HTTP poll. `id` dedup
+     * makes the two channels safe to run together: whichever sees a message
+     * first notifies, the other is a no-op.
+     */
+    private void handleIncoming(
+        String conversationId,
+        String contactName,
+        JSONObject message,
+        boolean muted,
+        boolean isGroup,
+        boolean checkConnectedAt
+    ) {
+        if (webAlive || !running) return;
+        if (conversationId == null || conversationId.isEmpty() || message == null) return;
+        // The frame itself carries the mute state, so a stale local list
+        // cannot produce a notification for a muted chat.
+        if (muted || isMuted(conversationId)) return;
+        if ("out".equals(message.optString("direction"))) return;
+        String id = strOrNull(message, "id");
+        long createdAt = message.optLong("createdAt", 0);
+        if (checkConnectedAt && createdAt > 0 && createdAt < connectedAt) return;
+        if (id != null) {
+            synchronized (recentIds) {
+                if (recentIds.contains(id)) return;
+                recentIds.addFirst(id);
+                while (recentIds.size() > 128) recentIds.removeLast();
+            }
+        }
+        if (contactName != null && !contactName.isEmpty()) {
+            synchronized (nameCache) { nameCache.put(conversationId, contactName); }
+        }
+        // JSON null 会被 optString 读成字面量 "null"，必须显式排除。
+        String text = strOrNull(message, "translation");
+        if (text == null || text.isEmpty()) text = strOrNull(message, "text");
+        text = text == null ? "" : text.replaceAll("[\\x00-\\x1f]", "").replaceAll("\\s+", " ").trim();
+        if (text.isEmpty()) text = "收到新消息";
+        if (isGroup) {
+            String sender = strOrNull(message, "senderName");
+            if (sender != null && !sender.isEmpty() && !"群成员".equals(sender)) text = sender + "：" + text;
+        }
+        String title;
+        synchronized (nameCache) { title = nameCache.get(conversationId); }
+        postNotification(conversationId, title == null || title.isEmpty() ? "WA 客服台" : title, text);
     }
 
     /** 静音会话清单（WebView 同步写进 prefs）：这些会话不弹原生通知。 */
@@ -246,31 +398,46 @@ public class KeepAliveService extends Service {
 
     /** 拉一次会话列表建立 id→名称缓存；此后收到新会话名字暂时用兜底标题。 */
     private void refreshNames() {
-        handler.post(() -> {
-            SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            String base = prefs.getString(KEY_BASE, "");
-            String token = prefs.getString(KEY_TOKEN, "");
-            if (base.isEmpty() || token.isEmpty()) return;
-            try {
-                Request request = new Request.Builder()
-                    .url(base + "/api/conversations")
-                    .header("Authorization", "Bearer " + token)
-                    .build();
-                Response response = httpClient.newCall(request).execute();
-                String body = response.body() == null ? "" : response.body().string();
-                response.close();
-                if (!response.isSuccessful()) return;
-                JSONArray list = new JSONArray(body);
-                synchronized (nameCache) { nameCache.clear(); }
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject conv = list.optJSONObject(i);
-                    if (conv == null) continue;
-                    JSONObject contact = conv.optJSONObject("contact");
-                    String name = contact == null ? "" : contact.optString("name", "");
-                    if (!name.isEmpty()) synchronized (nameCache) { nameCache.put(conv.optString("id", ""), name); }
-                }
-            } catch (Exception ignored) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String base = prefs.getString(KEY_BASE, "");
+        String token = prefs.getString(KEY_TOKEN, "");
+        OkHttpClient client = pollClient;
+        if (base.isEmpty() || token.isEmpty() || client == null) return;
+        Request request = new Request.Builder()
+            .url(base + "/api/conversations")
+            .header("Authorization", "Bearer " + token)
+            .build();
+        // Asynchronous with short timeouts: a slow direct link must never block
+        // the handler thread that reconnects the socket and polls messages.
+        client.newCall(request).enqueue(new Callback() {
+            @Override
+            public void onFailure(Call call, IOException e) {
                 /* 名字缓存失败时通知标题退化为「WA 客服台」 */
+            }
+
+            @Override
+            public void onResponse(Call call, Response response) {
+                try {
+                    if (!response.isSuccessful() || response.body() == null) return;
+                    String body = response.body().string();
+                    JSONArray list = new JSONArray(body);
+                    Map<String, String> names = new HashMap<>();
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject conv = list.optJSONObject(i);
+                        if (conv == null) continue;
+                        JSONObject contact = conv.optJSONObject("contact");
+                        String name = contact == null ? "" : contact.optString("name", "");
+                        if (!name.isEmpty()) names.put(conv.optString("id", ""), name);
+                    }
+                    synchronized (nameCache) {
+                        nameCache.clear();
+                        nameCache.putAll(names);
+                    }
+                } catch (Exception ignored) {
+                    /* 名字缓存失败时通知标题退化为「WA 客服台」 */
+                } finally {
+                    response.close();
+                }
             }
         });
     }
@@ -342,15 +509,23 @@ public class KeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
-        instance = null;
         running = false;
-        if (handler != null) handler.getLooper().quitSafely();
+        instance = null;
+        if (handler != null) {
+            handler.removeCallbacks(pollTask);
+            handler.getLooper().quitSafely();
+        }
         handler = null;
         closeCurrent();
         if (httpClient != null) {
             httpClient.dispatcher().executorService().shutdown();
             httpClient.connectionPool().evictAll();
             httpClient = null;
+        }
+        if (pollClient != null) {
+            pollClient.dispatcher().executorService().shutdown();
+            pollClient.connectionPool().evictAll();
+            pollClient = null;
         }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         wakeLock = null;

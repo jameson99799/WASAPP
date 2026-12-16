@@ -158,6 +158,10 @@ assert.match(String(indexRes.headers.get('cache-control') ?? ''), /no-store/, 'i
   // rows that arrived after the newest bubble, never the whole page every tick.
   // The extra message goes to the second chat so the group-chat UI steps below
   // see exactly the messages they always did.
+  // The HTTP activity fallback establishes a cursor before the next message;
+  // the poll after it must hand that message to the phone even without a socket.
+  const activityBaseline = await json('/activity');
+  assert.ok(Number.isInteger(activityBaseline.cursor?.row), 'activity poll starts with a cursor baseline');
   const cursorBody = JSON.stringify({ event: 'message.received', data: { id: 'recovery-cursor', chatId: '15550009391@c.us', type: 'text', text: 'Cursor new message', timestamp: Date.now() - 30_000 } });
   const cursorHook = await fetch(`${base}/api/webhooks/openwa/${account.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-OpenWA-Signature': `sha256=${createHmac('sha256', 'recovery-webhook-secret').update(cursorBody).digest('hex')}` }, body: cursorBody });
   assert.equal(cursorHook.status, 200);
@@ -173,6 +177,8 @@ assert.match(String(indexRes.headers.get('cache-control') ?? ''), /no-store/, 'i
   const added = await json(`/conversations/${second.id}/messages?after=${previous.createdAt}&afterId=${encodeURIComponent(previous.id)}&limit=200`);
   assert.ok(added.some((m) => m.waMessageId === 'recovery-cursor'), 'the cursor returns the new row');
   assert.ok(added.length < all.length, 'the cursor returns a delta, not the whole page');
+  const activityRows = await json(`/activity?after=${activityBaseline.cursor.row}&afterId=${encodeURIComponent(activityBaseline.cursor.id)}`);
+  assert.ok(activityRows.messages.some((item) => item.message?.waMessageId === 'recovery-cursor'), 'the activity poll delivers the new inbound message');
   const downloaded = await fetch(`${base}/api/messages/${zip.id}/media`, { headers });
   assert.equal(downloaded.status, 200);
   assert.match(downloaded.headers.get('content-type'), /application\/zip/);

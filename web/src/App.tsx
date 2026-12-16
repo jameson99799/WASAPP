@@ -958,24 +958,237 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     };
   }, [query, activeAccount]);
 
-  // Realtime channel
+  // Realtime channel: a WebSocket for instant frames plus a tiny HTTP activity
+  // poll. On a direct China → US link the socket often stalls silently (no
+  // close event, no frames); the poll keeps incoming messages, list previews
+  // and notifications flowing within seconds even while the socket is
+  // half-open, and the socket itself reconnects on a much shorter budget.
   useEffect(() => {
     if (!token) return;
     let closed = false;
     let socket: WebSocket | null = null;
     let retry: number | null = null;
-    let backoff = 3000;
+    let connectTimer: number | null = null;
+    let connectSeq = 0;
+    let backoff = 1000;
+    let activityCursor: { row: number; id: string } | null = null;
+    let activityBusy = false;
+    let activityEpoch = 0;
+    let staleListBusy = false;
+    let hiddenWhileActive = false;
+    const seenRealtimeIds = new Set<string>();
+    const rememberRealtimeId = (id: string) => {
+      if (!id) return;
+      seenRealtimeIds.add(id);
+      while (seenRealtimeIds.size > 500) {
+        const first = seenRealtimeIds.values().next().value;
+        if (first === undefined) break;
+        seenRealtimeIds.delete(first);
+      }
+    };
 
-    const attach = (socket: WebSocket) => {
-      socket.onopen = () => {
+    /** Applies one realtime event; also fed by the HTTP activity fallback. */
+    const handleRealtimeEvent = (evt: any) => {
+      if (evt.type === 'message.new' || evt.type === 'message.updated') {
+        const msg: Message = evt.message;
+        const active = activeRef.current;
+        const target = conversationsRef.current.find((c) => c.id === evt.conversationId);
+        const belongsToActive =
+          Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
+        const conversationId = belongsToActive && active ? active.id : evt.conversationId;
+        const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
+        if (evt.type === 'message.new') updateConversationPreview(scopedMessage);
+        if (belongsToActive || messagesCache.current.has(conversationId)) {
+          updateConversationMessages(conversationId, (prev) => {
+            if (evt.type === 'message.updated') {
+              return prev.map((m) => (m.id === msg.id ? scopedMessage : m));
+            }
+            // The server broadcasts the send the moment it lands, which races
+            // ahead of the HTTP response: reconcile the optimistic bubble by
+            // the clientRef (temp id) instead of showing two bubbles.
+            const clientRef = String((evt as any).clientRef ?? '');
+            if (clientRef) {
+              const pendingIndex = prev.findIndex((m) => m.id === clientRef);
+              if (pendingIndex >= 0) {
+                const next = [...prev];
+                next[pendingIndex] = scopedMessage;
+                return next;
+              }
+            }
+            // Webhook-driven sends carry no clientRef: fall back to matching
+            // the pending optimistic bubble by direction + identical text.
+            if (msg.direction === 'out') {
+              const pendingIndex = prev.findIndex(
+                (m) => m.status === 'pending' && m.direction === 'out' && m.text === msg.text && (m.waMessageId == null),
+              );
+              if (pendingIndex >= 0) {
+                const next = [...prev];
+                next[pendingIndex] = scopedMessage;
+                return next;
+              }
+            }
+            return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
+          });
+        }
+        if (evt.type === 'message.new' && msg.direction !== 'out') {
+          // The chat is on screen, so acknowledge it right away: otherwise the
+          // unread badge climbs while the operator is reading the conversation.
+          if (tabRef.current === 'chats' && !document.hidden && activeRef.current?.id === conversationId) {
+            scheduleReadReceipt(conversationId);
+          }
+          const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
+          // The frame carries the mute state, so a conversation muted from
+          // another device is respected even before the list refresh lands.
+          const muted = Boolean((evt as any).muted ?? conv?.muted);
+          if (muted) {
+            debouncedRefreshList();
+            return;
+          }
+          const msgAccount = String(evt.accountId ?? conv?.accountId ?? '');
+          // A message on another account is invisible in the current
+          // workspace, so notify even when the window is focused.
+          const otherAccount = Boolean(msgAccount) && msgAccount !== accountRef.current;
+          if (!document.hidden && document.hasFocus() && !otherAccount) {
+            debouncedRefreshList();
+            return;
+          }
+          const contactName = String(evt.contactName ?? conv?.contact.name ?? '新消息');
+          const account = accountsRef.current.find((a) => a.id === (evt.accountId ?? conv?.accountId));
+          const title = accountsRef.current.length > 1 && account ? `${contactName} · ${account.name}` : contactName;
+          notify(
+            title,
+            humanizeMessageText(msg.translation || msg.text),
+            { seed: msg.id, conversationId: evt.conversationId },
+          );
+        }
+        debouncedRefreshList();
+      } else if (evt.type === 'conversation.deleted') {
+        discardConversation(String(evt.conversationId));
+      } else if (evt.type === 'conversation.updated') {
+        // The frame carries the whole row (unread, pin, mute, archive), so a
+        // read on the PC clears this device's badge immediately instead of
+        // after the next list download. While this chat is the one on screen
+        // it cannot be unread, so never flash a badge on it.
+        const snapshot = (evt as any).conversation as Conversation | undefined;
+        if (snapshot?.id) {
+          const viewing =
+            !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === snapshot.id;
+          applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
+        }
+        debouncedRefreshList();
+      } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
+        debouncedRefreshList();
+        const evtConv = String((evt as any).conversationId ?? '');
+        const activeId = activeRef.current?.id ?? '';
+        if (!evtConv || !activeId || evtConv === activeId) {
+          void refreshActiveMessages().catch(() => {});
+        }
+      } else if (evt.type === 'sync.progress') {
+        debouncedRefreshList();
+        if (evt.job?.status === 'done' && activeRef.current?.id === evt.job.conversationId) {
+          void refreshActiveMessages().catch(() => {});
+        }
+      } else if (evt.type === 'sync.all') {
+        debouncedRefreshList();
+        if (evt.job && !evt.job.running) {
+          notify('同步完成', `${evt.job.completed ?? 0} 个会话 / ${evt.job.messages ?? 0} 条消息`);
+        }
+      } else if (evt.type === 'chat.typing' || evt.type === 'presence') {
+        // presence is the canonical channel (routes broadcasts it); chat.typing
+        // remains for older servers mid-upgrade.
+        const state = String(evt.state ?? '').toLowerCase();
+        if (state === 'paused' || state === 'available' || state === 'unavailable') {
+          setTyping(null);
+        } else if (/typing|composing|recording/.test(state)) {
+          const current = { conversationId: String(evt.conversationId), at: Date.now() };
+          setTyping(current);
+          window.setTimeout(() => {
+            setTyping((prev) =>
+              prev && prev.conversationId === current.conversationId && Date.now() - prev.at >= 3900 ? null : prev,
+            );
+          }, 4000);
+        }
+      } else if (evt.type === 'account.updated') {
+        // session.status / session.disconnected webhooks: keep the account chip
+        // honest without waiting for a full reload.
+        setAccounts((prev) =>
+          prev.map((a) => (a.id === (evt.accountId ?? evt.account?.id) ? { ...a, ...(evt.account ?? {}), status: String(evt.status ?? evt.account?.status ?? a.status) } : a)),
+        );
+      } else if (evt.type === 'account.restriction') {
+        showToast(
+          evt.active ? 'err' : 'ok',
+          evt.active
+            ? `WhatsApp 对该账号有限制：${evt.kind || ''} ${evt.code || ''}`.trim()
+            : 'WhatsApp 对账号的限制已解除',
+        );
+      } else if (evt.type === 'account.reconnect') {
+        showToast('err', `账号反复重连（第 ${evt.attempts ?? 0} 次），请检查网关或网络`);
+      } else if (evt.type === 'call.received') {
+        showToast('ok', `📞 来电：${evt.from ?? ''}${evt.isVideo ? '（视频）' : ''}`);
+      } else if (evt.type === 'call.ended') {
+        const outcome = String(evt.outcome ?? '');
+        showToast('ok', outcome === 'rejected' ? '已拒接的来电结束' : outcome === 'missed' ? '未接来电' : '来电已结束');
+      } else if (evt.type === 'group.join_request') {
+        showToast('ok', '有新的入群申请');
+      } else if (evt.type === 'translate.error') {
+        showToast('err', `翻译失败：${evt.error}`);
+      }
+    };
+
+    const clearRetry = () => {
+      if (retry) window.clearTimeout(retry);
+      retry = null;
+    };
+    const clearConnectTimer = () => {
+      if (connectTimer) window.clearTimeout(connectTimer);
+      connectTimer = null;
+    };
+    const dropSocket = () => {
+      const old = socket;
+      socket = null;
+      if (!old) return;
+      old.onopen = null;
+      old.onmessage = null;
+      old.onclose = null;
+      old.onerror = null;
+      try {
+        old.close();
+      } catch {
+        /* ignore */
+      }
+    };
+    const scheduleReconnect = () => {
+      if (closed || retry) return;
+      const wait = backoff;
+      // Short cap (8 s): on a lossy direct cross-border link a fresh TCP/TLS
+      // connection is often healthy long before a 30 s backoff would retry.
+      backoff = Math.min(Math.ceil(backoff * 1.6), 8000);
+      retry = window.setTimeout(() => {
+        retry = null;
+        connect();
+      }, wait);
+    };
+    const reconnectNow = () => {
+      if (closed) return;
+      connectSeq += 1;
+      clearRetry();
+      clearConnectTimer();
+      dropSocket();
+      connect();
+    };
+
+    const attach = (ws: WebSocket) => {
+      ws.onopen = () => {
+        if (closed || socket !== ws) return;
+        clearConnectTimer();
         lastWsFrameRef.current = Date.now();
-        backoff = 3000;
+        backoff = 1000;
         // Catch up on everything missed while the socket was down.
         void refreshConversations().catch(() => {});
         void refreshActiveMessages().catch(() => {});
       };
-      socket.onmessage = (event) => {
-        if (closed || getToken() !== token) return;
+      ws.onmessage = (event) => {
+        if (closed || socket !== ws || getToken() !== token) return;
         lastWsFrameRef.current = Date.now();
         let evt: any;
         try {
@@ -985,188 +1198,121 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
         // 面板（如群发日志）通过 window 事件订阅原始 WS 消息，与 App 内部处理解耦。
         window.dispatchEvent(new CustomEvent('wa-ws', { detail: evt }));
-        if (evt.type === 'message.new' || evt.type === 'message.updated') {
-          const msg: Message = evt.message;
-          const active = activeRef.current;
-          const target = conversationsRef.current.find((c) => c.id === evt.conversationId);
-          const belongsToActive =
-            Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
-          const conversationId = belongsToActive && active ? active.id : evt.conversationId;
-          const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
-          if (evt.type === 'message.new') updateConversationPreview(scopedMessage);
-          if (belongsToActive || messagesCache.current.has(conversationId)) {
-            updateConversationMessages(conversationId, (prev) => {
-              if (evt.type === 'message.updated') {
-                return prev.map((m) => (m.id === msg.id ? scopedMessage : m));
-              }
-              // The server broadcasts the send the moment it lands, which races
-              // ahead of the HTTP response: reconcile the optimistic bubble by
-              // the clientRef (temp id) instead of showing two bubbles.
-              const clientRef = String((evt as any).clientRef ?? '');
-              if (clientRef) {
-                const pendingIndex = prev.findIndex((m) => m.id === clientRef);
-                if (pendingIndex >= 0) {
-                  const next = [...prev];
-                  next[pendingIndex] = scopedMessage;
-                  return next;
-                }
-              }
-              // Webhook-driven sends carry no clientRef: fall back to matching
-              // the pending optimistic bubble by direction + identical text.
-              if (msg.direction === 'out') {
-                const pendingIndex = prev.findIndex(
-                  (m) => m.status === 'pending' && m.direction === 'out' && m.text === msg.text && (m.waMessageId == null),
-                );
-                if (pendingIndex >= 0) {
-                  const next = [...prev];
-                  next[pendingIndex] = scopedMessage;
-                  return next;
-                }
-              }
-              return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
-            });
-          }
-          if (evt.type === 'message.new' && msg.direction !== 'out') {
-            // The chat is on screen, so acknowledge it right away: otherwise the
-            // unread badge climbs while the operator is reading the conversation.
-            if (tabRef.current === 'chats' && !document.hidden && activeRef.current?.id === conversationId) {
-              scheduleReadReceipt(conversationId);
-            }
-            const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
-            // The frame carries the mute state, so a conversation muted from
-            // another device is respected even before the list refresh lands.
-            const muted = Boolean((evt as any).muted ?? conv?.muted);
-            if (muted) {
-              debouncedRefreshList();
-              return;
-            }
-            const msgAccount = String(evt.accountId ?? conv?.accountId ?? '');
-            // A message on another account is invisible in the current
-            // workspace, so notify even when the window is focused.
-            const otherAccount = Boolean(msgAccount) && msgAccount !== accountRef.current;
-            if (!document.hidden && document.hasFocus() && !otherAccount) {
-              debouncedRefreshList();
-              return;
-            }
-            const contactName = String(evt.contactName ?? conv?.contact.name ?? '新消息');
-            const account = accountsRef.current.find((a) => a.id === (evt.accountId ?? conv?.accountId));
-            const title = accountsRef.current.length > 1 && account ? `${contactName} · ${account.name}` : contactName;
-            notify(
-              title,
-              humanizeMessageText(msg.translation || msg.text),
-              { seed: msg.id, conversationId: evt.conversationId },
-            );
-          }
-          debouncedRefreshList();
-        } else if (evt.type === 'conversation.deleted') {
-          discardConversation(String(evt.conversationId));
-        } else if (evt.type === 'conversation.updated') {
-          // The frame carries the whole row (unread, pin, mute, archive), so a
-          // read on the PC clears this device's badge immediately instead of
-          // after the next list download. While this chat is the one on screen
-          // it cannot be unread, so never flash a badge on it.
-          const snapshot = (evt as any).conversation as Conversation | undefined;
-          if (snapshot?.id) {
-            const viewing =
-              !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === snapshot.id;
-            applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
-          }
-          debouncedRefreshList();
-        } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
-          debouncedRefreshList();
-          const evtConv = String((evt as any).conversationId ?? '');
-          const activeId = activeRef.current?.id ?? '';
-          if (!evtConv || !activeId || evtConv === activeId) {
-            void refreshActiveMessages().catch(() => {});
-          }
-        } else if (evt.type === 'sync.progress') {
-          debouncedRefreshList();
-          if (evt.job?.status === 'done' && activeRef.current?.id === evt.job.conversationId) {
-            void refreshActiveMessages().catch(() => {});
-          }
-        } else if (evt.type === 'sync.all') {
-          debouncedRefreshList();
-          if (evt.job && !evt.job.running) {
-            notify('同步完成', `${evt.job.completed ?? 0} 个会话 / ${evt.job.messages ?? 0} 条消息`);
-          }
-        } else if (evt.type === 'chat.typing' || evt.type === 'presence') {
-          // presence is the canonical channel (routes broadcasts it); chat.typing
-          // remains for older servers mid-upgrade.
-          const state = String(evt.state ?? '').toLowerCase();
-          if (state === 'paused' || state === 'available' || state === 'unavailable') {
-            setTyping(null);
-          } else if (/typing|composing|recording/.test(state)) {
-            const current = { conversationId: String(evt.conversationId), at: Date.now() };
-            setTyping(current);
-            window.setTimeout(() => {
-              setTyping((prev) =>
-                prev && prev.conversationId === current.conversationId && Date.now() - prev.at >= 3900 ? null : prev,
-              );
-            }, 4000);
-          }
-        } else if (evt.type === 'account.updated') {
-          // session.status / session.disconnected webhooks: keep the account chip
-          // honest without waiting for a full reload.
-          setAccounts((prev) =>
-            prev.map((a) => (a.id === (evt.accountId ?? evt.account?.id) ? { ...a, ...(evt.account ?? {}), status: String(evt.status ?? evt.account?.status ?? a.status) } : a)),
-          );
-        } else if (evt.type === 'account.restriction') {
-          showToast(
-            evt.active ? 'err' : 'ok',
-            evt.active
-              ? `WhatsApp 对该账号有限制：${evt.kind || ''} ${evt.code || ''}`.trim()
-              : 'WhatsApp 对账号的限制已解除',
-          );
-        } else if (evt.type === 'account.reconnect') {
-          showToast('err', `账号反复重连（第 ${evt.attempts ?? 0} 次），请检查网关或网络`);
-        } else if (evt.type === 'call.received') {
-          showToast('ok', `📞 来电：${evt.from ?? ''}${evt.isVideo ? '（视频）' : ''}`);
-        } else if (evt.type === 'call.ended') {
-          const outcome = String(evt.outcome ?? '');
-          showToast('ok', outcome === 'rejected' ? '已拒接的来电结束' : outcome === 'missed' ? '未接来电' : '来电已结束');
-        } else if (evt.type === 'group.join_request') {
-          showToast('ok', '有新的入群申请');
-        } else if (evt.type === 'translate.error') {
-          showToast('err', `翻译失败：${evt.error}`);
+        if (evt.type === 'message.new' && evt.message?.id) {
+          // WS and the activity poll may both deliver one message; whichever
+          // arrives first applies it and notifies once.
+          if (seenRealtimeIds.has(evt.message.id)) return;
+          rememberRealtimeId(String(evt.message.id));
         }
+        handleRealtimeEvent(evt);
       };
-      socket.onclose = () => {
-        if (closed) return;
-        // Exponential backoff: 3s → 30s cap, instead of hammering every 3s.
-        retry = window.setTimeout(connect, backoff);
-        backoff = Math.min(Math.ceil(backoff * 1.6), 30_000);
+      ws.onclose = () => {
+        if (closed || socket !== ws) return;
+        socket = null;
+        clearConnectTimer();
+        scheduleReconnect();
+      };
+      ws.onerror = () => {
+        if (closed || socket !== ws) return;
+        // Some browsers leave the socket CONNECTING/OPEN after a network reset;
+        // replace it instead of waiting for a browser-level timeout.
+        dropSocket();
+        scheduleReconnect();
       };
     };
 
     const connect = () => {
       if (closed) return;
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+      const seq = ++connectSeq;
       void wsUrl(token)
         .then((url) => {
-          if (closed) return;
-          socket = new WebSocket(url);
-          attach(socket);
+          if (closed || seq !== connectSeq) return;
+          dropSocket();
+          const ws = new WebSocket(url);
+          socket = ws;
+          attach(ws);
+          clearConnectTimer();
+          // A SYN/TLS handshake can hang far longer than a request timeout on a
+          // lossy route; open a fresh connection instead of waiting for the
+          // browser's handshake timeout.
+          connectTimer = window.setTimeout(() => {
+            if (closed || socket !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+            dropSocket();
+            scheduleReconnect();
+          }, 8000);
         })
         .catch(() => {
-          // A failed ticket request must not stop reconnection entirely.
-          if (closed) return;
-          retry = window.setTimeout(connect, backoff);
-          backoff = Math.min(Math.ceil(backoff * 1.6), 30_000);
+          if (closed || seq !== connectSeq) return;
+          scheduleReconnect();
         });
     };
 
-    // Keep NAT/proxy timeouts from silently dropping the idle socket, and use
-    // the pong as a liveness probe. A dropped half-open socket still reports
-    // OPEN; without this the client never reconnects and every realtime update
-    // falls back to the HTTP poll (the "PC sent, phone took 10+ seconds" bug).
-    const ping = window.setInterval(() => {
-      if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - lastWsFrameRef.current > 40_000) {
-        backoff = 1000;
-        try {
-          socket.close();
-        } catch {
-          /* onclose reconnects */
+    // HTTP fallback poll: only new inbound messages since the last ingestion
+    // cursor. It runs regardless of socket state, so a silently half-open
+    // socket costs seconds rather than the 40+ s old liveness probe.
+    const pollActivity = async () => {
+      if (closed || activityBusy) return;
+      activityBusy = true;
+      const epoch = activityEpoch;
+      try {
+        const query = activityCursor
+          ? `?after=${activityCursor.row}&afterId=${encodeURIComponent(activityCursor.id)}`
+          : '';
+        const data = await get<{ messages?: any[]; cursor?: { row?: number; id?: string } }>(`/activity${query}`, {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        });
+        if (closed || epoch !== activityEpoch || getToken() !== token) return;
+        const cursor = data?.cursor;
+        if (cursor && Number.isFinite(Number(cursor.row))) {
+          activityCursor = { row: Number(cursor.row), id: String(cursor.id ?? '') };
         }
+        for (const item of data?.messages ?? []) {
+          const message = item?.message;
+          if (!message?.id) continue;
+          const messageId = String(message.id);
+          if (seenRealtimeIds.has(messageId)) continue;
+          rememberRealtimeId(messageId);
+          handleRealtimeEvent({
+            type: 'message.new',
+            conversationId: item.conversationId ?? message.conversationId,
+            accountId: item.accountId,
+            contactName: item.contactName,
+            isGroup: Boolean(item.isGroup),
+            muted: Boolean(item.muted),
+            message,
+          });
+        }
+        // While the socket is silent, reconcile the rest of the list too
+        // (read/mute/archive/translation changes arrive as other events).
+        if (Date.now() - lastWsFrameRef.current > 10_000 && !staleListBusy) {
+          staleListBusy = true;
+          void refreshConversations().catch(() => {}).finally(() => {
+            staleListBusy = false;
+          });
+        }
+      } catch {
+        /* transient poll failure: the next tick retries */
+      } finally {
+        activityBusy = false;
+      }
+    };
+    const resetActivity = () => {
+      activityEpoch += 1;
+      activityCursor = null;
+      void pollActivity();
+    };
+    const activityTimer = window.setInterval(() => void pollActivity(), 3000);
+
+    // Keep NAT/proxy timeouts from silently dropping the idle socket, and use
+    // the pong as a liveness probe. 5 s ping + 12 s silence threshold: a
+    // half-open socket on a direct cross-border link is replaced in ~12 s
+    // instead of the old ~45 s, and the HTTP poll covers the gap.
+    const ping = window.setInterval(() => {
+      if (closed || !socket || socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastWsFrameRef.current > 12_000) {
+        reconnectNow();
         return;
       }
       try {
@@ -1174,57 +1320,66 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       } catch {
         /* next tick retries */
       }
-    }, 15_000);
+    }, 5000);
     // React immediately when the network comes back instead of waiting out the backoff.
     const onOnline = () => {
       if (closed) return;
-      if (retry) window.clearTimeout(retry);
-      retry = null;
-      connect();
+      resetActivity();
+      reconnectNow();
     };
     window.addEventListener('online', onOnline);
     // Phones suspend the WebView while backgrounded; when the operator comes
-    // back the old socket may be half-open until the server times it out
-    // (~60s). Wake up immediately: refresh the list and reconnect if needed.
+    // back the old socket may be half-open until the server times it out.
+    // Wake up immediately: refresh the list and reconnect if needed.
     const wake = () => {
       if (closed || document.hidden) return;
       void refreshConversations().catch(() => {});
+      void pollActivity();
       // Back from the background: a socket that stayed OPEN but went silent is
       // dead (the phone suspended the WebView). Rebuild it now instead of
       // waiting for the ping timeout to notice.
-      if (socket && socket.readyState === WebSocket.OPEN && Date.now() - lastWsFrameRef.current > 20_000) {
-        backoff = 1000;
-        try {
-          socket.close();
-        } catch {
-          /* onclose reconnects */
-        }
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) && Date.now() - lastWsFrameRef.current > 8000) {
+        reconnectNow();
         return;
       }
       if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
-        if (retry) window.clearTimeout(retry);
-        retry = null;
-        connect();
+        reconnectNow();
       }
     };
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenWhileActive = true;
+        return;
+      }
+      if (!hiddenWhileActive) return;
+      hiddenWhileActive = false;
+      // On Android the foreground service owns notifications while the WebView
+      // is in the background; replaying everything it already announced would
+      // duplicate notifications. Start the poll from a fresh baseline instead.
+      if (Capacitor.isNativePlatform()) resetActivity();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('focus', wake);
     window.addEventListener('pageshow', wake);
 
     connect();
+    void pollActivity();
     return () => {
       closed = true;
       if (retry) window.clearTimeout(retry);
+      clearConnectTimer();
       window.clearInterval(ping);
+      window.clearInterval(activityTimer);
       window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('focus', wake);
       window.removeEventListener('pageshow', wake);
-      socket?.close();
+      dropSocket();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
-
   async function openConversation(conv: Conversation) {
     if (deletedConversationIds.current.has(conv.id)) return;
     // A notification (or a deep link) may belong to another account. Switch the

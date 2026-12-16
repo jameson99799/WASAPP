@@ -1475,6 +1475,7 @@ export function ingest(accountId, event, opts = {}) {
             conversationId: conv.id,
             accountId: conv.account_id,
             contactName: conversationSnapshot?.contact?.name ?? null,
+            isGroup: Boolean(conv.is_group),
             muted: Boolean(conversationSnapshot?.muted),
             message: messageDto(row),
         });
@@ -2378,6 +2379,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         conversationId: conv.id,
         accountId: conv.account_id,
         contactName: conversationSnapshot?.contact?.name ?? null,
+        isGroup: Boolean(conv.is_group),
         muted: Boolean(conversationSnapshot?.muted),
         clientRef: file.clientId ?? null,
         message: messageDto(row),
@@ -2842,6 +2844,8 @@ export async function forwardMessageById(messageId, targetConversationId) {
         conversationId: target.id,
         accountId: target.account_id,
         contactName: conversationSnapshot?.contact?.name ?? null,
+        isGroup: Boolean(target.is_group),
+        muted: Boolean(conversationSnapshot?.muted),
         message: messageDto(row),
     });
     broadcast({ type: 'conversation.updated', conversation: conversationSnapshot });
@@ -4604,6 +4608,55 @@ export function listMessagesAfter(conversationId, afterCreatedAt, afterId = '', 
             ORDER BY created_at ASC, id ASC LIMIT ?`)
             .all(conversationId, after, cap));
     return rows.map(messageDto);
+}
+/**
+ * New inbound messages across an account, for the HTTP fallback poll that keeps
+ * phones receiving messages when the realtime socket is stalled on a lossy
+ * cross-border link.
+ *
+ * The cursor is SQLite's insertion rowid, not the WhatsApp `created_at`: a
+ * delayed/offline message can arrive with an old timestamp and must still be
+ * delivered. A first call without `afterRow` only returns the current high
+ * water mark, so enabling the poll never replays history as notifications.
+ */
+export function listAccountActivity(opts = {}) {
+    const db = getDb();
+    const accountId = opts.accountId ?? null;
+    const cap = Math.min(Math.max(Math.trunc(Number(opts.limit) || 100), 1), 200);
+    const afterRaw = opts.afterRow;
+    if (afterRaw === undefined || afterRaw === null || !Number.isFinite(Number(afterRaw))) {
+        const max = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS row FROM messages').get();
+        return { messages: [], cursor: { row: Number(max?.row ?? 0), id: '' } };
+    }
+    const afterRow = Math.max(0, Math.trunc(Number(afterRaw)));
+    const afterId = String(opts.afterId ?? '');
+    const rows = db
+        .prepare(`SELECT m.*, m.rowid AS _activity_rowid, c.is_group AS _conv_is_group, c.muted AS _conv_muted,
+              ct.name AS _contact_name
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         JOIN accounts a ON a.id = m.account_id AND COALESCE(a.archived, 0) = 0
+         LEFT JOIN contacts ct ON ct.id = c.contact_id
+        WHERE m.direction = 'in' AND m.type != 'revoked'
+          AND (? IS NULL OR m.account_id = ?)
+          AND (m.rowid > ? OR (? <> '' AND m.rowid = ? AND m.id <> ?))
+        ORDER BY m.rowid ASC LIMIT ?`)
+        .all(accountId, accountId, afterRow, afterId, afterRow, afterId, cap);
+    if (rows.length === 0)
+        return { messages: [], cursor: { row: afterRow, id: afterId } };
+    const messages = rows.map((row) => ({
+        conversationId: row.conversation_id,
+        accountId: row.account_id,
+        contactName: String(row._contact_name ?? ''),
+        isGroup: Boolean(row._conv_is_group),
+        muted: Boolean(row._conv_muted),
+        message: messageDto(row),
+    }));
+    const last = rows[rows.length - 1];
+    return {
+        messages,
+        cursor: { row: Number(last._activity_rowid ?? afterRow), id: last.id },
+    };
 }
 /** Messages flagged as pinned in this conversation (newest first). */
 export function listPinnedMessages(conversationId, limit = 5) {
