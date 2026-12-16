@@ -1158,7 +1158,15 @@ export const openWaProvider = {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
-        return postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-album`, { chatId, items });
+        // OpenWA accepts 2–30 photos; validating here fails fast instead of after
+        // uploading everything to the gateway.
+        if (!Array.isArray(items) || items.length < 2 || items.length > 30) {
+            throw new Error('相册需要 2–30 张图片');
+        }
+        // An album is N uploads and regularly passes 30 s. The spec warns that a
+        // client timeout followed by a retry sends the whole album twice, so use a
+        // long timeout AND the Idempotency-Key postSend adds.
+        return postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-album`, { chatId, items }, 180_000);
     },
     async pinMessage(account, chatId, messageId, durationSeconds) {
         const sessionId = String(account.config.sessionId ?? '');
@@ -1433,65 +1441,37 @@ export const openWaProvider = {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
-        const errors = [];
-        const enc = encodeURIComponent(sessionId);
-        const candidates = chatId
-            ? [
-                `/sessions/${enc}/catalog/${encodeURIComponent(chatId)}`,
-                `/sessions/${enc}/catalog?chatId=${encodeURIComponent(chatId)}`,
-            ]
-            : [`/sessions/${enc}/catalog`];
-        for (const url of candidates) {
-            try {
-                const data = await apiGet(account, url, 30_000, 1, 'fast');
-                if (data && typeof data === 'object')
-                    return data;
-                errors.push(`${url}: 空响应`);
-            }
-            catch (e) {
-                errors.push(`${url}: ${e?.message ?? '请求失败'}`);
-            }
-        }
-        throw new Error(`获取商品目录失败（${errors.join('；')}）。商品目录需要 WhatsApp Business 账号。`);
+        // OpenWA only exposes the session's OWN business catalog (GET /catalog).
+        // There is no endpoint for another merchant's catalog, so a chatId cannot
+        // be honoured; say so instead of guessing non-existent paths.
+        if (chatId)
+            throw new Error('OpenWA 只支持查看本账号的商品目录，无法查看其他商家的目录');
+        const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/catalog`, 30_000, 1, 'fast');
+        // A business without collections answers 200 with an empty body.
+        return data && typeof data === 'object' ? data : {};
     },
     async getCatalogProducts(account, chatId) {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
-        const errors = [];
+        if (chatId)
+            throw new Error('OpenWA 只支持查看本账号的商品目录，无法查看其他商家的目录');
         const enc = encodeURIComponent(sessionId);
-        const candidates = chatId
-            ? [
-                `/sessions/${enc}/catalog/${encodeURIComponent(chatId)}/products?limit=100`,
-                `/sessions/${enc}/catalog/${encodeURIComponent(chatId)}`,
-            ]
-            : [
-                `/sessions/${enc}/catalog/products?limit=100`,
-                `/sessions/${enc}/catalog`,
-            ];
-        for (const url of candidates) {
-            try {
-                const data = await apiGet(account, url, 30_000, 1, 'fast');
-                // OpenWA 可能返回 {products:[]} / {catalog:{products:[]}} / 数组
-                const list = Array.isArray(data?.products)
-                    ? data.products
-                    : Array.isArray(data?.catalog?.products)
-                        ? data.catalog.products
-                        : Array.isArray(data)
-                            ? data
-                            : [];
-                if (list.length > 0)
-                    return list;
-                // 明确的 products 数组（哪怕为空）也算成功：账号确实没有上架商品
-                if (Array.isArray(data?.products) || Array.isArray(data?.catalog?.products))
-                    return list;
-                errors.push(`${url}: 响应里没有商品列表`);
-            }
-            catch (e) {
-                errors.push(`${url}: ${e?.message ?? '请求失败'}`);
-            }
+        const all = [];
+        const limit = 100;
+        // GET /catalog/products is paginated (default 20 per page): reading only
+        // page 1 silently lost every product after the first page.
+        for (let page = 1; page <= 50; page += 1) {
+            const data = await apiGet(account, `/sessions/${enc}/catalog/products?page=${page}&limit=${limit}`, 30_000, 1, 'fast');
+            const list = Array.isArray(data?.products) ? data.products : Array.isArray(data) ? data : [];
+            all.push(...list);
+            const totalPages = Number(data?.pagination?.totalPages ?? 0);
+            if (!Array.isArray(data?.products) || list.length === 0)
+                break;
+            if (totalPages > 0 ? page >= totalPages : list.length < limit)
+                break;
         }
-        throw new Error(`获取商品列表失败（${errors.join('；')}）。商品目录需要 WhatsApp Business 账号，且商品已在目录中上架。`);
+        return all;
     },
     async updateProfileName(account, name) {
         const sessionId = String(account.config.sessionId ?? '');

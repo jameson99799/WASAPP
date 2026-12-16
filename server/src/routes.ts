@@ -3,7 +3,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, verifyToken, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, authContext, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
 import {
   accountDiagnostics,
   accountPairingCode,
@@ -44,7 +44,6 @@ import {
   getGroupJoinInfo,
   getLabel,
   getLabelChats,
-  getStatusDetail,
   joinGroup,
   listProviderTemplates,
   pinChat,
@@ -85,6 +84,7 @@ import {
   getChannelMessages,
   getCatalog,
   getCatalogProducts,
+  getCatalogProduct,
   getGlobalSyncJob,
   getGroupInvite,
   getGroupRequests,
@@ -1830,7 +1830,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     // it the proxy was an unauthenticated fetcher anyone could point at our
     // bandwidth and disk.
     const token = (req.query as any).token;
-    if (!verifyToken(typeof token === 'string' ? token : undefined)) {
+    // authContext (not verifyToken) so a revoked session stops working here
+    // too: deleting/unbinding a staff member must invalidate every endpoint.
+    if (!authContext(typeof token === 'string' ? token : undefined)) {
       return reply.code(401).send({ error: 'unauthorized' });
     }
     const raw = String((req.query as any).url ?? '');
@@ -3504,22 +3506,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     try {
       const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
       if (accountId === STAFF_DENIED) return reply;
-      const list = await getCatalogProducts(accountId ?? '', String((req.query as any).chatId ?? '') || undefined);
-      return list.find((p: any) => String(p.id) === String((req.params as any).productId)) ?? null;
-    } catch (e) {
-      return fail(reply, e);
-    }
-  });
-
-  // ---------- status detail ----------
-  app.get('/api/status/:id', async (req, reply) => {
-    try {
-      const accountId = scopedAccountId(req, reply, (req.query as any).accountId);
-      if (accountId === STAFF_DENIED) return reply;
-      return await getStatusDetail(
-        accountId ?? '',
-        String((req.params as any).id),
-      );
+      // Direct lookup: the old version downloaded the whole list and searched
+      // it locally, so any product past the first page was "not found".
+      return await getCatalogProduct(accountId ?? '', String((req.params as any).productId));
     } catch (e) {
       return fail(reply, e);
     }
@@ -3641,7 +3630,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.90',
+    version: '0.9.91',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

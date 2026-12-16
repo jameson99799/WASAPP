@@ -854,6 +854,16 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **资料页改版**（`Chat.tsx` / `Features.tsx` / `styles.css`）：联系人/群信息面板头部操作改成 WhatsApp Web 风格的绿色圆形按钮组（复制号码/刷新资料/话术）；「关于」（个人）与「群描述」（群组，含创建时间与创建者）独立成区；媒体/星标/静音/限时消息之间加灰色分区带，设置项改为「图标圆圈 + 名称 + 右侧数值/开关」；「我的资料」改为居中大头像（相机角标，点按更换）+ 昵称/签名表单。所有原有入口与保存逻辑不变。
     红线：**`@lid` 与 `@c.us` 绝不能用数字互相合并**；**只调用规范里存在的网关路径**；**语音动态必须先转成 Ogg/Opus**；**错误信息要暴露网关的第一条真实错误**。
     验证：服务端 **228/228**（新增：收件人归一化/命名空间不合并/同一联系人只留手机号形式，群 id 被排除），翻译性能 31/31，浏览器 **112/112**，冒烟通过。 APK 0.9.90 / code 139；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`FC1E44E3A334AA870E473AAF2F644A8FD267FE8AD63A2392DC1E5583817C38F7`。
+127. **商品目录选联系人必失败、商品超过一页缺失、默认密钥可登录、撤销的头像 token 仍有效、CORS 反射任意来源、相册超时重发、状态详情死接口、弹窗无 aria**（0.9.91）：
+    ① **商品目录**：OpenWA 只有本账号目录（`GET /catalog`、`/catalog/products`、`/catalog/products/:id`），没有查看其他商家目录的接口。前端删除了「查看谁的商品目录」选择器；provider 收到 `chatId` 时直接给出明确错误；商品列表按 `page/limit` 翻页直到 `pagination.totalPages`（原来只取第一页 100 条）；商品详情路由改为直接 `GET /catalog/products/:id`（原来拉全表本地 `find`，超过一页就返回 null）。
+    ② **默认密钥**：默认 `ACCESS_KEY=dev-key`、`TOKEN_SECRET=wa-crm-local-secret-change-me`。现在 `HOST` 不是回环地址（公网/`0.0.0.0`）且仍是默认值时**拒绝启动**并打印原因；`127.0.0.1`/`localhost` 开发不受影响。
+    ③ **头像代理**：鉴权从 `verifyToken` 改为 `authContext`，已撤销的会话（员工被删除/解绑）不能再通过 `/api/avatar?token=` 拉取头像。
+    ④ **CORS**：`origin: true`（反射任意 Origin）改为白名单：同源（无 Origin 头）、`https://localhost`、`capacitor://localhost`、`ionic://localhost`、`http(s)://localhost|127.0.0.1`（任意端口，开发）以及 `CORS_ORIGINS` 环境变量。
+    ⑤ **相册**：发送超时提高到 180 秒并使用 `Idempotency-Key`（`postSend`），本地先校验 2–30 张。规范明确警告相册常超过客户端 30 秒超时，重试会重复发送整套。
+    ⑥ **删除 `GET /api/status/:id`**：网关该参数是联系人 id、返回该联系人的全部动态，本地却传完整 status id，且前端从未调用。已删除路由与 `service.getStatusDetail`。
+    ⑦ **Sheet 可访问性**：容器增加 `role="dialog"`、`aria-modal="true"`、`aria-label`、`tabIndex=-1`；打开时聚焦面板，关闭时把焦点还给触发元素。
+    **仍未处理（记录在案）**：头像/动态媒体 URL 里的 30 天 token（#5）、`localStorage` 存 token（#7）、WebSocket 正常时仍 6 秒轮询（#10）、长聊天虚拟滚动（#11）、同步进度重启丢失（#12）、语音动态转码不可用仍发原文件（#14）、Cloud API 适配器残缺（#15）——属于设计级/大范围改动或已知取舍，需要单独排期。
+    验证：服务端 **231/231**（新增：目录翻两页拿到 3 件商品、详情直查、联系人目录被明确拒绝、相册 <2 张不访问网关、撤销 token 拉头像 401），浏览器 **112/112**，翻译性能 31/31，冒烟通过（新增 CORS 断言：`evil.example` 不反射、`https://localhost` 允许）。 APK 0.9.91 / code 140；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`13B2D56BEF33EB1F6E82E9A284E8F69DEC5A835FAFF505A17071FF57D0565CEC`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

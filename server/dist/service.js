@@ -4031,6 +4031,15 @@ export async function getCatalogProducts(accountId, chatId) {
     const provider = await providerFor(pa);
     return (await provider.getCatalogProducts?.(pa, chatId)) ?? [];
 }
+/** One catalog product by id (GET /catalog/products/:id, no full-list walk). */
+export async function getCatalogProduct(accountId, productId) {
+    const account = accountRow(accountId);
+    if (!account)
+        return null;
+    const pa = toProviderAccount(account);
+    const provider = await providerFor(pa);
+    return (await provider.getCatalogProduct?.(pa, productId)) ?? null;
+}
 export async function updateProfile(accountId, input) {
     const account = accountRow(accountId);
     if (!account)
@@ -4321,14 +4330,6 @@ export async function sendProviderTemplate(conversationId, input) {
         waMessageId: String(sent?.messageId ?? sent?.id ?? '') || undefined,
         isGroup: Boolean(conv.is_group),
     });
-}
-export async function getStatusDetail(accountId, statusId) {
-    const account = accountRow(accountId);
-    if (!account)
-        return null;
-    const pa = toProviderAccount(account);
-    const provider = await providerFor(pa);
-    return (await provider.getStatus?.(pa, statusId)) ?? null;
 }
 export async function setPresence(accountId, available) {
     const account = accountRow(accountId);

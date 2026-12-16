@@ -198,7 +198,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
   const [catalog, setCatalog] = useState<any>(null);
   const [products, setProducts] = useState<any[]>([]);
   const [targetConversation, setTargetConversation] = useState('');
-  const [catalogChat, setCatalogChat] = useState('');
+
 
   // local labels
   const [labels, setLabels] = useState<any[]>([]);
@@ -250,7 +250,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
    * 结果立即渲染（stale-while-revalidate），60 秒内不重复请求；手动点刷新
    * 才强制拉取。否则每次切到功能页都要白等网关。
    */
-  const cacheKey = `${accountId}:${tab}${tab === 'catalog' ? `:${catalogChat}` : ''}`;
+  const cacheKey = `${accountId}:${tab}`;
   const loadRequestRef = useRef(0);
 
   useEffect(() => () => { loadRequestRef.current++; }, []);
@@ -322,9 +322,11 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
           data.channelUnavailable = e.message;
         }
       } else if (tab === 'catalog') {
+        // OpenWA only exposes this session's own business catalog; there is
+        // no API for another merchant's catalog.
         const [info, list] = await Promise.all([
-          get<any>(`/catalog?accountId=${encodeURIComponent(accountId)}${catalogChat ? `&chatId=${encodeURIComponent(catalogChat)}` : ''}`).catch((e: any) => { throw e; }),
-          get<any[]>(`/catalog/products?accountId=${encodeURIComponent(accountId)}${catalogChat ? `&chatId=${encodeURIComponent(catalogChat)}` : ''}`),
+          get<any>(`/catalog?accountId=${encodeURIComponent(accountId)}`).catch((e: any) => { throw e; }),
+          get<any[]>(`/catalog/products?accountId=${encodeURIComponent(accountId)}`),
         ]);
         data.catalog = { info, products: Array.isArray(list) ? list : [] };
       } else if (tab === 'labels') {
@@ -1507,24 +1509,9 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 </div>
               </div>
               {catalog?.url && <p className="muted small">{catalog.url}</p>}
-              <Field label="查看谁的商品目录" hint="选“自己”= 本账号 Business 目录；选联系人 = 查看该商家的目录商品。">
-                <select
-                  className="input"
-                  value={catalogChat}
-                  onChange={(e) => {
-                    setCatalogChat(e.target.value);
-                    setProducts([]);
-                    void load({ force: true });
-                  }}
-                >
-                  <option value="">自己（本账号）</option>
-                  {accountConversations.map((conv) => (
-                    <option key={conv.id} value={conv.contact?.waId || conv.id}>
-                      {conv.contact?.name || conv.contact?.waId || conv.id}
-                    </option>
-                  ))}
-                </select>
-              </Field>
+              <p className="field-hint">
+                这里显示的是本账号 WhatsApp Business 目录。OpenWA 没有查看其他商家目录的接口，所以只能看自己的商品。
+              </p>
               <div className="feature-action-row">
                 <span className="muted small">发送到会话：</span>
                 <select

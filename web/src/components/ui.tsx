@@ -134,6 +134,7 @@ export function Sheet({
   // sheet opened by mistake had to be dismissed with the mouse (or the Android
   // back key). Registered only while open so no idle listener is left behind.
   const backdropPressed = React.useRef(false);
+  const sheetRef = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
     backdropPressed.current = false;
     if (!open) return undefined;
@@ -145,6 +146,14 @@ export function Sheet({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+  // Focus moves into the dialog when it opens and back to the trigger when it
+  // closes, so keyboard/screen-reader users are not left behind on the page.
+  React.useEffect(() => {
+    if (!open) return undefined;
+    const previous = document.activeElement as HTMLElement | null;
+    sheetRef.current?.focus();
+    return () => previous?.focus?.();
+  }, [open]);
   if (!open) return null;
   return (
     <div className="sheet-backdrop" onPointerDown={(e) => { backdropPressed.current = e.target === e.currentTarget; }} onClick={() => {
@@ -152,7 +161,15 @@ export function Sheet({
       backdropPressed.current = false;
       if (dismiss) onClose();
     }}>
-      <div className={`sheet ${tall ? 'sheet-tall' : ''}`} onClick={(e) => e.stopPropagation()}>
+      <div
+        className={`sheet ${tall ? 'sheet-tall' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title || '对话框'}
+        tabIndex={-1}
+        ref={sheetRef}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="sheet-grab" />
         {title && (
           <div className="sheet-head">

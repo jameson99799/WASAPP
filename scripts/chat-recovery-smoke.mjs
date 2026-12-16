@@ -93,6 +93,12 @@ try {
   // The microphone recorder lives on this origin: microphone=() in the policy
   // silently denied getUserMedia without ever prompting.
   const home = await fetch(base);
+// CORS is an explicit allow-list: the WebView origin is allowed, arbitrary
+// websites are not reflected any more.
+const evilCors = await fetch(`${base}/api/version`, { headers: { Origin: 'https://evil.example' } });
+assert.equal(evilCors.headers.get('access-control-allow-origin'), null, 'unknown origins are not reflected');
+const appCors = await fetch(`${base}/api/version`, { headers: { Origin: 'https://localhost' } });
+assert.equal(appCors.headers.get('access-control-allow-origin'), 'https://localhost');
   assert.match(String(home.headers.get('permissions-policy') ?? ''), /microphone=\(self\)/);
   assert.match(String(home.headers.get('content-security-policy') ?? ''), /script-src 'self' 'wasm-unsafe-eval'/, 'opus-recorder needs WebAssembly under CSP');
   assert.equal((await fetch(`${base}/api/conversations`)).status, 401);

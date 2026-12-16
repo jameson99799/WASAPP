@@ -18,7 +18,7 @@ process.env.WEBHOOK_SECRET = 'local-stability-webhook';
 
 const service = await import('../server/dist/service.js');
 const { getDb } = await import('../server/dist/db.js');
-const { issueToken, issueTokenFor } = await import('../server/dist/auth.js');
+const { issueToken, issueTokenFor, revokeStaffSessions } = await import('../server/dist/auth.js');
 const db = getDb();
 const require = createRequire(new URL('../server/package.json', import.meta.url));
 const app = require('fastify')();
@@ -80,6 +80,22 @@ const gateway = createServer(async (req, res) => {
   }
   if (action === 'media' && sub === 'convert') {
     res.end(JSON.stringify({ available: true }));
+    return;
+  }
+  if (action === 'catalog') {
+    if (sub === 'products' && parts[6]) {
+      res.end(JSON.stringify({ id: parts[6], name: 'Product ' + parts[6] }));
+      return;
+    }
+    if (sub === 'products') {
+      const page = Number(url.searchParams.get('page') ?? 1);
+      const products = page === 1
+        ? [{ id: 'PROD_1', name: 'One' }, { id: 'PROD_2', name: 'Two' }]
+        : [{ id: 'PROD_3', name: 'Three' }];
+      res.end(JSON.stringify({ products, pagination: { page, limit: 100, total: 3, totalPages: 2 } }));
+      return;
+    }
+    res.end(JSON.stringify({ id: 'cat-1', name: 'My Shop', productCount: 3, url: 'https://wa.me/c/1' }));
     return;
   }
   if (req.method === 'GET' && !action) {
@@ -667,4 +683,45 @@ test('webhook test/delete and dead-letter redrive reach the gateway', async () =
   response = await app.inject({ method: 'DELETE', url: `/api/accounts/${account.id}/webhooks/hook-9`, headers: authed });
   assert.equal(response.statusCode, 200);
   assert.equal(state.webhooks.length, 0);
+});
+
+test('the catalog pages through every product and detail is a direct lookup', async () => {
+  const account = openwaAccount('catalog', 'sess-catalog');
+  const products = await service.getCatalogProducts(account.id);
+  assert.deepEqual(products.map((p) => p.id), ['PROD_1', 'PROD_2', 'PROD_3']);
+  const catalog = await service.getCatalog(account.id);
+  assert.equal(catalog.name, 'My Shop');
+  await assert.rejects(service.getCatalog(account.id, '15550001111@c.us'), /只支持查看本账号的商品目录/);
+  const response = await app.inject({
+    method: 'GET',
+    url: `/api/catalog/products/PROD_3?accountId=${account.id}`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(JSON.parse(response.body).id, 'PROD_3');
+});
+
+test('an album with fewer than 2 photos is refused before hitting the gateway', async () => {
+  const { openWaProvider } = await import('../server/dist/providers/openwa.js');
+  const account = openwaAccount('album', 'sess-album');
+  const pa = service.toProviderAccount(getDb().prepare('SELECT * FROM accounts WHERE id = ?').get(account.id));
+  await assert.rejects(
+    openWaProvider.sendAlbum(pa, '15550001111@c.us', [{ base64: 'AA==', mimetype: 'image/jpeg' }]),
+    /2–30/,
+  );
+  assert.equal(sessions.get('sess-album').hits.length, 0, 'nothing reached the gateway');
+});
+
+test('a revoked staff token can no longer read the avatar proxy', async () => {
+  const account = openwaAccount('avatar-revoke', 'sess-avatar');
+  getDb()
+    .prepare('INSERT INTO staff_users (id, label, login_key, account_id, created_at) VALUES (?,?,?,?,?)')
+    .run('staff-avatar', 'staff avatar', 'key-avatar', account.id, Date.now());
+  const staffToken = issueTokenFor('staff', account.id, 'staff-avatar');
+  revokeStaffSessions(account.id, 'staff-avatar');
+  const response = await app.inject({
+    method: 'GET',
+    url: `/api/avatar?token=${encodeURIComponent(staffToken)}&url=${encodeURIComponent('https://pps.whatsapp.net/v/t61/avatar.jpg')}`,
+  });
+  assert.equal(response.statusCode, 401);
 });

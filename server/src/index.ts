@@ -33,8 +33,20 @@ function httpsOptions(): { cert: Buffer; key: Buffer } | undefined {
 const tls = httpsOptions();
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024, ...(tls ? { https: tls } : {}) });
 
+// The web app is served from this same origin, so CORS is only needed for
+// the Android/iOS WebView (https://localhost / capacitor://localhost) and a
+// local dev server. Reflecting any Origin let every website read API answers
+// with a stolen token; an explicit allow-list costs nothing.
+const extraCorsOrigins = String(process.env.CORS_ORIGINS ?? '')
+  .split(',')
+  .map((item) => item.trim())
+  .filter(Boolean);
+const corsOriginAllowed = (origin: string): boolean =>
+  extraCorsOrigins.includes(origin) ||
+  /^(capacitor|ionic):\/\/localhost$/i.test(origin) ||
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
 await app.register(cors, {
-  origin: true,
+  origin: (origin, cb) => cb(null, !origin || corsOriginAllowed(origin)),
   methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
 });
@@ -202,10 +214,20 @@ app.addHook('onSend', async (_req, reply, payload) => {
 
 restoreSyncJobs();
 recoverInterruptedBulkRuns();
-// A default access key / token secret means anybody who reads the repo can log
-// in. Warn loudly instead of failing (the local dev flow relies on the default).
-if (!process.env.ACCESS_KEY || !process.env.TOKEN_SECRET) {
-  app.log.warn('ACCESS_KEY / TOKEN_SECRET 未在 .env 中设置，正在使用默认值；公网部署请务必修改（settings 里的访问密钥优先于 .env）。');
+// A default access key / token secret means anybody who reads the repo can
+// log in (or forge a token). Local development keeps working because the
+// default only binds to loopback in practice; a public interface refuses to
+// start with them instead of quietly exposing a known key.
+const loopbackHost = ['127.0.0.1', 'localhost', '::1'].includes(config.host);
+const defaultSecrets = [
+  config.accessKey === 'dev-key' ? 'ACCESS_KEY 仍是默认值 dev-key' : '',
+  config.tokenSecret === 'wa-crm-local-secret-change-me' ? 'TOKEN_SECRET 仍是默认值' : '',
+].filter(Boolean);
+if (!loopbackHost && defaultSecrets.length > 0) {
+  app.log.error(
+    `拒绝启动：${defaultSecrets.join('；')}。请在 .env 或 systemd 环境变量里设置随机强密钥（ACCESS_KEY 至少 16 位，TOKEN_SECRET 至少 32 位），或设置 HOST=127.0.0.1 只允许本机访问。`,
+  );
+  process.exit(1);
 }
 
 await app.listen({ port: config.port, host: config.host });
