@@ -1368,6 +1368,19 @@ test('message polling applies edits even when message count and last ID stay the
   assert.match(await page.$eval('.messages', (el) => el.textContent), /Edited message A/);
 });
 
+test('a healthy WebSocket turns the 6s message poll into a 30s safety net', async (t) => {
+  const page = await pageFor(t);
+  let polls = 0;
+  page.on('request', (req) => { if (req.url().includes('/messages?limit=120')) polls += 1; });
+  await openChat(page, 'A');
+  for (let i = 0; i < 50 && ws.clients.size === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(ws.clients.size > 0, 'the fixture socket is connected');
+  await new Promise((resolve) => setTimeout(resolve, 7000));
+  assert.equal(polls, 1, `the safety net still runs once (saw ${polls})`);
+  await new Promise((resolve) => setTimeout(resolve, 6500));
+  assert.equal(polls, 1, `the next 6s tick is throttled while the socket is open (saw ${polls})`);
+});
+
 test('finished bulk task releases the send button and refreshes saved records', async (t) => {
   const page = await pageFor(t);
   scenario.active = { id: 'run-a', total: 1, ok: 0, failed: 0, interval: [5, 5] };

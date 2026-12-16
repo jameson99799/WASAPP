@@ -654,11 +654,17 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     messagesRef.current = messages;
   }, [messages]);
 
+  const wsOpenRef = useRef(false);
+  const lastPollAtRef = useRef(0);
   useEffect(() => {
     if (!activeConv) return;
     let cancelled = false;
     const tick = async () => {
       if (document.hidden) return;
+      // A healthy socket already delivers every change; this poll is only a
+      // safety net, so run it every 30s instead of every 6s while connected.
+      if (wsOpenRef.current && Date.now() - lastPollAtRef.current < 30_000) return;
+      lastPollAtRef.current = Date.now();
       try {
         const baseline = new Map(messagesRef.current.map((m) => [m.id, m]));
         const latest = await get<Message[]>(`/conversations/${activeConv.id}/messages?limit=120`);
@@ -837,6 +843,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
 
     const attach = (socket: WebSocket) => {
       socket.onopen = () => {
+        wsOpenRef.current = true;
         backoff = 3000;
         // Catch up on everything missed while the socket was down.
         void refreshConversations().catch(() => {});
@@ -982,6 +989,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
       };
       socket.onclose = () => {
+        wsOpenRef.current = false;
         if (closed) return;
         // Exponential backoff: 3s → 30s cap, instead of hammering every 3s.
         retry = window.setTimeout(connect, backoff);
@@ -1042,6 +1050,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     connect();
     return () => {
       closed = true;
+      wsOpenRef.current = false;
       if (retry) window.clearTimeout(retry);
       window.clearInterval(ping);
       window.removeEventListener('online', onOnline);

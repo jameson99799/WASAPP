@@ -53,16 +53,29 @@ await app.register(cors, {
 // gzip 压缩（不依赖 @fastify/compress —— 服务器部署 git pull 即可，无需 npm install）：
 // 只压缩 JSON/文本且 ≥1KB 的响应，媒体二进制和静态资源中的非文本跳过。
 // 手机弱网打开会话的载荷因此缩小 ~10-30 倍（详见 docs/TROUBLESHOOTING.md）。
+// Brotli 优先：同等质量下比 gzip 再小 15-25%，对跨境弱网首屏是实打实的字节。
 app.addHook('onSend', async (request, reply, payload) => {
   const existing = reply.getHeader('content-encoding');
   if (existing && String(existing) !== 'identity') return payload;
   const accept = String(request.headers['accept-encoding'] ?? '');
-  if (!/gzip/i.test(accept)) return payload;
   const type = String(reply.getHeader('content-type') ?? '');
   if (!/(json|text|javascript|xml)/i.test(type)) return payload;
   if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
   const raw = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
   if (raw.length < 1024) return payload;
+  if (/\bbr\b/.test(accept)) {
+    const br = await new Promise<Buffer>((resolve, reject) =>
+      zlib.brotliCompress(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }, (err, buf) => (err ? reject(err) : resolve(buf))),
+    ).catch(() => null);
+    if (br && br.length < raw.length) {
+      reply.header('content-encoding', 'br');
+      reply.removeHeader('etag');
+      reply.header('content-length', br.length);
+      return br;
+    }
+    // Brotli 不可用/无收益时回落 gzip
+  }
+  if (!/gzip/i.test(accept)) return payload;
   const gz = await new Promise<Buffer>((resolve, reject) =>
     zlib.gzip(raw, { level: 6 }, (err, buf) => (err ? reject(err) : resolve(buf))),
   );
@@ -159,8 +172,26 @@ if (fs.existsSync(config.webDist)) {
   await app.register(fastifyStatic, {
     root: config.webDist,
     wildcard: true,
+    // @fastify/static writes its own Cache-Control AFTER setHeaders (from the
+    // send options), overwriting ours with `public, max-age=0`. Disabling it
+    // makes setHeaders the single authority. preCompressed serves the .br/.gz
+    // siblings the web build generates — static files stream, so the onSend
+    // compression hook above can never compress them.
+    cacheControl: false,
+    preCompressed: true,
     setHeaders: (res: any, filePath: string) => {
-      if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-store, max-age=0');
+      const normalized = filePath.replace(/\\/g, '/');
+      if (normalized.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-store, max-age=0');
+      } else if (normalized.includes('/assets/')) {
+        // Vite 哈希文件名（内容变了名字就变）：一年强缓存。之前没设头时
+        // 每次回访都要回源校验（跨境弱网白白多几个 RTT）。
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else {
+        // 非哈希文件（pdf worker / encoderWorker / icon / manifest）：文件名
+        // 不变，必须回源校验（max-age=0 + ETag），不能吃强缓存。
+        res.setHeader('Cache-Control', 'public, max-age=0');
+      }
     },
   });
   app.setNotFoundHandler((req, reply) => {

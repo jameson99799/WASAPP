@@ -99,6 +99,16 @@ const evilCors = await fetch(`${base}/api/version`, { headers: { Origin: 'https:
 assert.equal(evilCors.headers.get('access-control-allow-origin'), null, 'unknown origins are not reflected');
 const appCors = await fetch(`${base}/api/version`, { headers: { Origin: 'https://localhost' } });
 assert.equal(appCors.headers.get('access-control-allow-origin'), 'https://localhost');
+// Hashed assets may be cached forever (one fewer RTT per asset on every
+// visit); index.html must never be cached or a deploy would pin old bundles.
+const indexHtml = await (await fetch(base)).text();
+const assetPath = (indexHtml.match(/\/assets\/[^"']+\.js/) ?? [])[0];
+assert.ok(assetPath, 'index.html references a hashed asset');
+const asset = await fetch(base + assetPath, { headers: { 'Accept-Encoding': 'br' } });
+assert.match(String(asset.headers.get('cache-control') ?? ''), /immutable/, 'hashed assets are immutable');
+assert.equal(asset.headers.get('content-encoding'), 'br', 'precompressed brotli is served');
+const indexRes = await fetch(base);
+assert.match(String(indexRes.headers.get('cache-control') ?? ''), /no-store/, 'index.html is never cached');
   assert.match(String(home.headers.get('permissions-policy') ?? ''), /microphone=\(self\)/);
   assert.match(String(home.headers.get('content-security-policy') ?? ''), /script-src 'self' 'wasm-unsafe-eval'/, 'opus-recorder needs WebAssembly under CSP');
   assert.equal((await fetch(`${base}/api/conversations`)).status, 401);

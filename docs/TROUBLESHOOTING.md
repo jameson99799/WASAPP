@@ -864,6 +864,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ⑦ **Sheet 可访问性**：容器增加 `role="dialog"`、`aria-modal="true"`、`aria-label`、`tabIndex=-1`；打开时聚焦面板，关闭时把焦点还给触发元素。
     **仍未处理（记录在案）**：头像/动态媒体 URL 里的 30 天 token（#5）、`localStorage` 存 token（#7）、WebSocket 正常时仍 6 秒轮询（#10）、长聊天虚拟滚动（#11）、同步进度重启丢失（#12）、语音动态转码不可用仍发原文件（#14）、Cloud API 适配器残缺（#15）——属于设计级/大范围改动或已知取舍，需要单独排期。
     验证：服务端 **231/231**（新增：目录翻两页拿到 3 件商品、详情直查、联系人目录被明确拒绝、相册 <2 张不访问网关、撤销 token 拉头像 401），浏览器 **112/112**，翻译性能 31/31，冒烟通过（新增 CORS 断言：`evil.example` 不反射、`https://localhost` 允许）。 APK 0.9.91 / code 140；包内 18 个网页文件与 `web/dist` 一致，根 APK SHA-256：`13B2D56BEF33EB1F6E82E9A284E8F69DEC5A835FAFF505A17071FF57D0565CEC`。
+128. **境内访问延迟大（已有域名+SSL 仍慢）**（0.9.92）：
+    ① **定性**：服务器在腾讯云国际站、境内直连跨境，瓶颈是线路（晚高峰国际段拥塞、三网回程质量不一）与单请求多次往返，不是带宽、不是 TLS 本身。HTTPS 已解决明文干扰（见下「v0.9.40 补充」），但解决不了跨境时延/丢包。先测再优化：境内三网分别 `curl -w` 看 DNS/TCP/TLS/TTFB/下载分段与晚高峰 `mtr` 丢包，区分是解析慢、握手慢还是回程丢包。
+    ② **本次代码侧已落地**：静态服务对 Vite 哈希资源（`/assets/*`）加 `Cache-Control: public, max-age=31536000, immutable`（此前只有 index.html 的 no-store，每次回访都回源校验；注意 @fastify/static 会在 setHeaders 之后写自己的 Cache-Control，必须传 `cacheControl:false` 才不被覆盖）。压缩优选 Brotli：API 响应由 onSend 钩子现压，但静态文件是流式发送、钩子根本压不到——改为构建时生成 `.gz/.br` 同名文件（`web/scripts/compress-dist.mjs`，已挂进 `npm run build`），服务端开 `preCompressed:true` 直接发文件；实测 app.js 503KB → gz 157KB / br 142KB。nginx 示例补 TLS 会话复用（`ssl_session_cache shared:SSL:10m`、1 天）与 HSTS。
+    ③ **服务器侧（不改代码）**：DNS 从 Cloudflare 免费解析换 DNSPod（TTL 60s，境内解析 10-20ms 级，CF 免费 DNS 境内经常 100ms+ 且不稳定）；内核开 BBR（`sysctl -w net.ipv4.tcp_congestion_control=bbr`，跨境丢包环境收益明显）；确认 nginx 实际在跑 HTTP/2（`curl -I https://域名/health` 看 `http/2`）。
+    ④ **线路侧（花钱见效，按序）**：腾讯云 EdgeOne 全球加速（免备案，TLS 在就近边缘终止、回源走优化骨干，哈希静态资源边缘强缓存）先灰度验证；或换香港 CN2 GIA/精品 BGP 机型（晚高峰差距最大）；有 ICP 备案条件时再考虑大陆轻量机做前置反代中转（TLS 在境内终止 + 与源站常驻 keepalive 长连接）。注意 OpenWA（Baileys）要连 WhatsApp，整站搬回大陆不可行——搬的只能是前置/加速层。
+    ⑤ **仍未做（需单独排期）**：WebSocket 正常时停掉 6 秒轮询（半开连接场景需配合服务端心跳探活再改，直接关有丢消息风险）；大视频走服务器中转下载（双程跨境，保可靠性优先于速度）。
+    红线：**不要为了提速关掉上游校验/把 API 走明文 HTTP**；**静态资源长缓存只给哈希文件名**，index.html 与根目录文件（worker/icon/manifest）不吃 immutable。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

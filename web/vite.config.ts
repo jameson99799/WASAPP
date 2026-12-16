@@ -13,10 +13,13 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     rollupOptions: {
+      // Content-hashed names: the server can then send
+      // Cache-Control: immutable for a year, so a returning visitor does zero
+      // revalidation requests (every revalidation costs a full RTT).
       output: {
-        entryFileNames: 'assets/app.js',
-        chunkFileNames: 'assets/[name].js',
-        assetFileNames: 'assets/[name][extname]',
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
       },
     },
   },

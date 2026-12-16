@@ -1,11 +1,11 @@
 {
   "name": "wa-crm-web",
-  "version": "0.9.91",
+  "version": "0.9.92",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && node scripts/compress-dist.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "cap:sync": "cap sync android",

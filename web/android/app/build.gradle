@@ -7,13 +7,13 @@ android {
         applicationId "com.wacrm.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 140
-        versionName "0.9.91"
+        versionCode 141
+        versionName "0.9.92"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
-            ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+            ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!*.br:!*.gz'
         }
     }
     buildTypes {
@@ -35,7 +35,7 @@ dependencies {
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
-    // 保活服务的后台 WebSocket 客户端（服务器心跳 30s，okhttp 自动回 pong）
+    // 淇濇椿鏈嶅姟鐨勫悗鍙?WebSocket 瀹㈡埛绔紙鏈嶅姟鍣ㄥ績璺?30s锛宱khttp 鑷姩鍥?pong锛?
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
