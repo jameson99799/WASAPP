@@ -3191,6 +3191,20 @@ test('the receipt sheet shows one row per member with their own state (A deliver
   assert.equal(memberRows.length, 2, 'one row per member, not two lists');
 });
 
+test('a numeric group subject is shown, not replaced by 群组', async (t) => {
+  const target = conversations[0];
+  const original = { name: target.contact.name, isGroup: target.isGroup };
+  target.contact.name = '222';
+  target.isGroup = true;
+  t.after(() => {
+    target.contact.name = original.name;
+    target.isGroup = original.isGroup;
+  });
+  const page = await pageFor(t);
+  const names = await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent || ''));
+  assert.ok(names.some((name) => name.includes('222')), JSON.stringify(names));
+});
+
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {
   const page = await pageFor(t, { staff: 'unbound', waitForConv: false });
   await rail(page, 0);

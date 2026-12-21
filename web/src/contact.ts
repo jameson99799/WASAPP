@@ -58,7 +58,11 @@ export function usableName(name: string | null | undefined): boolean {
 /** Title shown in the chat list and header, like WhatsApp Web. */
 export function contactTitle(contact: Contact | null | undefined, isGroup = false): string {
   if (!contact) return '';
-  if (isGroup) return usableName(contact.name) ? contact.name : '群组';
+  if (isGroup) {
+    // A group subject may legitimately be all digits ("222"): only reject
+    // empty/placeholder names here, never numeric ones.
+    return !isPlaceholderName(contact.name) ? contact.name : '群组';
+  }
   const digits = digitsOf(contact.waId);
   const unresolvedLid = Boolean(contact.lid && digits && digits === digitsOf(contact.lid));
   if (usableName(contact.name) && (contact.isMyContact || unresolvedLid)) return contact.name;

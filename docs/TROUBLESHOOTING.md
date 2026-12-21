@@ -953,6 +953,10 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **逐成员回执**：OpenWA 的 `MessageReceiptsResponseDto` 是 `{ delivery, read, played, deliveryRemaining, readRemaining, playedRemaining }`，每项 `{ participant, timestamp(秒) }`。0.9.104 只显示 delivery/read，且网关查询为空时显示一长行说明。现在：`getMessageReceipts()` 解析三类回执并写入 `message_receipts`（只升级），`played` 与剩余人数一起显示，说明文字删除（无数据只显示「暂无回执」）。
     红线：**懒加载图片不得用 `new Image()` 预取**；**回执只能升级**；**不得用说明文字代替缺失的数据**。
     验证：服务端 **265 项中 264 通过、1 项跳过**（新增网关 `delivery/read/played/*Remaining` 解析与持久化断言）；翻译性能 34/34；浏览器 **137/137**；冒烟 `ok: true`。APK 0.9.105 / code 153；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`、证书不变；根 APK 大小 5,649,238 字节，SHA-256：`D1141DF71F3FF2D047AC9DB74AC783383E6353C2DB36D7D9D2AFFE919EFEE77E`。
+142. **群名改成数字后不显示、群组能否查已读回执**（0.9.106）：
+    ① **数字群名被误杀**：0.9.104 的 `contactTitle()` 对所有会话都用 `usableName()`，而它包含 `isNumericName()`（数字名视为号码）。群名「222」因此被替换成「群组」。修复：群组分支只用 `isPlaceholderName()`（空、`null`、`undefined`、`群成员`、纯标点才算占位），数字群名原样显示；单聊继续把纯数字名当号码处理。
+    ② **群组已读回执能不能查**：OpenWA 0.41.2 规范明确写着 `GET /api/sessions/:sessionId/messages/:chatId/:messageId/receipts` **whatsapp-web.js only**，Baileys 返回 `501`；Baileys 的 `message.receipt` 是实时事件且必须显式订阅（`*` 不含它），网关不保存。所以：whatsapp-web.js 引擎可查 delivery/read/played 与 `*Remaining`；Baileys 只能靠实时事件，客服台已把它们写入 `message_receipts`（0.9.104），之后仍能显示，但无法向网关补查没收到的事件。这不是客服台的接口缺失。
+    验证：服务端 265 项中 264 通过、1 项跳过；浏览器 **138/138**（新增：群名「222」正常显示）；翻译性能在 0.9.105 为 34/34（本轮未改翻译）。APK 0.9.106 / code 154；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`、证书不变；根 APK 大小 5,649,276 字节，SHA-256：`0883C915C8B9854EFEA639E2FCB3F74D501407918D26EE607B4D961AAEF9D1A5`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。
