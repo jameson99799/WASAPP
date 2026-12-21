@@ -302,6 +302,7 @@ export function ConversationList(props: Props) {
           return (
             <button
               key={c.id}
+              data-conv-id={c.id}
               className={`conv ${activeId === c.id ? 'on' : ''} ${c.muted ? 'muted-chat' : ''} ${dropTargetId === c.id ? 'drop-target' : ''}`}
               title="点击打开；长按 3 秒、右键或按 Delete 删除会话记录；可直接把文件拖到这一行发送"
               onDragOver={(e) => {

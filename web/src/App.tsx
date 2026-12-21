@@ -1505,7 +1505,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (!conv || files.length === 0) return;
     incomingTicketRef.current += 1;
     setIncomingFiles({ convId: conv.id, files, ticket: incomingTicketRef.current });
-    void openConversation(conv);
+    // Already-open conversation stays mounted: just queue the preview without reloading its messages.
+    if (activeRef.current?.id !== conv.id) void openConversation(conv);
   }
   async function openConversation(conv: Conversation) {
     if (deletedConversationIds.current.has(conv.id)) return;

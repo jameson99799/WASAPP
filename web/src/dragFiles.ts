@@ -24,9 +24,10 @@ export function isFileDrag(data: DataTransfer | null | undefined): boolean {
   } catch {
     /* items may be unavailable until drop */
   }
-  // No text/link payload means it is almost certainly an OS file drag whose
-  // MIME type we do not recognise yet.
-  return types.length > 0 && !types.some((type) => type.startsWith('text/'));
+  // Some Windows apps / WebViews publish no types at all while hovering and
+  // only fill dataTransfer.files on drop. An empty type list is therefore a
+  // candidate file drag too; only text/link drags (text/* types) are skipped.
+  return !types.some((type) => type.startsWith('text/'));
 }
 
 /** Reads files from a drop, falling back to items for browsers that hide `.files`. */

@@ -2143,33 +2143,45 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   // Capture on window so child elements cannot swallow the event, and accept
   // Firefox ("application/x-moz-file") plus proprietary Windows drag types.
   useEffect(() => {
-    const insideChat = (target: EventTarget | null) =>
-      target instanceof Element && Boolean(target.closest('.chat-pane'));
+    // Accept drops anywhere in the app shell (chat, list background, rail),
+    // except over a conversation row which targets that conversation itself.
+    const insideApp = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest('.app'));
+    const overConversationRow = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest('.conv'));
+    const inEditable = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest('textarea, input, [contenteditable="true"]'));
+    // Claim every drag except plain text drags into the composer and drops on a
+    // conversation row: shell extensions occasionally attach text/uri-list to a
+    // file drag, and claiming lets us still read dataTransfer.files on drop.
+    const shouldClaim = (event: DragEvent) =>
+      insideApp(event.target) && !overConversationRow(event.target) && (isFileDrag(event.dataTransfer) || !inEditable(event.target));
     const resetDrag = () => setDragActive(false);
 
     const onDragEnter = (event: DragEvent) => {
-      if (!isFileDrag(event.dataTransfer) || !insideChat(event.target)) return;
+      if (!shouldClaim(event)) return;
       event.preventDefault();
-      setDragActive(true);
+      setDragActive(isFileDrag(event.dataTransfer));
     };
     const onDragOver = (event: DragEvent) => {
-      if (!isFileDrag(event.dataTransfer) || !insideChat(event.target)) return;
+      if (!shouldClaim(event)) return;
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
     };
     const onDragLeave = (event: DragEvent) => {
-      if (!isFileDrag(event.dataTransfer)) return;
       const next = event.relatedTarget;
-      if (next instanceof Element && next.closest('.chat-pane')) return;
+      // Moving within the app shell keeps the overlay; moving onto a
+      // conversation row hides it so that row's own highlight is visible.
+      if (next instanceof Element && next.closest('.app') && !next.closest('.conv')) return;
       resetDrag();
     };
     const onDrop = (event: DragEvent) => {
-      if (!isFileDrag(event.dataTransfer) || !insideChat(event.target)) return;
+      if (!shouldClaim(event)) return;
       event.preventDefault();
       resetDrag();
       const files = filesFromDataTransfer(event.dataTransfer);
       if (files.length > 0) addPendingFiles(files, 'media');
-      else onToast('err', '未能读取拖入的文件，请改用附件按钮选择');
+      else if (isFileDrag(event.dataTransfer)) onToast('err', '未能读取拖入的文件，请改用附件按钮选择');
     };
     const onDragEnd = () => resetDrag();
 
@@ -2620,7 +2632,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       {dragActive && (
         <div className="chat-drop-overlay" role="status">
           <strong>松开以发送文件</strong>
-          <small>图片、截图、PDF、表格、压缩包等都可以拖到这里</small>
+          <small>
+            当前会话：{contactTitle(conversation.contact, conversation.isGroup)} · 拖到左侧某个会话行可发给该会话，预览确认后才上传
+          </small>
         </div>
       )}
       <header className="chat-head">

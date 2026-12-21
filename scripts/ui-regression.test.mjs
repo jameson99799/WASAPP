@@ -3009,6 +3009,61 @@ test('dropping files on another conversation row opens that chat and queues them
   assert.equal(scenario.mediaUploads?.length ?? 0, before, 'row drop only previews until 发送');
 });
 
+test('a file drag with hidden types or a URI-only type list is still accepted', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const drag = (type, targetSel, types) => page.evaluate(({ eventType, sel, typeList }) => {
+    const file = new File(['hidden types'], '隐藏类型.pdf', { type: 'application/pdf' });
+    const transfer = new DataTransfer();
+    Object.defineProperty(transfer, 'types', { value: typeList });
+    Object.defineProperty(transfer, 'items', { value: [] });
+    Object.defineProperty(transfer, 'files', { value: eventType === 'drop' ? [file] : [] });
+    const target = document.querySelector(sel);
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, { eventType: type, sel: targetSel, typeList: types });
+  // Browser exposes no types at all until the drop: must still claim and show the overlay.
+  assert.equal(await drag('dragenter', '.messages', []), true);
+  assert.equal(await drag('dragover', '.messages', []), true);
+  await page.waitForSelector('.chat-drop-overlay');
+  assert.equal(await drag('drop', '.messages', []), true);
+  await page.waitForSelector('.attach-preview');
+  assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /隐藏类型\.pdf/);
+  await clickText(page, '.attach-preview button', '取消');
+  await page.waitForFunction(() => !document.querySelector('.attach-preview'));
+  // Shell extensions that tag a file drag as text/uri-list are claimed over non-editable areas too.
+  assert.equal(await drag('dragenter', '.messages', ['text/uri-list']), true);
+  assert.equal(await drag('dragover', '.messages', ['text/uri-list']), true);
+  await drag('drop', '.messages', ['text/uri-list']);
+  await page.waitForSelector('.attach-preview');
+  assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /隐藏类型\.pdf/);
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'nothing uploads before 发送');
+});
+
+test('a file dragged over the list pane background is accepted by the open chat', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const dispatch = (type) => page.evaluate((eventType) => {
+    const target = document.querySelector('.list-pane');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['list bg'], '列表背景.txt', { type: 'text/plain' }));
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, type);
+  assert.equal(await dispatch('dragenter'), true);
+  assert.equal(await dispatch('dragover'), true);
+  await page.waitForSelector('.chat-drop-overlay');
+  assert.match(await page.$eval('.chat-drop-overlay', (el) => el.textContent || ''), /Customer A/);
+  await dispatch('drop');
+  await page.waitForSelector('.attach-preview');
+  assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /列表背景\.txt/);
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'still only previews until 发送');
+});
+
 test('a real Chromium file drag (CDP) over the message list shows the overlay and previews the file', async (t) => {
   const page = await pageFor(t);
   await openChat(page, 'A');
