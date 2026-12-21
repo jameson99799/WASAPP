@@ -1525,10 +1525,19 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   async function react(messageId: string, emoji: string) {
     setReactFor(null);
+    // Optimistic chip: the gateway round-trip can take seconds on a slow link,
+    // and waiting for it made the reaction look ignored. Replaced by the
+    // server row on success, restored on failure.
+    const before = messages.find((m) => m.id === messageId) ?? null;
+    if (before) {
+      const others = (before.reactions ?? []).filter((r) => r?.senderId !== 'me' && r?.emoji);
+      onMessageUpdated({ ...before, reactions: [...others, { senderId: 'me', emoji }] });
+    }
     try {
       const updated = await post<Message>(`/messages/${messageId}/react`, { emoji });
       onMessageUpdated(updated);
     } catch (e: any) {
+      if (before) onMessageUpdated(before);
       onToast('err', e.message);
     }
   }

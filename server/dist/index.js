@@ -6,8 +6,10 @@ import multipart from '@fastify/multipart';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { config } from './config.js';
-import { consumeWsTicket, authContext, authContextFromRequest } from './auth.js';
+import { consumeWsTicket, authContext } from './auth.js';
 import { registerRoutes } from './routes.js';
+import { registerRateLimit } from './rateLimit.js';
+import { registerAuthGuard } from './authGuard.js';
 import { ensureWebhooks, recoverInterruptedBulkRuns, restoreSyncJobs, startAccountStatusMonitor, startMaintenance } from './service.js';
 import { addClient } from './ws.js';
 /**
@@ -123,20 +125,21 @@ app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, 
         done(error, undefined);
     }
 });
-// Auth guard: everything under /api except login + webhooks needs a Bearer token.
-app.addHook('preHandler', async (req, reply) => {
-    const url = req.raw.url ?? '';
-    if (!url.startsWith('/api/'))
-        return;
-    if (url.startsWith('/api/auth/login') || url.startsWith('/api/webhooks/') || url.startsWith('/api/avatar') || url.startsWith('/api/public-config') || url.startsWith('/api/version'))
-        return;
-    if (!authContextFromRequest(req.headers, req.query?.token)) {
-        return reply.code(401).send({ error: 'unauthorized' });
-    }
+// Throttle the API per client (in-process, no extra dependency). Webhook
+// deliveries from the gateway are exempt so inbound messages are never dropped.
+// The gateway itself also rate-limits; this protects the CRM from a leaked
+// token or a runaway tab hammering it.
+registerRateLimit(app, {
+    max: Number(process.env.API_RATE_LIMIT_MAX) > 0 ? Number(process.env.API_RATE_LIMIT_MAX) : 1200,
+    windowMs: Number(process.env.API_RATE_LIMIT_WINDOW_MS) > 0 ? Number(process.env.API_RATE_LIMIT_WINDOW_MS) : 60_000,
+    trustProxy: process.env.TRUST_PROXY === '1',
 });
+// Auth guard: everything under /api except login + webhooks needs a Bearer
+// token (or, for URL-based media reads, a short-lived media ticket).
+registerAuthGuard(app);
 await registerRoutes(app);
-// Realtime channel for the app. Prefers a single-use ticket (see auth.issueWsTicket)
-// and still accepts the legacy `?token=` for older clients.
+// Realtime channel for the app. The handshake uses a single-use ticket (see
+// auth.issueWsTicket); the session token is never accepted in the URL.
 //
 // Auth runs in `preValidation` so a bad/consumed ticket is refused with a real
 // 401 before the upgrade. Closing after `open` instead would look like a flaky
@@ -146,14 +149,11 @@ app.get('/ws', {
     preValidation: async (req, reply) => {
         const query = req.query ?? {};
         const ticket = typeof query.ticket === 'string' ? query.ticket : undefined;
-        const bearer = typeof query.token === 'string' ? query.token : undefined;
         const ticketAuth = consumeWsTicket(ticket);
-        const token = ticketAuth?.token ?? bearer;
-        const context = ticketAuth ?? authContext(token);
-        if (!context) {
+        if (!ticketAuth) {
             return reply.code(401).send({ error: 'unauthorized' });
         }
-        req.waAuthToken = token;
+        req.waAuthToken = ticketAuth.token;
     },
 }, (socket, req) => {
     const token = req.waAuthToken;

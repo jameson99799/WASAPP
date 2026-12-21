@@ -28,26 +28,18 @@ export function setToken(next: string | null): void {
  * WebSocket URL. Browsers cannot set an Authorization header on a WebSocket, so
  * the handshake uses a short-lived single-use ticket instead of the bearer
  * token — that keeps the long-lived secret out of proxy/access logs.
- * Falls back to `?token=` if the ticket endpoint is unavailable.
  */
 export async function wsUrl(tokenValue: string): Promise<string> {
-  let ticket = '';
-  try {
-    const res = await fetch(`${apiBase}/api/ws-ticket`, {
-      method: 'POST',
-      headers: tokenValue ? { Authorization: `Bearer ${tokenValue}` } : {},
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { ticket?: string };
-      ticket = String(data?.ticket ?? '');
-    }
-  } catch {
-    /* fall back to the token */
-  }
-  const query = ticket
-    ? `ticket=${encodeURIComponent(ticket)}`
-    : `token=${encodeURIComponent(tokenValue)}`;
+  const res = await fetch(`${apiBase}/api/ws-ticket`, {
+    method: 'POST',
+    headers: tokenValue ? { Authorization: `Bearer ${tokenValue}` } : {},
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!res.ok) throw new Error(`无法获取 WebSocket 凭证（${res.status}）`);
+  const data = (await res.json()) as { ticket?: string };
+  const ticket = String(data?.ticket ?? '');
+  if (!ticket) throw new Error('无法获取 WebSocket 凭证');
+  const query = `ticket=${encodeURIComponent(ticket)}`;
   if (apiBase) {
     const u = new URL(apiBase);
     const proto = u.protocol === 'https:' ? 'wss' : 'ws';

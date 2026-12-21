@@ -63,7 +63,8 @@ const request = async (method, url, token = admin, body) => {
 const WebSocket = require('ws');
 const sockets = [];
 const connect = async (token) => {
-  const socket = new WebSocket(base.replace('http:', 'ws:') + '/ws?token=' + encodeURIComponent(token));
+  const ticket = await request('POST', '/api/ws-ticket', token);
+  const socket = new WebSocket(base.replace('http:', 'ws:') + '/ws?ticket=' + encodeURIComponent(ticket.body.ticket));
   const events = [];
   socket.on('message', (data) => events.push(JSON.parse(data)));
   sockets.push(socket);
@@ -157,8 +158,11 @@ test('unbound staff cannot inspect AI config and overview stays scoped', async (
   assert.equal(overview.body.accounts, 1);
   assert.equal(overview.body.conversations, 1);
 });
-test('query bearer WS tickets inherit staff scope and reject revocation before consumption', async () => {
-  const response = await request('POST', '/api/ws-ticket?token=' + encodeURIComponent(bound), null);
+test('WS tickets inherit staff scope and reject revocation before consumption', async () => {
+  // The long-lived token is no longer accepted in the query string.
+  const legacy = await request('POST', '/api/ws-ticket?token=' + encodeURIComponent(bound), null);
+  assert.equal(legacy.status, 401);
+  const response = await request('POST', '/api/ws-ticket', bound);
   assert.equal(response.status, 200);
   // Tickets belong to the actual server process: exercise its WS handshake.
   const socket = new WebSocket(base.replace('http:', 'ws:') + '/ws?ticket=' + response.body.ticket);

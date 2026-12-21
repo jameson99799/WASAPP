@@ -1,0 +1,49 @@
+# GitHub Actions CI.
+# GitHub refuses to accept workflow files pushed with an OAuth token that lacks
+# the "workflow" scope, so this file lives under deploy/. Copy it to
+# .github/workflows/ci.yml through the GitHub web UI (Add file → Create new file),
+# or push it after granting the token the workflow scope.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            web/package-lock.json
+      - name: Install server dependencies
+        run: npm ci
+        working-directory: server
+      - name: Install web dependencies
+        run: npm ci
+        working-directory: web
+      - name: Typecheck and build server
+        run: npm run build
+        working-directory: server
+      - name: Typecheck and build web
+        run: npm run build
+        working-directory: web
+      - name: Server regression tests
+        env:
+          OPENWA_READ_INTERVAL_MS: '0'
+          LOCALAPPDATA: /tmp
+        run: |
+          files=$(ls scripts/*.test.mjs | grep -v -e ui-regression -e translation-performance)
+          node --test --test-timeout=120000 $files
+      - name: Translation performance regression
+        env:
+          AI_CONCURRENCY: '2'
+          LOCALAPPDATA: /tmp
+        run: node --test scripts/translation-performance-regression.test.mjs

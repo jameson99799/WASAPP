@@ -2,8 +2,8 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, authContext, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
-import { accountDiagnostics, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
+import { accountDiagnostics, updateAccountSessionConfig, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
@@ -131,7 +131,7 @@ export async function registerRoutes(app) {
      * may be unset until the staff member creates their own WhatsApp account.
      */
     function authOf(req) {
-        const context = authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token);
+        const context = req.mediaTicketContext ?? authContextFromRequest(req.headers ?? {});
         if (!context)
             throw Object.assign(new Error('unauthorized'), { statusCode: 401 });
         return context;
@@ -426,6 +426,19 @@ export async function registerRoutes(app) {
             return denyStaff(reply);
         try {
             return await stopAccountSession(String(req.params.id));
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // Session knobs on the gateway (auto-reject calls, link previews, reconnect
+    // attempts). Staff may tune the account they are bound to.
+    app.patch('/api/accounts/:id/session-config', async (req, reply) => {
+        const own = staffAccountId(req);
+        if (own !== undefined && own !== String(req.params.id))
+            return denyStaff(reply);
+        try {
+            return await updateAccountSessionConfig(String(req.params.id), (req.body ?? {}));
         }
         catch (e) {
             return fail(reply, e);
@@ -1108,8 +1121,19 @@ export async function registerRoutes(app) {
     });
     /** Single-use ticket so the WebSocket URL does not carry the bearer token. */
     app.post('/api/ws-ticket', async (req) => {
-        const bearer = tokenFromRequest(req.headers, req.query?.token);
+        const bearer = tokenFromRequest(req.headers);
         return { ticket: issueWsTicket(bearer) };
+    });
+    // URL-safe credential for <img> avatars and plain media download links. The
+    // ticket is media-only and revalidated against the live session on each use,
+    // so the 30-day session token never has to appear in a URL or access log.
+    app.post('/api/media-ticket', async (req, reply) => {
+        try {
+            return issueMediaTicket(tokenFromRequest(req.headers));
+        }
+        catch {
+            return reply.code(401).send({ error: 'unauthorized' });
+        }
     });
     app.get('/api/conversations/:id/search', async (req, reply) => {
         const own = staffAccountId(req);
@@ -1783,14 +1807,11 @@ export async function registerRoutes(app) {
     // image stays the same.
     const avatarInFlight = new Map();
     app.get('/api/avatar', async (req, reply) => {
-        // <img src> cannot send an Authorization header, so this route sits outside
-        // the Bearer guard and takes the token as a query parameter instead. Without
-        // it the proxy was an unauthenticated fetcher anyone could point at our
-        // bandwidth and disk.
-        const token = req.query.token;
-        // authContext (not verifyToken) so a revoked session stops working here
-        // too: deleting/unbinding a staff member must invalidate every endpoint.
-        if (!authContext(typeof token === 'string' ? token : undefined)) {
+        // <img src> cannot send an Authorization header, so this route accepts a
+        // short-lived media ticket (or a Bearer token from an API client). The
+        // long-lived session token is never read from the URL.
+        const context = req.mediaTicketContext ?? authContextFromRequest(req.headers);
+        if (!context) {
             return reply.code(401).send({ error: 'unauthorized' });
         }
         const raw = String(req.query.url ?? '');
@@ -2158,6 +2179,13 @@ export async function registerRoutes(app) {
                     ? data.reactions
                     : null;
                 if (snapshot) {
+                    // A snapshot lists the senders the gateway knows about. Keep our own
+                    // local reaction across it: the gateway may omit the linked account
+                    // from the snapshot, and dropping 'me' made a just-added chip vanish
+                    // whenever somebody else reacted. If the snapshot already carries the
+                    // same emoji (our reaction echoed under our own jid), do not add a
+                    // second entry.
+                    const own = map.me;
                     for (const key of Object.keys(map))
                         delete map[key];
                     for (const [sender, emoji] of Object.entries(snapshot)) {
@@ -2165,6 +2193,8 @@ export async function registerRoutes(app) {
                         if (value)
                             map[String(sender)] = value;
                     }
+                    if (own && !Object.values(map).includes(own))
+                        map.me = own;
                 }
                 else {
                     const sender = String(data.senderId ?? data.participant ?? data.author ?? '').trim();
@@ -2198,13 +2228,15 @@ export async function registerRoutes(app) {
             return { ok: true };
         }
         // ---- session lifecycle: keep the account chip honest -------------------
-        if (eventName === 'session.status' || eventName === 'session.disconnected' || eventName === 'session.authenticated') {
+        if (eventName === 'session.status' || eventName === 'session.disconnected' || eventName === 'session.authenticated' || eventName === 'session.qr') {
             const data = payload.data ?? {};
             const status = eventName === 'session.disconnected'
                 ? 'disconnected'
                 : eventName === 'session.authenticated'
                     ? 'connected'
-                    : String(data.status ?? 'unknown').trim().toLowerCase();
+                    : eventName === 'session.qr'
+                        ? 'qr_ready'
+                        : String(data.status ?? 'unknown').trim().toLowerCase();
             // Only known wire states may overwrite the stored status; an unexpected
             // token would paint the account as "unknown" and look like flapping.
             const known = ['created', 'initializing', 'qr_ready', 'authenticating', 'ready', 'connected',
@@ -3680,7 +3712,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.100',
+        version: '0.9.102',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

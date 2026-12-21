@@ -18,7 +18,7 @@ process.env.WEBHOOK_SECRET = 'local-stability-webhook';
 
 const service = await import('../server/dist/service.js');
 const { getDb } = await import('../server/dist/db.js');
-const { issueToken, issueTokenFor, revokeStaffSessions } = await import('../server/dist/auth.js');
+const { issueToken, issueTokenFor, issueMediaTicket, revokeStaffSessions } = await import('../server/dist/auth.js');
 const db = getDb();
 const require = createRequire(new URL('../server/package.json', import.meta.url));
 const app = require('fastify')();
@@ -42,6 +42,14 @@ const gateway = createServer(async (req, res) => {
   const sub = parts[5] ?? '';
   const state = sessions.get(sessionId);
   res.setHeader('content-type', 'application/json');
+  if (parts[2] === 'health') {
+    res.end(JSON.stringify({ status: 'ok', uptime: 3600, memory: { heapUsed: 1048576 } }));
+    return;
+  }
+  if (parts[2] === 'sessions' && parts[3] === 'stats' && parts[4] === 'overview') {
+    res.end(JSON.stringify({ sessions: 2, messages: 99 }));
+    return;
+  }
   if (parts[2] === 'sessions' && !sessionId && req.method === 'GET') {
     res.end(JSON.stringify([...sessions.entries()].map(([id, st]) => ({
       id, name: st.name ?? id, status: st.status, phone: st.phone ?? null, engineLoaded: true,
@@ -139,6 +147,15 @@ const gateway = createServer(async (req, res) => {
       return;
     }
     res.end(JSON.stringify({ id: 'hook-1', url: '', events: [] }));
+    return;
+  }
+  if (action === 'config') {
+    state.configPatch = raw ? JSON.parse(raw) : null;
+    res.end(JSON.stringify({
+      autoRejectCalls: state.configPatch?.autoRejectCalls ?? false,
+      linkPreview: state.configPatch?.linkPreview ?? true,
+      maxReconnectAttempts: state.configPatch?.maxReconnectAttempts ?? 5,
+    }));
     return;
   }
   res.end('{}');
@@ -575,6 +592,28 @@ test('group reactions keep one entry per sender instead of overwriting each othe
   assert.equal(response.statusCode, 200);
   row = readRow();
   assert.deepEqual(JSON.parse(row.reactions_json), { '222@c.us': '❤️', '333@c.us': '😂' });
+
+  // Our own local reaction survives a snapshot that does not mention us:
+  // previously the wholesale replace deleted 'me' and the chip disappeared
+  // whenever somebody else reacted.
+  getDb()
+    .prepare('UPDATE messages SET reactions_json = ? WHERE wa_message_id = ?')
+    .run(JSON.stringify({ '222@c.us': '❤️', me: '🔥' }), waId);
+  await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reactions: { '222@c.us': '❤️' } },
+  });
+  row = readRow();
+  assert.deepEqual(JSON.parse(row.reactions_json), { '222@c.us': '❤️', me: '🔥' });
+
+  // If the snapshot already carries the same emoji (our reaction echoed under
+  // our own jid), 'me' is not duplicated.
+  await webhookPost(account.id, {
+    event: 'message.reaction',
+    data: { messageId: waId, chatId, reactions: { '222@c.us': '❤️', '999@c.us': '🔥' } },
+  });
+  row = readRow();
+  assert.deepEqual(JSON.parse(row.reactions_json), { '222@c.us': '❤️', '999@c.us': '🔥' });
 });
 
 test('1:1 reactions from the customer and our own account coexist', async () => {
@@ -624,6 +663,34 @@ test('diagnostics lists gateway sessions, webhooks and the transcoder state', as
   assert.ok(body.gatewaySessions.some((item) => item.id === 'sess-orphan' && item.current === false));
   assert.equal(body.mediaConversion.available, true);
   assert.equal(body.webhooks[0].id, 'hook-1');
+  assert.equal(body.gatewayHealth.status, 'ok');
+  assert.equal(body.gatewayStats.sessions, 2);
+  assert.equal(body.sessionConfig.maxReconnectAttempts, 5);
+});
+
+test('session config knobs are writable and only the documented fields are forwarded', async () => {
+  const account = openwaAccount('ops-config', 'sess-config');
+  sessions.set('sess-config', { status: 'ready', hits: [] });
+  let response = await app.inject({
+    method: 'PATCH',
+    url: `/api/accounts/${account.id}/session-config`,
+    headers: { authorization: `Bearer ${adminToken}` },
+    payload: { autoRejectCalls: true, linkPreview: false, maxReconnectAttempts: 7, danger: 'ignored' },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(sessions.get('sess-config').configPatch, {
+    autoRejectCalls: true,
+    linkPreview: false,
+    maxReconnectAttempts: 7,
+  });
+  response = await app.inject({
+    method: 'PATCH',
+    url: `/api/accounts/${account.id}/session-config`,
+    headers: { authorization: `Bearer ${adminToken}` },
+    payload: { maxReconnectAttempts: 999 },
+  });
+  assert.equal(response.statusCode, 400);
+  assert.match(JSON.parse(response.body).error, /0–100/);
 });
 
 test('orphan gateway sessions can be deleted, the account session cannot', async () => {
@@ -712,16 +779,26 @@ test('an album with fewer than 2 photos is refused before hitting the gateway', 
   assert.equal(sessions.get('sess-album').hits.length, 0, 'nothing reached the gateway');
 });
 
-test('a revoked staff token can no longer read the avatar proxy', async () => {
+test('a revoked staff login can no longer read the avatar proxy', async () => {
   const account = openwaAccount('avatar-revoke', 'sess-avatar');
   getDb()
     .prepare('INSERT INTO staff_users (id, label, login_key, account_id, created_at) VALUES (?,?,?,?,?)')
     .run('staff-avatar', 'staff avatar', 'key-avatar', account.id, Date.now());
   const staffToken = issueTokenFor('staff', account.id, 'staff-avatar');
+  const { ticket } = issueMediaTicket(staffToken);
   revokeStaffSessions(account.id, 'staff-avatar');
-  const response = await app.inject({
+  // The invalid bearer keeps the app-level hook from injecting the admin token.
+  const headers = { authorization: 'Bearer invalid' };
+  const ticketed = await app.inject({
+    method: 'GET',
+    url: `/api/avatar?ticket=${encodeURIComponent(ticket)}&url=${encodeURIComponent('https://pps.whatsapp.net/v/t61/avatar.jpg')}`,
+    headers,
+  });
+  assert.equal(ticketed.statusCode, 401, 'revoking the login kills its media ticket');
+  const legacy = await app.inject({
     method: 'GET',
     url: `/api/avatar?token=${encodeURIComponent(staffToken)}&url=${encodeURIComponent('https://pps.whatsapp.net/v/t61/avatar.jpg')}`,
+    headers,
   });
-  assert.equal(response.statusCode, 401);
+  assert.equal(legacy.statusCode, 401, 'the session token is no longer accepted from the URL');
 });

@@ -347,6 +347,26 @@ const server = createServer(async (req, res) => {
       result = state.failSave ? { error: 'Fixture save failed' } : {};
       if (!state.failSave) (state.contents ??= {})[input.accountId] = input;
     }
+    else if (/^\/messages\/[^/]+\/react$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      (state.reactRequests ??= []).push({ id, emoji: input.emoji });
+      if (state.failReact) {
+        status = 502;
+        result = { error: '回应失败（fixture）' };
+      } else {
+        const found = Object.values(state.messages).flat().find((m) => m.id === id);
+        if (!found) {
+          status = 404;
+          result = { error: 'message not found' };
+        } else {
+          found.reactions = [
+            ...(found.reactions ?? []).filter((r) => r.senderId !== 'me'),
+            { senderId: 'me', emoji: input.emoji },
+          ];
+          result = found;
+        }
+      }
+    }
     else if (/^\/messages\/[^/]+\/media$/.test(endpoint) && req.method === 'GET') {
       state.mediaReads = (state.mediaReads ?? 0) + 1;
       (state.mediaRequests ??= []).push(`${endpoint}${url.search}`);
@@ -3084,6 +3104,32 @@ test('a real Chromium file drag (CDP) over the message list shows the overlay an
   await client.send('Input.dispatchDragEvent', { type: 'drop', x: box.x, y: box.y, data });
   await page.waitForSelector('.attach-preview');
   assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /CDP报价单\.pdf/);
+});
+
+test('reacting from the message menu shows the chip immediately and after confirmation', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.hover('[data-mid="chat-a-message"]');
+  await page.click('[data-mid="chat-a-message"] .msg-act[title="更多操作"]');
+  await clickText(page, '.menu-list button', '表情回应');
+  await page.waitForSelector('.react-row');
+  await page.click('.react-row button');
+  await page.waitForSelector('.msg-row.has-reaction .bubble-reaction');
+  assert.match(await page.$eval('.bubble-reaction', (el) => el.textContent || ''), /👍/);
+  assert.deepEqual(scenario.reactRequests, [{ id: 'chat-a-message', emoji: '👍' }]);
+});
+
+test('a failed reaction restores the message and reports the error', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  scenario.failReact = true;
+  await page.hover('[data-mid="chat-a-message"]');
+  await page.click('[data-mid="chat-a-message"] .msg-act[title="更多操作"]');
+  await clickText(page, '.menu-list button', '表情回应');
+  await page.waitForSelector('.react-row');
+  await page.click('.react-row button');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('回应失败'));
+  assert.equal(await page.$('.msg-row.has-reaction'), null, 'the optimistic chip is rolled back');
 });
 
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {

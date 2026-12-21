@@ -3,9 +3,10 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, authContext, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, mediaTicketContext, authContext, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
 import {
   accountDiagnostics,
+  updateAccountSessionConfig,
   accountPairingCode,
   accountQr,
   accountRow,
@@ -311,7 +312,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
    * may be unset until the staff member creates their own WhatsApp account.
    */
   function authOf(req: any) {
-    const context = authContextFromRequest(req.headers ?? {}, (req.query ?? {}).token);
+    const context =
+      (req as any).mediaTicketContext ?? authContextFromRequest(req.headers ?? {});
     if (!context) throw Object.assign(new Error('unauthorized'), { statusCode: 401 });
     return context;
   }
@@ -586,6 +588,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (own !== undefined && own !== String((req.params as any).id)) return denyStaff(reply);
     try {
       return await stopAccountSession(String((req.params as any).id));
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // Session knobs on the gateway (auto-reject calls, link previews, reconnect
+  // attempts). Staff may tune the account they are bound to.
+  app.patch('/api/accounts/:id/session-config', async (req, reply) => {
+    const own = staffAccountId(req);
+    if (own !== undefined && own !== String((req.params as any).id)) return denyStaff(reply);
+    try {
+      return await updateAccountSessionConfig(String((req.params as any).id), (req.body ?? {}) as any);
     } catch (e) {
       return fail(reply, e);
     }
@@ -1219,8 +1233,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   /** Single-use ticket so the WebSocket URL does not carry the bearer token. */
   app.post('/api/ws-ticket', async (req) => {
-    const bearer = tokenFromRequest(req.headers, (req.query as any)?.token);
+    const bearer = tokenFromRequest(req.headers);
     return { ticket: issueWsTicket(bearer) };
+  });
+
+  // URL-safe credential for <img> avatars and plain media download links. The
+  // ticket is media-only and revalidated against the live session on each use,
+  // so the 30-day session token never has to appear in a URL or access log.
+  app.post('/api/media-ticket', async (req, reply) => {
+    try {
+      return issueMediaTicket(tokenFromRequest(req.headers));
+    } catch {
+      return reply.code(401).send({ error: 'unauthorized' });
+    }
   });
 
   app.get('/api/conversations/:id/search', async (req, reply) => {
@@ -1897,14 +1922,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   const avatarInFlight = new Map<string, Promise<{ bytes: Buffer; contentType: string }>>();
 
   app.get('/api/avatar', async (req, reply) => {
-    // <img src> cannot send an Authorization header, so this route sits outside
-    // the Bearer guard and takes the token as a query parameter instead. Without
-    // it the proxy was an unauthenticated fetcher anyone could point at our
-    // bandwidth and disk.
-    const token = (req.query as any).token;
-    // authContext (not verifyToken) so a revoked session stops working here
-    // too: deleting/unbinding a staff member must invalidate every endpoint.
-    if (!authContext(typeof token === 'string' ? token : undefined)) {
+    // <img src> cannot send an Authorization header, so this route accepts a
+    // short-lived media ticket (or a Bearer token from an API client). The
+    // long-lived session token is never read from the URL.
+    const context =
+      (req as any).mediaTicketContext ?? authContextFromRequest(req.headers);
+    if (!context) {
       return reply.code(401).send({ error: 'unauthorized' });
     }
     const raw = String((req.query as any).url ?? '');
@@ -2264,11 +2287,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           ? data.reactions
           : null;
         if (snapshot) {
+          // A snapshot lists the senders the gateway knows about. Keep our own
+          // local reaction across it: the gateway may omit the linked account
+          // from the snapshot, and dropping 'me' made a just-added chip vanish
+          // whenever somebody else reacted. If the snapshot already carries the
+          // same emoji (our reaction echoed under our own jid), do not add a
+          // second entry.
+          const own = map.me;
           for (const key of Object.keys(map)) delete map[key];
           for (const [sender, emoji] of Object.entries(snapshot)) {
             const value = String(emoji ?? '').trim();
             if (value) map[String(sender)] = value;
           }
+          if (own && !Object.values(map).includes(own)) map.me = own;
         } else {
           const sender = String(data.senderId ?? data.participant ?? data.author ?? '').trim();
           const convInfo = db
@@ -2303,14 +2334,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // ---- session lifecycle: keep the account chip honest -------------------
-    if (eventName === 'session.status' || eventName === 'session.disconnected' || eventName === 'session.authenticated') {
+    if (eventName === 'session.status' || eventName === 'session.disconnected' || eventName === 'session.authenticated' || eventName === 'session.qr') {
       const data = payload.data ?? {};
       const status =
         eventName === 'session.disconnected'
           ? 'disconnected'
           : eventName === 'session.authenticated'
             ? 'connected'
-            : String(data.status ?? 'unknown').trim().toLowerCase();
+            : eventName === 'session.qr'
+              ? 'qr_ready'
+              : String(data.status ?? 'unknown').trim().toLowerCase();
       // Only known wire states may overwrite the stored status; an unexpected
       // token would paint the account as "unknown" and look like flapping.
       const known = ['created', 'initializing', 'qr_ready', 'authenticating', 'ready', 'connected',
@@ -3707,7 +3740,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.100',
+    version: '0.9.102',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

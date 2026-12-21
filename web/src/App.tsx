@@ -16,6 +16,7 @@ import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
 import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
 import { humanizeMessageText } from './messageText';
+import { clearMediaTicket, ensureMediaTicket } from './mediaTicket';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
@@ -352,6 +353,8 @@ export default function App() {
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
   const [typing, setTyping] = useState<{ conversationId: string; at: number } | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  // Bumped when a fresh media ticket arrives so avatar URLs re-render with it.
+  const [, setMediaTicketTick] = useState(0);
   const [listWidth, setListWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('wa-crm-list-width'));
     return Number.isFinite(saved) && saved >= 300 ? Math.min(saved, 620) : 384;
@@ -390,6 +393,29 @@ export default function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
+
+  // Mint and refresh the media-only URL ticket (avatars, download links). The
+  // long-lived session token must never be appended to a URL again.
+  useEffect(() => {
+    if (!token) return undefined;
+    let alive = true;
+    const refresh = () => {
+      void ensureMediaTicket().then((ticket) => {
+        if (alive && ticket) setMediaTicketTick((n) => n + 1);
+      });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 6 * 60 * 60 * 1000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [token]);
 
   /** Desktop notifications currently on screen, grouped by conversation. */
   const desktopNotificationsRef = useRef<Map<string, Notification[]>>(new Map());
@@ -1928,6 +1954,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
 
   function logout() {
     void setKeepAlive(false).catch(() => {});
+    clearMediaTicket();
     setToken(null);
     setTokenState('');
     clearWorkspace();

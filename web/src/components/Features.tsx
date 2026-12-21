@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { del, get, getApiBase, getToken, post, put } from '../api';
+import { del, get, getApiBase, post, put } from '../api';
+import { mediaTicketQuery } from '../mediaTicket';
 import type { Account, Conversation } from '../types';
 import { formatPhone } from '../contact';
 import { Avatar, Field, Sheet } from './ui';
@@ -502,7 +503,7 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
   function statusMediaUrl(status: any): string {
     return `${getApiBase()}/api/status/${encodeURIComponent(status.id)}/media?accountId=${encodeURIComponent(
       accountId,
-    )}&token=${encodeURIComponent(getToken())}`;
+    )}${mediaTicketQuery('&')}`;
   }
 
   /* ----------------------------------------------------------- channels --- */

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { del, get, getApiBase, patch, post, put } from '../api';
+import { mediaTicketQuery } from '../mediaTicket';
 import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
@@ -694,7 +695,7 @@ function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', t
                           <span className="badge-soft">{m.direction === 'out' ? '我' : '客户'}</span>
                           <span>{m.type === 'revoked' ? '[已撤回]' : (m.translation || m.text || `[${m.type}]`)}</span>
                           {m.type !== 'text' && m.type !== 'revoked' && (
-                            <a href={`${getApiBase()}/api/messages/${m.id}/media?token=${encodeURIComponent(localStorage.getItem('wa_token') ?? '')}`} target="_blank" rel="noreferrer" className="muted small">查看文件</a>
+                            <a href={`${getApiBase()}/api/messages/${m.id}/media${mediaTicketQuery('?')}`} target="_blank" rel="noreferrer" className="muted small">查看文件</a>
                           )}
                         </div>
                       ))}
@@ -917,7 +918,16 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     webhooksError: string;
     mediaConversion: { available: boolean } | null;
     mediaConversionError: string;
+    gatewayHealth: any | null;
+    gatewayHealthError: string;
+    gatewayStats: any | null;
+    gatewayStatsError: string;
+    sessionConfig: any | null;
+    sessionConfigError: string;
   } | null>(null);
+  const [diagConfig, setDiagConfig] = useState<{ autoRejectCalls: boolean; linkPreview: boolean; maxReconnectAttempts: string }>(
+    { autoRejectCalls: false, linkPreview: true, maxReconnectAttempts: '5' },
+  );
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagAction, setDiagAction] = useState('');
   const [diagFailures, setDiagFailures] = useState<{ loaded: boolean; loading: boolean; error: string; rows: any[]; redrive: any }>(
@@ -954,6 +964,12 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
         ['网关转码', d.mediaConversion
           ? (d.mediaConversion.available ? '可用' : '未开启或 ffmpeg 不可用')
           : (d.mediaConversionError || '未知')],
+        ['网关健康', d.gatewayHealth
+          ? `运行 ${Math.floor(Number(d.gatewayHealth.uptime ?? 0) / 3600)} 小时${d.gatewayHealth.memory ? ` · 内存 ${Math.round(Number(d.gatewayHealth.memory.heapUsed ?? 0) / 1048576)}MB` : ''}`
+          : (d.gatewayHealthError || '未知')],
+        ['网关统计', d.gatewayStats
+          ? `${d.gatewayStats.sessions ?? d.gatewayStats.total ?? '?'} 个会话 · ${d.gatewayStats.messages ?? d.gatewayStats.totalMessages ?? '?'} 条消息`
+          : (d.gatewayStatsError || '未知')],
       ];
       setDiag({
         accountId: acc.id,
@@ -965,7 +981,20 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
         webhooksError: d.webhooksError ?? '',
         mediaConversion: d.mediaConversion ?? null,
         mediaConversionError: d.mediaConversionError ?? '',
+        gatewayHealth: d.gatewayHealth ?? null,
+        gatewayHealthError: d.gatewayHealthError ?? '',
+        gatewayStats: d.gatewayStats ?? null,
+        gatewayStatsError: d.gatewayStatsError ?? '',
+        sessionConfig: d.sessionConfig ?? null,
+        sessionConfigError: d.sessionConfigError ?? '',
       });
+      if (d.sessionConfig) {
+        setDiagConfig({
+          autoRejectCalls: Boolean(d.sessionConfig.autoRejectCalls),
+          linkPreview: d.sessionConfig.linkPreview !== false,
+          maxReconnectAttempts: String(d.sessionConfig.maxReconnectAttempts ?? ''),
+        });
+      }
       setDiagFailures({ loaded: false, loading: false, error: '', rows: [], redrive: null });
     } catch (e: any) {
       onToast('err', e.message ?? '诊断失败');
@@ -977,6 +1006,27 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   async function refreshDiag() {
     const acc = diag ? accounts.find((a) => a.id === diag.accountId) : null;
     if (acc) await diagnose(acc);
+  }
+
+  /** Saves the three session knobs exposed by the gateway config endpoint. */
+  async function diagSaveConfig() {
+    if (!diag || diagAction) return;
+    setDiagAction('config');
+    try {
+      const attempts = diagConfig.maxReconnectAttempts.trim();
+      if (attempts && (!/^\d+$/.test(attempts) || Number(attempts) > 100)) throw new Error('重连次数必须是 0–100 的整数');
+      await patch(`/accounts/${diag.accountId}/session-config`, {
+        autoRejectCalls: diagConfig.autoRejectCalls,
+        linkPreview: diagConfig.linkPreview,
+        ...(attempts ? { maxReconnectAttempts: Number(attempts) } : {}),
+      });
+      onToast('ok', '网关会话配置已保存');
+      await refreshDiag();
+    } catch (e: any) {
+      onToast('err', e.message ?? '保存失败');
+    } finally {
+      setDiagAction('');
+    }
   }
 
   async function diagRemoveSession(session: any) {
@@ -2647,6 +2697,47 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                 <p className="field-hint">
                   死信是网关重试耗尽（或首次未发出）的 Webhook 投递；只有网关开启了 WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS（默认 0）并保留事件内容时才可重投。
                 </p>
+              </div>
+            )}
+
+            {(diag.sessionConfig || diag.sessionConfigError) && (
+              <div className="diag-section">
+                <div className="diag-title">网关会话配置</div>
+                {diag.sessionConfig ? (
+                  <>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={diagConfig.autoRejectCalls}
+                        onChange={(e) => setDiagConfig({ ...diagConfig, autoRejectCalls: e.target.checked })}
+                      />
+                      自动拒接来电
+                    </label>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={diagConfig.linkPreview}
+                        onChange={(e) => setDiagConfig({ ...diagConfig, linkPreview: e.target.checked })}
+                      />
+                      生成链接预览
+                    </label>
+                    <Field label="最大重连次数" hint="0–100；留空表示保持网关当前值。">
+                      <input
+                        className="input"
+                        inputMode="numeric"
+                        value={diagConfig.maxReconnectAttempts}
+                        onChange={(e) => setDiagConfig({ ...diagConfig, maxReconnectAttempts: e.target.value })}
+                      />
+                    </Field>
+                    <div className="diag-actions">
+                      <button className="btn-mini" disabled={diagAction === 'config'} onClick={() => void diagSaveConfig()}>
+                        {diagAction === 'config' ? '保存中…' : '保存会话配置'}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p className="field-hint">{diag.sessionConfigError}</p>
+                )}
               </div>
             )}
 

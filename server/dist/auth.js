@@ -107,15 +107,76 @@ export function authContext(token) {
     }
     return String(token).startsWith('v2.') ? { role: 'admin', accountId: null, staffUserId: null } : null;
 }
-export function tokenFromRequest(headers, queryToken) {
-    const header = Array.isArray(headers.authorization) ? headers.authorization[0] : headers.authorization;
-    let token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
-    if (!token && typeof queryToken === 'string')
-        token = queryToken;
-    return token;
+/**
+ * Short-lived ticket for URL-based reads (avatars, media downloads).
+ *
+ * `<img src>` and plain download links cannot send an Authorization header, so
+ * the long-lived session token used to ride in the URL and land in nginx access
+ * logs and browser history. The ticket is signed, scoped to media reads only,
+ * and re-checks the live session row on every use: revoking a staff member
+ * still kills it immediately.
+ */
+const MEDIA_TICKET_TTL_MS = 24 * 60 * 60 * 1000;
+export function issueMediaTicket(token) {
+    if (!authContext(token))
+        throw Object.assign(new Error('unauthorized'), { statusCode: 401 });
+    const parts = String(token).split('.');
+    const sessionId = parts[1] ?? '';
+    let legacy = '0';
+    if (parts[0] === 'v2') {
+        try {
+            const row = getDb().prepare('SELECT 1 AS hit FROM auth_sessions WHERE session_id = ?').get(sessionId);
+            if (!row)
+                legacy = '1';
+        }
+        catch {
+            /* no database row: keep the safer non-legacy value */
+        }
+    }
+    const exp = Date.now() + MEDIA_TICKET_TTL_MS;
+    const payload = `mt1.${exp}.${sessionId}.${legacy}`;
+    return { ticket: `${payload}.${sign(payload)}`, expiresAt: exp };
 }
-export function authContextFromRequest(headers, queryToken) {
-    return authContext(tokenFromRequest(headers, queryToken));
+export function mediaTicketContext(ticket) {
+    if (!ticket)
+        return null;
+    const parts = String(ticket).split('.');
+    if (parts.length !== 5 || parts[0] !== 'mt1')
+        return null;
+    const [, expRaw, sessionId, legacy, sig] = parts;
+    const exp = Number(expRaw);
+    if (!Number.isSafeInteger(exp) || exp < Date.now())
+        return null;
+    if (!safeEqual(sig, sign(`mt1.${expRaw}.${sessionId}.${legacy}`)))
+        return null;
+    try {
+        const row = getDb().prepare('SELECT role, account_id, revoked, staff_user_id FROM auth_sessions WHERE session_id = ?').get(sessionId);
+        if (row) {
+            if (row.revoked)
+                return null;
+            if (row.role === 'staff') {
+                const staff = row.staff_user_id
+                    ? getDb().prepare('SELECT id, account_id FROM staff_users WHERE id = ?').get(row.staff_user_id)
+                    : undefined;
+                if (!staff)
+                    return null;
+                return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
+            }
+            return row.role === 'admin' ? { role: 'admin', accountId: row.account_id ?? null, staffUserId: null } : null;
+        }
+    }
+    catch {
+        return null;
+    }
+    // Rowless legacy v2 sessions keep their media access until the ticket expires.
+    return legacy === '1' ? { role: 'admin', accountId: null, staffUserId: null } : null;
+}
+export function tokenFromRequest(headers) {
+    const header = Array.isArray(headers.authorization) ? headers.authorization[0] : headers.authorization;
+    return header?.startsWith('Bearer ') ? header.slice(7) : undefined;
+}
+export function authContextFromRequest(headers) {
+    return authContext(tokenFromRequest(headers));
 }
 /** Revokes one staff user's sessions, or all staff sessions for an account. */
 export function revokeStaffSessions(accountId, staffUserId) {

@@ -674,7 +674,7 @@ export async function accountDiagnostics(id) {
         now: Date.now(),
     };
     if (row.provider === 'openwa' && sessionId) {
-        const { inspectSession, listSessionWebhooks, listGatewaySessions, getMediaConversionStatus } = await import('./providers/openwa.js');
+        const { inspectSession, listSessionWebhooks, listGatewaySessions, getMediaConversionStatus, getGatewayHealth, getGatewayStatsOverview, getSessionConfig } = await import('./providers/openwa.js');
         const live = await inspectSession(pa, sessionId);
         result.gateway = {
             reachable: live.ok,
@@ -718,8 +718,51 @@ export async function accountDiagnostics(id) {
         catch (e) {
             result.mediaConversionError = e?.message ?? String(e);
         }
+        // Gateway process health and aggregate counters: distinguishes "this one
+        // session is stuck" from "the whole gateway is out of memory / restarting".
+        try {
+            result.gatewayHealth = await getGatewayHealth(pa);
+        }
+        catch (e) {
+            result.gatewayHealthError = e?.message ?? String(e);
+        }
+        try {
+            result.gatewayStats = await getGatewayStatsOverview(pa);
+        }
+        catch (e) {
+            result.gatewayStatsError = e?.message ?? String(e);
+        }
+        // Per-session knobs (auto-reject calls, link previews, reconnect limits).
+        try {
+            result.sessionConfig = await getSessionConfig(pa, sessionId);
+        }
+        catch (e) {
+            result.sessionConfigError = e?.message ?? String(e);
+        }
     }
     return result;
+}
+/**
+ * Writes the documented session knobs. Only the three fields the CRM exposes
+ * are forwarded, so a request cannot rewrite gateway-internal config.
+ */
+export async function updateAccountSessionConfig(id, input) {
+    const { pa, sessionId } = await openwaGatewayContext(id);
+    const patch = {};
+    if (typeof input.autoRejectCalls === 'boolean')
+        patch.autoRejectCalls = input.autoRejectCalls;
+    if (typeof input.linkPreview === 'boolean')
+        patch.linkPreview = input.linkPreview;
+    if (input.maxReconnectAttempts !== undefined) {
+        const attempts = Number(input.maxReconnectAttempts);
+        if (!Number.isInteger(attempts) || attempts < 0 || attempts > 100)
+            throw new Error('重连次数必须是 0–100 的整数');
+        patch.maxReconnectAttempts = attempts;
+    }
+    if (Object.keys(patch).length === 0)
+        throw new Error('没有可更新的配置项');
+    const { updateSessionConfig } = await import('./providers/openwa.js');
+    return updateSessionConfig(pa, sessionId, patch);
 }
 /** Resolves an OpenWA account that has a gateway session. */
 async function openwaGatewayContext(id) {
@@ -1683,6 +1726,45 @@ export function runMaintenance() {
                     /* skip */
                 }
             }
+            // Bound the cache by total size (LRU by mtime). The orphan sweep above
+            // never shrinks a long-lived account, and media-cache grows with every
+            // attachment; a full disk would take the whole CRM down. Files stay
+            // re-downloadable, so evicting the oldest is safe.
+            const maxBytes = Number(process.env.MEDIA_CACHE_MAX_BYTES) > 0 ? Number(process.env.MEDIA_CACHE_MAX_BYTES) : 4 * 1024 * 1024 * 1024;
+            const cached = readdirSync(dir)
+                .filter((file) => file.endsWith('.bin'))
+                .map((file) => {
+                const full = path.join(dir, file);
+                try {
+                    const stat = statSync(full);
+                    return { full, size: stat.size, mtime: stat.mtimeMs };
+                }
+                catch {
+                    return null;
+                }
+            })
+                .filter((entry) => Boolean(entry));
+            let total = cached.reduce((sum, entry) => sum + entry.size, 0);
+            if (total > maxBytes) {
+                cached.sort((a, b) => a.mtime - b.mtime);
+                for (const entry of cached) {
+                    if (total <= maxBytes)
+                        break;
+                    try {
+                        unlinkSync(entry.full);
+                        try {
+                            unlinkSync(entry.full.replace(/\.bin$/, '.json'));
+                        }
+                        catch {
+                            /* meta may be missing */
+                        }
+                        total -= entry.size;
+                    }
+                    catch {
+                        /* skip */
+                    }
+                }
+            }
         }
         const avatars = path.join(config.dataDir, 'avatar-cache');
         if (existsSync(avatars)) {
@@ -2428,15 +2510,34 @@ export async function reactToMessage(messageId, emoji) {
     if (!m.wa_message_id)
         throw new Error('这条消息缺少 WhatsApp ID，无法回应');
     await provider.react(toProviderAccount(account), conv.wa_chat_id, m.wa_message_id, emoji);
-    // Keep other people's reactions: own entry lives under the key 'me'.
-    const map = parseReactionsJson(m.reactions_json);
-    if (Object.keys(map).length === 0 && m.reaction)
-        map.legacy = m.reaction;
-    if (emoji)
-        map.me = emoji;
-    else
-        delete map.me;
-    db.prepare('UPDATE messages SET reaction = ?, reactions_json = ? WHERE id = ?').run(reactionSummary(map), Object.keys(map).length > 0 ? JSON.stringify(map) : null, messageId);
+    // Re-read AFTER the gateway round-trip and merge inside one immediate
+    // transaction: a message.reaction webhook (another sender reacting while our
+    // request was in flight) must not be overwritten by the stale row read above.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        const fresh = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+        if (!fresh)
+            throw new Error('消息不存在');
+        // Keep other people's reactions: own entry lives under the key 'me'.
+        const map = parseReactionsJson(fresh.reactions_json);
+        if (Object.keys(map).length === 0 && fresh.reaction)
+            map.legacy = String(fresh.reaction);
+        if (emoji)
+            map.me = emoji;
+        else
+            delete map.me;
+        db.prepare('UPDATE messages SET reaction = ?, reactions_json = ? WHERE id = ?').run(reactionSummary(map), Object.keys(map).length > 0 ? JSON.stringify(map) : null, messageId);
+        db.exec('COMMIT');
+    }
+    catch (error) {
+        try {
+            db.exec('ROLLBACK');
+        }
+        catch {
+            /* no transaction left */
+        }
+        throw error;
+    }
     const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
     broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
     return messageDto(updated);

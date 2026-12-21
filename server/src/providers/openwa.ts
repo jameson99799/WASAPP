@@ -96,6 +96,18 @@ async function putJson(account: ProviderAccount, path: string, body: unknown, ti
   return data;
 }
 
+async function patchJson(account: ProviderAccount, path: string, body: unknown, timeoutMs = 30_000): Promise<any> {
+  const res = await fetch(`${base(account)}${path}`, {
+    method: 'PATCH',
+    headers: headers(account),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(`${path.split('?')[0]} 返回 ${res.status}: ${JSON.stringify(data).slice(0, 160)}`);
+  return data;
+}
+
 /** Transient HTTP statuses OpenWA documents as retryable. */
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 
@@ -265,6 +277,7 @@ export async function registerWebhook(
       'session.status',
       'session.authenticated',
       'session.disconnected',
+      'session.qr',
       'session.restriction',
       'session.reconnect_loop',
       'call.received',
@@ -370,8 +383,33 @@ export async function inspectSession(account: ProviderAccount, sessionId: string
   }
 }
 
-/** Webhooks currently registered on one gateway session. */
-export async function listSessionWebhooks(account: ProviderAccount, sessionId: string): Promise<any[]> {
+/** Gateway process health (uptime, engine counts, datastore) for diagnostics. */
+export async function getGatewayHealth(account: ProviderAccount): Promise<any> {
+  return (await apiGet(account, '/health', 10_000, 1, 'fast')) ?? {};
+}
+
+/** Aggregate session counters shown next to the per-session diagnostics. */
+export async function getGatewayStatsOverview(account: ProviderAccount): Promise<any> {
+  return (await apiGet(account, '/sessions/stats/overview', 15_000, 1, 'fast')) ?? {};
+}
+
+/** Runtime knobs of one session: auto-reject calls, link previews, reconnect limits. */
+export async function getSessionConfig(account: ProviderAccount, sessionId: string): Promise<any> {
+  if (!sessionId) throw new Error('账号还没有会话（从未点过连接）');
+  return (await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/config`, 15_000, 1, 'fast')) ?? {};
+}
+
+/** Updates the session config the gateway documents as writable (partial body). */
+export async function updateSessionConfig(
+  account: ProviderAccount,
+  sessionId: string,
+  patch: Record<string, unknown>,
+): Promise<any> {
+  if (!sessionId) throw new Error('账号还没有会话（从未点过连接）');
+  return (await patchJson(account, `/sessions/${encodeURIComponent(sessionId)}/config`, patch)) ?? {};
+}
+
+/** Webhooks currently registered on one gateway session. */export async function listSessionWebhooks(account: ProviderAccount, sessionId: string): Promise<any[]> {
   if (!sessionId) return [];
   const { res, data } = await scheduledRead(account, `/sessions/${encodeURIComponent(sessionId)}/webhooks`, 15_000, 1, 'fast');
   if (!res.ok) throw new Error(`读取 webhook 失败（${res.status}）`);

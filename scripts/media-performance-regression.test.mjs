@@ -5,7 +5,7 @@ import { test, after } from 'node:test';
 import { createServer } from 'node:http';
 import { createCipheriv, createHmac, hkdfSync } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 
 const temp = path.join(process.env.LOCALAPPDATA || process.cwd(), 'Temp', 'opencode');
@@ -403,4 +403,29 @@ test('cancelling one inline reader preserves a download still needed by the view
     media.clearMediaCache();
     globalThis.fetch = original;
   }
+});
+
+test('maintenance bounds the media cache by total size, evicting the oldest files', () => {
+  const dir = path.join(process.env.DATA_DIR, 'media-cache');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const written = ['oldest', 'middle', 'newest'].map((name, i) => {
+    const full = path.join(dir, `${name}.bin`);
+    writeFileSync(full, Buffer.alloc(1000, i + 1));
+    writeFileSync(path.join(dir, `${name}.json`), JSON.stringify({ contentType: 'image/png' }));
+    // Recent mtimes: the 7-day orphan sweep must leave them to the size cap.
+    utimesSync(full, new Date(now - (3 - i) * 1000), new Date(now - (3 - i) * 1000));
+    return full;
+  });
+  process.env.MEDIA_CACHE_MAX_BYTES = '2500';
+  try {
+    service.runMaintenance();
+  } finally {
+    delete process.env.MEDIA_CACHE_MAX_BYTES;
+  }
+  assert.equal(existsSync(written[0]), false, 'the oldest file is evicted first');
+  assert.equal(existsSync(path.join(dir, 'oldest.json')), false, 'its metadata goes with it');
+  assert.equal(existsSync(written[1]), true);
+  assert.equal(existsSync(written[2]), true);
 });
