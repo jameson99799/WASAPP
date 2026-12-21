@@ -12,6 +12,7 @@
 | `messages` | 消息正文、发送者、状态、文件元数据、回应等 | 客服台的核心历史，不自动删除；媒体字节不在这里 |
 | `message_receipts` | 每个收件人的已送达/已读/已播放 | 每条消息 × 收件人；随消息删除而失去意义，可定期清理 |
 | `sync_jobs` | 同步进度（重启可恢复） | 完成一周后清理 |
+| `audit_log` | 管理员/员工的登录、员工与账号变更、设置变更（只记字段名，不记密钥值） | 保留最新 20000 行（`AUDIT_LOG_MAX_ROWS`），可在 `GET /api/audit` 查看 |
 | `translate_cache` | 翻译结果 | 30 天清理 |
 | `settings` / `templates` / `deleted_conversations` | 配置、话术、本地删除排除 | 很小 |
 
@@ -44,18 +45,45 @@
 
 ## 4. 浏览器端
 
-- `localStorage`：登录令牌、媒体票据、当前账号、列表快照（每账号）、最近会话的消息快照（有上限）、通知去重记录。
+- `localStorage`：登录令牌、媒体票据、当前账号、列表快照（每账号）、最近会话的消息快照（有上限）、草稿（按会话）、通知去重记录。
 - `sessionStorage`：仅本次标签页使用的临时状态。
-- 所有快照都是可丢弃的缓存；服务端数据才是来源。
+- 所有快照和草稿都是可丢弃的缓存；服务端数据才是来源。
 
-## 5. 相关环境变量
+草稿目前只在浏览器本地（换设备/清浏览器数据会丢）。如有跨设备需求，可以再加 `drafts(conversation_id, staff_user_id, text, updated_at)` 表，但需要处理多端同时编辑的冲突。
+
+## 5. 数据库结构检查结论（2026-12）
+
+已确认并处理：
+
+- **子行清理**：删除会话/归档账号时同步删除其逐人回执；`runMaintenance()` 另外清理无父行的回执、会话标签和同步任务。
+- **登录会话**：`auth_sessions` 只删除超过 31 天的行。不能删较新的已撤销行：v2 令牌在找不到会话行时会回退为旧版管理员访问。
+- **审计记录**：新增 `audit_log`，登录、员工增删改、账号创建/改名/归档/恢复/清除/退出、设置修改都会记录；只记字段名，不记密钥值。管理员通过 `GET /api/audit?limit=` 查看，员工 403。
+- **索引**：消息 `(conversation_id, created_at)`、`(account_id, wa_chat_id, created_at)`、`(account_id, created_at)`，会话 `(account_id, last_message_at)`、`(contact_id)`，回执 `(message_id)`，审计 `(at)`，FTS5 trigram 全文索引。
+
+有意不写入数据库的（都属于可重建/短命数据）：
+
+- 在线状态、正在输入、二维码轮询结果（内存，OpenWA 是来源）；
+- WebSocket / 媒体票据（签名短时有效，无需存储）；
+- 前端列表/消息快照与通知去重（浏览器本地即可，丢失只会多一次下载/提醒）；
+- 同步中的 AI 请求、限速队列（进程内状态，重启可重试）；
+- 网关实时状态（诊断时现查，不缓存成事实）。
+
+可再评估（尚未做）：
+
+1. **群发记录保留**：`bulk_records` / `bulk_record_items` 目前永久保留，长期群发会变大。可加 `BULK_RETENTION_DAYS` 或只保留最近 N 批。
+2. **聊天记录保留**：消息正文很小但是事实来源，默认不删；如需「只保留 N 天」应做成显式开关并确认取证需求。
+3. **显式 schema 版本表**：现在靠 `ALTER TABLE` 探测迁移，简单但难以回滚；量再大时可加 `schema_migrations(version, applied_at)`。
+4. **草稿入库**（见上）。
+
+## 6. 相关环境变量
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `RECENT_CHAT_CACHE_LIMIT` | `500` | 媒体缓存按最近会话保留的数量 |
 | `MEDIA_CACHE_MAX_BYTES` | `4294967296`（4 GiB） | 媒体缓存总大小上限 |
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | HTTP 空闲连接保留时间（弱网可设 65000） |
+| `AUDIT_LOG_MAX_ROWS` | `20000` | 审计记录保留的最大行数 |
 
-## 6. 备份
+## 7. 备份
 
 `node scripts/backup.mjs --media --keep 14` 用 SQLite `VACUUM INTO` 做一致性快照并做 `quick_check`，可选复制媒体/头像缓存，保留最近 14 份。

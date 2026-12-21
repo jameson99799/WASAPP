@@ -70,6 +70,8 @@ import {
   listAccountWebhookFailures,
   redriveAccountWebhookFailures,
   listArchivedAccounts,
+  listAuditLog,
+  recordAudit,
   purgeArchivedAccount,
   deleteConversationChat,
   deleteMessageById,
@@ -305,6 +307,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const role = staff ? 'staff' : 'admin';
     const accountId = staff ? (staff.account_id || null) : null;
     const token = issueTokenFor(role, accountId, staff?.id ?? null);
+    recordAudit('login', { actor: staff?.label ?? '管理员', role, accountId: accountId ?? undefined });
     return {
       token,
       // Lets the app render avatar/download URLs immediately after login
@@ -407,6 +410,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const row = { id: uid('staff'), label, login_key: loginKey, account_id: accountId, created_at: Date.now() };
     getDb().prepare('INSERT INTO staff_users (id, label, login_key, account_id, created_at) VALUES (?,?,?,?,?)')
       .run(row.id, row.label, row.login_key, row.account_id, row.created_at);
+    recordAudit('staff.create', { actor: '管理员', role: 'admin', accountId: row.account_id || undefined, target: row.id, detail: { label } });
     return staffDto(row);
   });
   app.patch('/api/staff/:id', async (req, reply) => {
@@ -435,6 +439,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       }
     }
     getDb().prepare('UPDATE staff_users SET label = ?, login_key = ?, account_id = ? WHERE id = ?').run(label, login_key, account_id, row.id);
+    recordAudit('staff.update', {
+      actor: '管理员', role: 'admin', target: row.id,
+      detail: { label, accountId: account_id, loginKeyChanged: login_key !== row.login_key },
+    });
     return staffDto({ ...row, label, login_key, account_id });
   });
   app.delete('/api/staff/:id', async (req, reply) => {
@@ -443,6 +451,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!row) return reply.code(404).send({ error: '员工不存在' });
     getDb().prepare('DELETE FROM staff_users WHERE id = ?').run(row.id);
     revokeStaffSessions(row.account_id, row.id);
+    recordAudit('staff.delete', { actor: '管理员', role: 'admin', target: row.id, detail: { label: row.label } });
     return { ok: true };
   });
 
@@ -455,6 +464,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const auth = authOf(req);
     if (auth.role !== 'staff') return reply.code(404).send({ error: '仅员工账号使用此操作' });
     getDb().prepare('UPDATE staff_users SET account_id = ? WHERE id = ?').run('', auth.staffUserId);
+    recordAudit('staff.unbind', { actor: String(auth.staffUserId ?? ''), role: 'staff', target: String(auth.staffUserId ?? '') });
     return { ok: true, unbound: true };
   });
 
@@ -471,6 +481,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/me', async () => ({ ok: true }));
+
+  // Administrative audit trail (newest first). Staff never see it.
+  app.get('/api/audit', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    return listAuditLog(Number((req.query as any)?.limit) || 200);
+  });
 
   app.get('/api/overview', async (req) => {
     const db = getDb();
@@ -532,6 +548,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         getDb().prepare('UPDATE staff_users SET account_id = ? WHERE id = ?').run(row.id, auth.staffUserId);
       }
       if (!row) return reply.code(500).send({ error: '账号创建失败' });
+      recordAudit('account.create', { actor: String(auth.staffUserId ?? ''), role: 'staff', accountId: row.id, target: row.id, detail: { name } });
       broadcast({ type: 'account.updated', account: aiSafeAccount(row) });
       return aiSafeAccount(row);
     }
@@ -546,6 +563,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     try {
       const row = createAccount({ name, provider, config: body.config ?? {} });
+      recordAudit('account.create', { actor: '管理员', role: 'admin', accountId: row?.id, target: row?.id, detail: { name, provider } });
       return aiSafeAccount(row);
     } catch (e) {
       return fail(reply, e);
@@ -707,6 +725,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // Admin "delete" archives the account: the whole chat backup stays
       // readable from 设置 → 备份 until the backup is purged explicitly.
       archiveAccount(String((req.params as any).id));
+      recordAudit('account.archive', { actor: '管理员', role: 'admin', accountId: String((req.params as any).id), target: String((req.params as any).id) });
       return { ok: true, archived: true };
     } catch (e) {
       return fail(reply, e);
@@ -717,6 +736,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (isStaff(req)) return denyStaff(reply);
     try {
       restoreAccount(String((req.params as any).id));
+      recordAudit('account.restore', { actor: '管理员', role: 'admin', accountId: String((req.params as any).id), target: String((req.params as any).id) });
       return { ok: true };
     } catch (e) {
       return fail(reply, e);
@@ -740,7 +760,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/archive/:id', async (req, reply) => {
     if (isStaff(req)) return denyStaff(reply);
     try {
-      return purgeArchivedAccount(String((req.params as any).id));
+      const purged = purgeArchivedAccount(String((req.params as any).id));
+      recordAudit('account.purge', { actor: '管理员', role: 'admin', accountId: String((req.params as any).id), target: String((req.params as any).id), detail: purged });
+      return purged;
     } catch (e) {
       return fail(reply, e);
     }
@@ -756,6 +778,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // "连接中" used for transient drops of a linked account.
       resetAccountStatusHistory(id);
       getDb().prepare('UPDATE accounts SET status = ? WHERE id = ?').run('disconnected', id);
+      recordAudit('account.logout', { actor: String(own ?? '管理员'), role: own === undefined ? 'admin' : 'staff', accountId: id, target: id });
       return { ok: true, status: 'disconnected' };
     } catch (e) {
       return fail(reply, e);
@@ -788,6 +811,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     if (body.config) updateAccountConfig(id, body.config);
     const account = aiSafeAccount(accountRow(id));
+    recordAudit('account.update', {
+      actor: auth.role === 'staff' ? String(auth.staffUserId ?? '') : '管理员',
+      role: auth.role,
+      accountId: id,
+      target: id,
+      detail: { fields: Object.keys(body) },
+    });
     broadcast({ type: 'account.updated', account });
     return account;
   });
@@ -2178,6 +2208,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         db.prepare('DELETE FROM settings WHERE key = ?').run('server_address');
       }
     }
+    recordAudit('settings.update', {
+      actor: staffScope ? '员工' : '管理员',
+      role: staffScope ? 'staff' : 'admin',
+      detail: { fields: Object.keys(body) },
+    });
     return settingsPayload(staffScope ? 'staff' : null);
   });
 
@@ -3756,7 +3791,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.107',
+    version: '0.9.108',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

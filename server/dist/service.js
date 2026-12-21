@@ -173,6 +173,7 @@ export function purgeArchivedAccount(id) {
     const conversations = db.prepare('SELECT id FROM conversations WHERE account_id = ?').all(id);
     db.exec('BEGIN');
     try {
+        db.prepare('DELETE FROM message_receipts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?)').run(id);
         db.prepare('DELETE FROM messages WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM conversation_local_labels WHERE conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)').run(id);
         db.prepare('DELETE FROM local_labels WHERE account_id = ?').run(id);
@@ -182,6 +183,7 @@ export function purgeArchivedAccount(id) {
         db.prepare('DELETE FROM contacts WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
         db.prepare("UPDATE staff_users SET account_id = '' WHERE account_id = ?").run(id);
+        db.prepare('UPDATE auth_sessions SET revoked = 1 WHERE account_id = ?').run(id);
         db.exec('COMMIT');
     }
     catch (e) {
@@ -1685,6 +1687,38 @@ function cancelDeletedSync(conversationId) {
 }
 /** Periodic housekeeping: expire translate cache rows and prune cache
  * directories / in-memory maps that would otherwise grow without bound. */
+/** Writes one administrative action to the audit log. Never throws. */
+export function recordAudit(action, opts = {}) {
+    try {
+        getDb()
+            .prepare('INSERT INTO audit_log (at, actor, role, account_id, action, target, detail) VALUES (?,?,?,?,?,?,?)')
+            .run(Date.now(), String(opts.actor ?? '').slice(0, 200), String(opts.role ?? '').slice(0, 20), String(opts.accountId ?? '').slice(0, 100), String(action ?? '').slice(0, 100), String(opts.target ?? '').slice(0, 200), opts.detail === undefined ? null : JSON.stringify(opts.detail).slice(0, 2000));
+    }
+    catch {
+        /* auditing must never break the operation it records */
+    }
+}
+/** Newest audit rows first; admin-only route. */
+export function listAuditLog(limit = 200) {
+    const cap = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 1000);
+    return getDb()
+        .prepare('SELECT id, at, actor, role, account_id, action, target, detail FROM audit_log ORDER BY id DESC LIMIT ?')
+        .all(cap).map((row) => ({
+        id: row.id,
+        at: row.at,
+        actor: row.actor ?? '',
+        role: row.role ?? '',
+        accountId: row.account_id ?? '',
+        action: row.action,
+        target: row.target ?? '',
+        detail: row.detail ? (() => { try {
+            return JSON.parse(row.detail);
+        }
+        catch {
+            return row.detail;
+        } })() : null,
+    }));
+}
 export function runMaintenance() {
     try {
         const db = getDb();
@@ -1900,6 +1934,36 @@ export function runMaintenance() {
     try {
         // Keep the durable copy bounded too: finished runs older than a week.
         getDb().prepare('DELETE FROM sync_jobs WHERE updated_at < ?').run(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    }
+    catch {
+        /* best effort */
+    }
+    try {
+        // Child rows whose parent is gone (SQLite FKs are not enforced here).
+        const db = getDb();
+        db.exec('DELETE FROM message_receipts WHERE message_id NOT IN (SELECT id FROM messages)');
+        db.exec('DELETE FROM conversation_local_labels WHERE conversation_id NOT IN (SELECT id FROM conversations)');
+        db.exec('DELETE FROM sync_jobs WHERE conversation_id NOT IN (SELECT id FROM conversations)');
+    }
+    catch {
+        /* best effort */
+    }
+    try {
+        // Sessions live 30 days. Deleting a row while its v2 token is still valid
+        // would make authContext fall back to legacy admin access, so only rows
+        // older than the token lifetime are removed.
+        getDb().prepare('DELETE FROM auth_sessions WHERE created_at < ?').run(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    }
+    catch {
+        /* best effort */
+    }
+    try {
+        // The audit trail is kept, but bounded: newest N rows win.
+        const maxRows = Number(process.env.AUDIT_LOG_MAX_ROWS) > 0 ? Math.trunc(Number(process.env.AUDIT_LOG_MAX_ROWS)) : 20_000;
+        const db = getDb();
+        const highest = db.prepare('SELECT MAX(id) AS id FROM audit_log').get().id ?? 0;
+        if (highest > maxRows)
+            db.prepare('DELETE FROM audit_log WHERE id <= ?').run(highest - maxRows);
     }
     catch {
         /* best effort */
@@ -3379,6 +3443,7 @@ export async function deleteConversationChat(conversationId, opts = {}) {
         const mark = db.prepare('INSERT INTO deleted_conversations (account_id, wa_chat_id, deleted_at) VALUES (?, ?, ?) ON CONFLICT(account_id, wa_chat_id) DO UPDATE SET deleted_at = excluded.deleted_at');
         for (const id of new Set([conv.wa_chat_id, canonicalChatId(conv.account_id, conv.wa_chat_id)]))
             mark.run(conv.account_id, id, Date.now());
+        db.prepare('DELETE FROM message_receipts WHERE message_id IN (SELECT id FROM messages WHERE conversation_id = ?)').run(conversationId);
         db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(conversationId);
         db.prepare('DELETE FROM conversation_local_labels WHERE conversation_id = ?').run(conversationId);
         db.prepare('DELETE FROM sync_jobs WHERE conversation_id = ?').run(conversationId);

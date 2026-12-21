@@ -190,6 +190,19 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
   staff_user_id TEXT,
   created_at INTEGER NOT NULL
 );
+-- Administrative actions worth keeping after the fact (who changed what,
+-- when). Values of secrets are never written here, only their field names.
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  actor TEXT,
+  role TEXT,
+  account_id TEXT,
+  action TEXT NOT NULL,
+  target TEXT,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 `;
 /**
  * Full-text index over message bodies and translations.
