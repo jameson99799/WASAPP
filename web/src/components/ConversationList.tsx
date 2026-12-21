@@ -5,6 +5,7 @@ import { get, post } from '../api';
 import { humanizeMessageText } from '../messageText';
 import { countryClock } from '../timezone';
 import { contactTitle } from '../contact';
+import { filesFromDataTransfer, isFileDrag } from '../dragFiles';
 import {
   Avatar, Field, IconPin, IconPlus, IconRefresh, IconSearch, IconSettings, IconZap, listTime, Sheet,
 } from './ui';
@@ -40,6 +41,8 @@ interface Props {
   /** After "new chat with a number", open + refresh the list. */
   onCreatedConversation?: (conv: Conversation) => void;
   onDeleteConversation: (conv: Conversation) => Promise<void>;
+  /** Files dropped on a conversation row: open that chat and queue them for preview. */
+  onDropFiles?: (conv: Conversation, files: File[]) => void;
   registerBack?: (handler: () => boolean) => () => void;
 }
 
@@ -49,7 +52,7 @@ export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
-    timeColor, onCreatedConversation, onDeleteConversation, registerBack,
+    timeColor, onCreatedConversation, onDeleteConversation, onDropFiles, registerBack,
   } = props;
 
   // Re-render every 30s so the country clocks in the list stay current.
@@ -63,6 +66,7 @@ export function ConversationList(props: Props) {
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const hold = useRef<{ timer: number; x: number; y: number; id: string } | null>(null);
   const suppressClick = useRef<string | null>(null);
 
@@ -298,8 +302,27 @@ export function ConversationList(props: Props) {
           return (
             <button
               key={c.id}
-              className={`conv ${activeId === c.id ? 'on' : ''} ${c.muted ? 'muted-chat' : ''}`}
-              title="点击打开；长按 3 秒、右键或按 Delete 删除会话记录"
+              className={`conv ${activeId === c.id ? 'on' : ''} ${c.muted ? 'muted-chat' : ''} ${dropTargetId === c.id ? 'drop-target' : ''}`}
+              title="点击打开；长按 3 秒、右键或按 Delete 删除会话记录；可直接把文件拖到这一行发送"
+              onDragOver={(e) => {
+                if (!onDropFiles || !isFileDrag(e.dataTransfer)) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+                if (dropTargetId !== c.id) setDropTargetId(c.id);
+              }}
+              onDragLeave={(e) => {
+                const next = e.relatedTarget as Node | null;
+                if (next && e.currentTarget.contains(next)) return;
+                if (dropTargetId === c.id) setDropTargetId(null);
+              }}
+              onDrop={(e) => {
+                if (!onDropFiles || !isFileDrag(e.dataTransfer)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setDropTargetId(null);
+                const files = filesFromDataTransfer(e.dataTransfer);
+                if (files.length > 0) onDropFiles(c, files);
+              }}
               onPointerDown={(e) => {
                 cancelHold();
                 suppressClick.current = null;

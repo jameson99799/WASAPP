@@ -486,6 +486,12 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .conv:hover { background: var(--wa-hover); }
 .conv.on { background: var(--wa-selected); }
+/* A file dragged over a conversation row: highlight it as a drop target. */
+.conv.drop-target {
+  background: var(--wa-green-soft);
+  outline: 2px dashed var(--wa-green);
+  outline-offset: -2px;
+}
 .conv { -webkit-touch-callout: none; user-select: none; touch-action: pan-y; }
 .conv .avatar { flex: none; border-radius: 50%; }
 .conv-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }

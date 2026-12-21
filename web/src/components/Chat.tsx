@@ -10,6 +10,7 @@ import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
 import { describeMicError, ensureMicrophoneAccess, formatRecTime, microphonePermissionState, pickVoiceMime, voiceExtension } from '../voice';
 import { copyToClipboard } from '../clipboard';
+import { filesFromDataTransfer, isFileDrag } from '../dragFiles';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind, cachedMediaPreview } from './MediaInline';
@@ -44,6 +45,9 @@ interface Props {
   onLoadEarlier?: () => Promise<{ added: number; hasMore: boolean }>;
   /** Opens a conversation created from a shared contact card. */
   onOpenConversation?: (conversation: Conversation) => void;
+  /** Files dropped onto this conversation's row in the list. */
+  incomingFiles?: { files: File[]; ticket: number } | null;
+  onIncomingFilesConsumed?: () => void;
   /** Android hardware back: register a handler that returns true when it consumed the event. */
   registerBack?: (handler: () => boolean) => () => void;
 }
@@ -122,7 +126,7 @@ function clipboardFiles(data: DataTransfer | null): File[] {
   return files;
 }
 
-export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
+export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, incomingFiles, onIncomingFilesConsumed, registerBack }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   /**
@@ -184,7 +188,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [sendingAttachments, setSendingAttachments] = useState(false);
   const [dragActive, setDragActive] = useState(false);
-  const dragDepthRef = useRef(0);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
   const pendingSeqRef = useRef(0);
   const [richMode, setRichMode] = useState<'location' | 'contact' | 'poll' | null>(null);
@@ -2136,36 +2139,65 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     pendingAttachmentsRef.current = [];
   }, []);
 
-  const hasDraggedFiles = (event: React.DragEvent<HTMLElement>) =>
-    Array.from(event.dataTransfer?.types ?? []).includes('Files');
+  // Accept file drops anywhere over the chat pane (header, messages, composer).
+  // Capture on window so child elements cannot swallow the event, and accept
+  // Firefox ("application/x-moz-file") plus proprietary Windows drag types.
+  useEffect(() => {
+    const insideChat = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest('.chat-pane'));
+    const resetDrag = () => setDragActive(false);
 
-  function onChatDragEnter(event: React.DragEvent<HTMLElement>) {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    dragDepthRef.current += 1;
-    if (dragDepthRef.current === 1) setDragActive(true);
-  }
+    const onDragEnter = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer) || !insideChat(event.target)) return;
+      event.preventDefault();
+      setDragActive(true);
+    };
+    const onDragOver = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer) || !insideChat(event.target)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer)) return;
+      const next = event.relatedTarget;
+      if (next instanceof Element && next.closest('.chat-pane')) return;
+      resetDrag();
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer) || !insideChat(event.target)) return;
+      event.preventDefault();
+      resetDrag();
+      const files = filesFromDataTransfer(event.dataTransfer);
+      if (files.length > 0) addPendingFiles(files, 'media');
+      else onToast('err', '未能读取拖入的文件，请改用附件按钮选择');
+    };
+    const onDragEnd = () => resetDrag();
 
-  function onChatDragOver(event: React.DragEvent<HTMLElement>) {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-  }
+    window.addEventListener('dragenter', onDragEnter, true);
+    window.addEventListener('dragover', onDragOver, true);
+    window.addEventListener('dragleave', onDragLeave, true);
+    window.addEventListener('drop', onDrop, true);
+    window.addEventListener('dragend', onDragEnd, true);
+    window.addEventListener('blur', onDragEnd);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter, true);
+      window.removeEventListener('dragover', onDragOver, true);
+      window.removeEventListener('dragleave', onDragLeave, true);
+      window.removeEventListener('drop', onDrop, true);
+      window.removeEventListener('dragend', onDragEnd, true);
+      window.removeEventListener('blur', onDragEnd);
+    };
+  }, [addPendingFiles, onToast]);
 
-  function onChatDragLeave(event: React.DragEvent<HTMLElement>) {
-    if (!hasDraggedFiles(event)) return;
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setDragActive(false);
-  }
-
-  function onChatDrop(event: React.DragEvent<HTMLElement>) {
-    if (!hasDraggedFiles(event)) return;
-    event.preventDefault();
-    dragDepthRef.current = 0;
-    setDragActive(false);
-    const files = Array.from(event.dataTransfer?.files ?? []);
-    if (files.length > 0) addPendingFiles(files, 'media');
-  }
+  // Files dropped on this conversation's row in the list are queued after it opens.
+  const incomingTicketRef = useRef(0);
+  useEffect(() => {
+    if (!incomingFiles || incomingFiles.files.length === 0) return;
+    if (incomingFiles.ticket <= incomingTicketRef.current) return;
+    incomingTicketRef.current = incomingFiles.ticket;
+    addPendingFiles(incomingFiles.files, 'media');
+    onIncomingFilesConsumed?.();
+  }, [incomingFiles, addPendingFiles, onIncomingFilesConsumed]);
 
   async function rawPostMedia(path: string, form: FormData) {
     const res = await fetch(`${getApiBase()}/api${path}`, {
@@ -2584,13 +2616,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const tplGroups = groupTemplates(tplFiltered);
 
   return (
-    <section
-      className="chat"
-      onDragEnter={onChatDragEnter}
-      onDragOver={onChatDragOver}
-      onDragLeave={onChatDragLeave}
-      onDrop={onChatDrop}
-    >
+    <section className="chat">
       {dragActive && (
         <div className="chat-drop-overlay" role="status">
           <strong>松开以发送文件</strong>

@@ -2955,6 +2955,82 @@ test('dropping several images previews thumbnails and sends one album', async (t
   await page.waitForFunction(() => !document.querySelector('.attach-preview'));
 });
 
+test('a Firefox-style file drag over the composer is accepted, previews, and does not hijack text drags', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const dispatch = (type) => page.evaluate((eventType) => {
+    const file = new File(['%PDF-1.4 firefox'], '火狐报价.pdf', { type: 'application/pdf' });
+    const transfer = new DataTransfer();
+    Object.defineProperty(transfer, 'types', { value: ['application/x-moz-file'] });
+    Object.defineProperty(transfer, 'items', { value: [] });
+    Object.defineProperty(transfer, 'files', { value: [file] });
+    const target = document.querySelector('.composer textarea');
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, type);
+  assert.equal(await dispatch('dragenter'), true);
+  assert.equal(await dispatch('dragover'), true);
+  await page.waitForSelector('.chat-drop-overlay');
+  await dispatch('drop');
+  await page.waitForSelector('.attach-preview');
+  assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /火狐报价\.pdf/);
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'preview only');
+  const textPrevented = await page.evaluate(() => {
+    const transfer = new DataTransfer();
+    transfer.setData('text/plain', 'hello');
+    const ev = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer });
+    document.querySelector('.composer textarea').dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  assert.equal(textPrevented, false, 'dragging text is not hijacked');
+});
+
+test('dropping files on another conversation row opens that chat and queues them for preview', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const rowDrag = (type) => page.evaluate((eventType) => {
+    const row = Array.from(document.querySelectorAll('.conv')).find((el) => el.textContent?.includes('Customer B'));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['report'], '月报.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    row.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, type);
+  assert.equal(await rowDrag('dragenter'), false, 'list rows do not claim the drag before dragover');
+  assert.equal(await rowDrag('dragover'), true);
+  await page.waitForSelector('.conv.drop-target');
+  await rowDrag('drop');
+  await page.waitForFunction(() => document.querySelector('.chat-identity')?.textContent.includes('Customer B'));
+  await page.waitForSelector('.attach-preview');
+  assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /月报\.xlsx/);
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'row drop only previews until 发送');
+});
+
+test('a real Chromium file drag (CDP) over the message list shows the overlay and previews the file', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const client = await page.createCDPSession();
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-cdp-drag-'));
+  const pdfPath = path.join(dir, 'CDP报价单.pdf');
+  fs.writeFileSync(pdfPath, '%PDF-1.4 cdp drag');
+  const box = await page.$eval('.messages', (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  });
+  const data = { items: [{ mimeType: 'application/octet-stream', data: '' }], files: [pdfPath], dragOperationsMask: 1 };
+  await client.send('Input.dispatchDragEvent', { type: 'dragEnter', x: box.x, y: box.y, data });
+  await client.send('Input.dispatchDragEvent', { type: 'dragOver', x: box.x, y: box.y, data });
+  await page.waitForSelector('.chat-drop-overlay');
+  await client.send('Input.dispatchDragEvent', { type: 'drop', x: box.x, y: box.y, data });
+  await page.waitForSelector('.attach-preview');
+  assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /CDP报价单\.pdf/);
+});
+
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {
   const page = await pageFor(t, { staff: 'unbound', waitForConv: false });
   await rail(page, 0);

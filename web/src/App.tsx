@@ -180,6 +180,9 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>(bootSnapshot?.conversations ?? []);
   const [activeAccount, setActiveAccount] = useState(() => localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '');
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
+  /** Files dropped on a conversation row, handed to Chat once that conversation opens. */
+  const [incomingFiles, setIncomingFiles] = useState<{ convId: string; files: File[]; ticket: number } | null>(null);
+  const incomingTicketRef = useRef(0);
   const [messages, setMessages] = useState<Message[]>([]);
   const [messageLoad, setMessageLoad] = useState({ id: '', loading: false, error: '' });
   const [aiConfigs, setAiConfigs] = useState<AiConfig[]>([]);
@@ -1498,6 +1501,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
+  function queueFilesForConversation(conv: Conversation, files: File[]) {
+    if (!conv || files.length === 0) return;
+    incomingTicketRef.current += 1;
+    setIncomingFiles({ convId: conv.id, files, ticket: incomingTicketRef.current });
+    void openConversation(conv);
+  }
   async function openConversation(conv: Conversation) {
     if (deletedConversationIds.current.has(conv.id)) return;
     // A notification (or a deep link) may belong to another account. Switch the
@@ -2055,6 +2064,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               canSimulate={canSimulate}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
+              onDropFiles={queueFilesForConversation}
               registerBack={registerBack}
               onCreatedConversation={async (conv) => {
                 await refreshConversations();
@@ -2093,6 +2103,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               canSimulate={canSimulate}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
+              onDropFiles={queueFilesForConversation}
               registerBack={registerBack}
               onCreatedConversation={async (conv) => {
                 await refreshConversations();
@@ -2151,6 +2162,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               onToast={showToast}
               onLoadEarlier={loadEarlier}
               onOpenConversation={openConversation}
+              incomingFiles={incomingFiles && incomingFiles.convId === activeConv.id ? { files: incomingFiles.files, ticket: incomingFiles.ticket } : null}
+              onIncomingFilesConsumed={() => setIncomingFiles((cur) => (cur && cur.convId === activeConv.id ? null : cur))}
               registerBack={registerBack}
             />
           ) : (
