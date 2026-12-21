@@ -860,7 +860,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       if (document.hidden || busy) return;
       const conversationId = activeConv.id;
       const current = messagesRef.current;
-      const newest = current.length > 0 ? current[current.length - 1] : null;
+      // Pending rows are client-side bubbles with a local clock and a temp id;
+      // using one as the cursor could skip real messages (its createdAt may be
+      // ahead of the server's, and it sorts last). Cursor from the newest
+      // confirmed row instead.
+      const confirmed = current.filter((m) => m.status !== 'pending');
+      const newest = confirmed.length > 0 ? confirmed[confirmed.length - 1] : null;
       // New messages only need the cursor query below. A full page is still
       // pulled every 12s so edits, reactions and deletions reconcile.
       const full = !newest || Date.now() - lastFullPollRef.current >= 12_000;
@@ -896,9 +901,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
         // Cursor poll: a few hundred bytes, so a new message lands within a few
         // seconds even when the phone's socket is dead — without re-downloading
-        // the whole chat every tick.
+        // the whole chat every tick. The cursor rewinds two seconds and drops
+        // afterId so a message sharing (or slightly preceding) the boundary
+        // millisecond is fetched again rather than skipped; ids are deduped.
+        const after = Math.max(0, newest!.createdAt - 2000);
         const added = await get<Message[]>(
-          `/conversations/${conversationId}/messages?after=${newest!.createdAt}&afterId=${encodeURIComponent(newest!.id)}&limit=200`,
+          `/conversations/${conversationId}/messages?after=${after}&afterId=&limit=200`,
           { signal: controller.signal },
         );
         if (cancelled || activeRef.current?.id !== conversationId || !Array.isArray(added) || added.length === 0) return;

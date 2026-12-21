@@ -1,6 +1,7 @@
 import React from 'react';
 import { langLabel } from '../types';
 import { avatarSrc } from '../avatar';
+import { currentMediaTicket, ensureMediaTicket } from '../mediaTicket';
 
 type P = { size?: number; className?: string };
 
@@ -58,6 +59,21 @@ export const IconSearchOff = IconSearch;
 
 export function Avatar({ name, size = 48, src }: { name: string; size?: number; src?: string | null }) {
   const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
+  const [, setTicketTick] = React.useState(0);
+  // On a cold start the media ticket is fetched asynchronously. An <img>
+  // rendered before it arrived would 401 and stay broken (memoized lists do not
+  // re-render on their own), so each avatar asks for the ticket and retries
+  // when it lands. Concurrent calls share one in-flight request.
+  React.useEffect(() => {
+    if (!src || !/^https?:\/\//i.test(src) || currentMediaTicket()) return undefined;
+    let alive = true;
+    void ensureMediaTicket().then((ticket) => {
+      if (alive && ticket) setTicketTick((n) => n + 1);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [src]);
   const seed = Array.from(name || '?').reduce((a, c) => a + c.charCodeAt(0), 0);
   const hue = seed % 360;
   const hue2 = (hue + 45) % 360;

@@ -36,6 +36,17 @@ export function clearMediaTicket(): void {
   }
 }
 
+/** Stores a ticket minted elsewhere (the login response) for immediate use. */
+export function adoptMediaTicket(ticket: string, expiresAt: number): void {
+  if (!ticket || !(expiresAt > Date.now())) return;
+  current = { ticket, expiresAt };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    /* storage unavailable: keep the in-memory copy */
+  }
+}
+
 /** The ticket usable right now, or '' when it expired / was never minted. */
 export function currentMediaTicket(): string {
   return current.expiresAt > Date.now() ? current.ticket : '';

@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 
 import okhttp3.Call;
 import okhttp3.Callback;
+import okhttp3.FormBody;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -72,6 +73,8 @@ public class KeepAliveService extends Service {
     /** Short-timeout client for HTTP polls (the WS client has no read timeout). */
     private OkHttpClient pollClient;
     private volatile WebSocket socket;
+    /** Invalidates a ticket request whose WebSocket must no longer be opened. */
+    private int wsGeneration = 0;
     private long backoffMs = 0;
     /** 连接时刻：重连后不带历史消息回来，只通知之后到达的。 */
     private long connectedAt = 0;
@@ -128,8 +131,6 @@ public class KeepAliveService extends Service {
         String token = prefs.getString(KEY_TOKEN, "");
         if (base.isEmpty() || token.isEmpty()) return;
         closeCurrent();
-        String wsUrl = base.replaceFirst("^http", "ws")
-            + "/ws?token=" + URLEncoder.encode(token, StandardCharsets.UTF_8);
         if (httpClient == null) {
             // 8s ping：漏掉一次 pong 下一次 ping 就会断开（约 16s），而不是旧版
             // 25s 心跳要 ~50s 才发现直连链路上的假在线 socket。
@@ -146,11 +147,49 @@ public class KeepAliveService extends Service {
                 .callTimeout(8, TimeUnit.SECONDS)
                 .build();
         }
-        Request request = new Request.Builder().url(wsUrl).build();
-        socket = httpClient.newWebSocket(request, listener);
+        // The server no longer accepts the long-lived session token in the URL:
+        // exchange it for a single-use WebSocket ticket first (same as the web app).
+        final int generation = ++wsGeneration;
+        final String wsBase = base.replaceFirst("^http", "ws");
+        Request ticketRequest = new Request.Builder()
+            .url(base + "/api/ws-ticket")
+            .header("Authorization", "Bearer " + token)
+            .post(new FormBody.Builder().build())
+            .build();
+        pollClient.newCall(ticketRequest).enqueue(new Callback() {
+            @Override
+            public void onFailure(Call call, IOException e) {
+                if (generation == wsGeneration) scheduleReconnect();
+            }
+
+            @Override
+            public void onResponse(Call call, Response response) {
+                try (Response body = response) {
+                    if (generation != wsGeneration || webAlive) return;
+                    if (!response.isSuccessful() || response.body() == null) {
+                        scheduleReconnect();
+                        return;
+                    }
+                    String ticket = new JSONObject(response.body().string()).optString("ticket", "");
+                    if (ticket.isEmpty()) {
+                        scheduleReconnect();
+                        return;
+                    }
+                    String wsUrl = wsBase + "/ws?ticket=" + URLEncoder.encode(ticket, StandardCharsets.UTF_8);
+                    synchronized (KeepAliveService.this) {
+                        if (generation != wsGeneration || webAlive) return;
+                        socket = httpClient.newWebSocket(new Request.Builder().url(wsUrl).build(), listener);
+                    }
+                } catch (Exception e) {
+                    if (generation == wsGeneration) scheduleReconnect();
+                }
+            }
+        });
     }
 
     private synchronized void closeCurrent() {
+        // Invalidate any ticket request still in flight for the old socket.
+        wsGeneration++;
         WebSocket current = socket;
         socket = null;
         if (current != null) {

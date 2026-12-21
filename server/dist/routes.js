@@ -123,7 +123,17 @@ export async function registerRoutes(app) {
             loginFails.delete(ip);
         const role = staff ? 'staff' : 'admin';
         const accountId = staff ? (staff.account_id || null) : null;
-        return { token: issueTokenFor(role, accountId, staff?.id ?? null), role, accountId, staffUserId: staff?.id ?? null, label: staff?.label ?? '管理员' };
+        const token = issueTokenFor(role, accountId, staff?.id ?? null);
+        return {
+            token,
+            // Lets the app render avatar/download URLs immediately after login
+            // instead of waiting for the first /api/media-ticket round-trip.
+            mediaTicket: issueMediaTicket(token),
+            role,
+            accountId,
+            staffUserId: staff?.id ?? null,
+            label: staff?.label ?? '管理员',
+        };
     });
     /**
      * Auth context of the current request. Everything below is either admin-only
@@ -3712,7 +3722,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.102',
+        version: '0.9.103',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

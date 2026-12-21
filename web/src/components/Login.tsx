@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { post, setApiBase, setToken } from '../api';
+import { adoptMediaTicket } from '../mediaTicket';
 import { IconChat, IconSpark } from './ui';
 
 // 服务器地址由用户在登录页填写（或构建时用 VITE_DEFAULT_API_BASE 预置），
@@ -57,8 +58,9 @@ export function Login({ onLogin }: { onLogin: () => void }) {
     setError('');
     try {
       setApiBase(server.trim());
-      const res = await post<{ token: string; role?: string; accountId?: string; label?: string }>('/auth/login', { key: key.trim() });
+      const res = await post<{ token: string; mediaTicket?: { ticket: string; expiresAt: number }; role?: string; accountId?: string; label?: string }>('/auth/login', { key: key.trim() });
       setToken(res.token);
+      if (res.mediaTicket?.ticket) adoptMediaTicket(res.mediaTicket.ticket, Number(res.mediaTicket.expiresAt));
       // The server tells us whether this key was an admin access key or a
       // staff login bound to one WhatsApp account; the UI follows it.
       localStorage.setItem('wa_role', res.role === 'staff' ? 'staff' : 'admin');

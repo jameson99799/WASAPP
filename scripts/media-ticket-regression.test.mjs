@@ -29,10 +29,15 @@ after(async () => {
 });
 
 const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { key: 'media-ticket-key' } });
-const token = login.json().token;
+const loginBody = login.json();
+const token = loginBody.token;
 const bearer = { authorization: `Bearer ${token}` };
 
 test('a media ticket is issued for a live session and never grants send access', async () => {
+  // Login hands the app a ticket immediately, so the first render after login
+  // can build avatar URLs without an extra round-trip.
+  assert.match(loginBody.mediaTicket?.ticket ?? '', /^mt1\./);
+  assert.equal(mediaTicketContext(loginBody.mediaTicket.ticket)?.role, 'admin');
   const res = await app.inject({ method: 'POST', url: '/api/media-ticket', headers: bearer });
   assert.equal(res.statusCode, 200, res.body);
   const body = res.json();

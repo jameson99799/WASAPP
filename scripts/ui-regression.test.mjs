@@ -3132,6 +3132,38 @@ test('a failed reaction restores the message and reports the error', async (t) =
   assert.equal(await page.$('.msg-row.has-reaction'), null, 'the optimistic chip is rolled back');
 });
 
+test('a pending send never becomes the message poll cursor', async (t) => {
+  const page = await pageFor(t);
+  const cursorPolls = [];
+  page.on('request', (req) => {
+    if (req.url().includes('/messages?after=')) cursorPolls.push(req.url());
+  });
+  await openChat(page, 'A');
+  const held = { started: deferred(), release: deferred(), fail: false };
+  scenario.holdSend = held;
+  t.after(() => held.release.resolve());
+  await page.type('.composer textarea', '还没发出去的消息');
+  await page.keyboard.press('Enter');
+  await held.started.promise;
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('还没发出去的消息'));
+  const seen = cursorPolls.length;
+  const late = { ...message('chat-a', 'Late inbound', 'late-inbound'), createdAt: Date.now() - 1000 };
+  scenario.messages['chat-a'].push(late);
+  for (let i = 0; i < 80 && cursorPolls.length <= seen; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  const relevant = cursorPolls.slice(seen);
+  assert.ok(relevant.length > 0, 'the cursor poll ran while a send was pending');
+  for (const poll of relevant) {
+    const params = new URL(poll).searchParams;
+    assert.equal(params.get('afterId'), '', 'no temp id is used as the cursor');
+    assert.ok(
+      Number(params.get('after')) <= late.createdAt,
+      `cursor ${params.get('after')} must not skip ${late.createdAt}`,
+    );
+  }
+});
+
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {
   const page = await pageFor(t, { staff: 'unbound', waitForConv: false });
   await rail(page, 0);
