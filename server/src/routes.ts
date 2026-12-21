@@ -167,6 +167,7 @@ getMessageMediaPreview,
 } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
+import { fetchRemoteImage, RemoteImageError } from './remoteMedia.js';
 import {
   getBulkActive,
   getBulkConfig,
@@ -1090,6 +1091,27 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         clientId: body.clientId ? String(body.clientId).slice(0, 200) : undefined,
       });
     } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // Images dragged out of another web page cannot be read cross-origin by the
+  // browser. Fetch them server-side (authenticated, public http/https only,
+  // raster images only, 25MB cap) so they enter the same preview/send flow.
+  app.post('/api/remote-image', { bodyLimit: 16 * 1024 }, async (req, reply) => {
+    authOf(req);
+    try {
+      const b = (req.body ?? {}) as any;
+      const img = await fetchRemoteImage(String(b.url ?? ''));
+      reply.header('Content-Type', img.mimetype);
+      reply.header('Content-Length', String(img.buffer.length));
+      reply.header('X-Filename', encodeURIComponent(img.filename));
+      reply.header('Cache-Control', 'no-store');
+      return reply.send(img.buffer);
+    } catch (e: any) {
+      if (e instanceof RemoteImageError) {
+        return reply.code(e.statusCode).send({ error: e.message, code: 'REMOTE_IMAGE' });
+      }
       return fail(reply, e);
     }
   });
@@ -3707,7 +3729,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.100',
+    version: '0.9.101',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

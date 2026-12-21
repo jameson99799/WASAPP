@@ -5,7 +5,8 @@ import { get, post } from '../api';
 import { humanizeMessageText } from '../messageText';
 import { countryClock } from '../timezone';
 import { contactTitle } from '../contact';
-import { filesFromDataTransfer, isFileDrag } from '../dragFiles';
+import { filesFromDataTransfer, hasRichDrag, imageUrlsFromDataTransfer, isFileDrag } from '../dragFiles';
+import { fetchRemoteImageFiles } from '../remoteImages';
 import {
   Avatar, Field, IconPin, IconPlus, IconRefresh, IconSearch, IconSettings, IconZap, listTime, Sheet,
 } from './ui';
@@ -43,6 +44,7 @@ interface Props {
   onDeleteConversation: (conv: Conversation) => Promise<void>;
   /** Files dropped on a conversation row: open that chat and queue them for preview. */
   onDropFiles?: (conv: Conversation, files: File[]) => void;
+  onToast?: (kind: 'ok' | 'err', text: string) => void;
   registerBack?: (handler: () => boolean) => () => void;
 }
 
@@ -52,7 +54,7 @@ export function ConversationList(props: Props) {
   const {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
-    timeColor, onCreatedConversation, onDeleteConversation, onDropFiles, registerBack,
+    timeColor, onCreatedConversation, onDeleteConversation, onDropFiles, onToast, registerBack,
   } = props;
 
   // Re-render every 30s so the country clocks in the list stay current.
@@ -306,7 +308,7 @@ export function ConversationList(props: Props) {
               className={`conv ${activeId === c.id ? 'on' : ''} ${c.muted ? 'muted-chat' : ''} ${dropTargetId === c.id ? 'drop-target' : ''}`}
               title="点击打开；长按 3 秒、右键或按 Delete 删除会话记录；可直接把文件拖到这一行发送"
               onDragOver={(e) => {
-                if (!onDropFiles || !isFileDrag(e.dataTransfer)) return;
+                if (!onDropFiles || !(isFileDrag(e.dataTransfer) || hasRichDrag(e.dataTransfer))) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
                 if (dropTargetId !== c.id) setDropTargetId(c.id);
@@ -316,13 +318,30 @@ export function ConversationList(props: Props) {
                 if (next && e.currentTarget.contains(next)) return;
                 if (dropTargetId === c.id) setDropTargetId(null);
               }}
-              onDrop={(e) => {
-                if (!onDropFiles || !isFileDrag(e.dataTransfer)) return;
+              onDrop={async (e) => {
+                if (!onDropFiles || !(isFileDrag(e.dataTransfer) || hasRichDrag(e.dataTransfer))) return;
                 e.preventDefault();
                 e.stopPropagation();
                 setDropTargetId(null);
                 const files = filesFromDataTransfer(e.dataTransfer);
-                if (files.length > 0) onDropFiles(c, files);
+                if (files.length > 0) {
+                  onDropFiles(c, files);
+                  return;
+                }
+                const urls = imageUrlsFromDataTransfer(e.dataTransfer);
+                if (urls.length === 0) {
+                  if (isFileDrag(e.dataTransfer)) onToast?.('err', '未能读取拖入的文件，请改用附件按钮选择');
+                  return;
+                }
+                onToast?.('ok', urls.length > 1 ? `正在读取拖入的 ${urls.length} 张图片…` : '正在读取拖入的图片…');
+                const { files: fetched, errors } = await fetchRemoteImageFiles(urls);
+                if (fetched.length > 0) onDropFiles(c, fetched);
+                if (errors.length > 0) {
+                  onToast?.(
+                    'err',
+                    fetched.length === 0 ? `无法读取拖入的图片：${errors[0]}` : `有 ${errors.length} 张图片未能读取：${errors[0]}`,
+                  );
+                }
               }}
               onPointerDown={(e) => {
                 cancelHold();

@@ -80,6 +80,22 @@ const server = createServer(async (req, res) => {
       state.translateFallbackRequests = (state.translateFallbackRequests ?? 0) + 1;
       result = { text: state.translateReply ?? 'Recovered draft translation' };
     }
+    else if (endpoint === '/remote-image' && req.method === 'POST') {
+      (state.remoteImageRequests ??= []).push(String(input.url ?? ''));
+      if (state.remoteImageFailure) {
+        status = 502;
+        result = { error: 'Fixture 图片不可用', code: 'REMOTE_IMAGE' };
+      } else {
+        const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=', 'base64');
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(bytes.length),
+          'X-Filename': encodeURIComponent('网页图片.png'),
+        });
+        res.end(bytes);
+        return;
+      }
+    }
     else if (endpoint === '/auth/login') {
       state.staff = true;
       result = { token: 'staff-fixture-token', role: 'staff', accountId: 'account-a' };
@@ -3084,6 +3100,108 @@ test('a real Chromium file drag (CDP) over the message list shows the overlay an
   await client.send('Input.dispatchDragEvent', { type: 'drop', x: box.x, y: box.y, data });
   await page.waitForSelector('.attach-preview');
   assert.match(await page.$eval('.attach-preview', (el) => el.textContent || ''), /CDP报价单\.pdf/);
+});
+
+test('an image dragged out of another web page is downloaded by the server and previewed over the composer', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const drag = (type, selector) => page.evaluate(({ eventType, sel }) => {
+    const transfer = new DataTransfer();
+    transfer.setData('text/html', '<img src="https://cdn.example.com/catalog/pic.png?w=800" alt="">');
+    transfer.setData('text/uri-list', 'https://cdn.example.com/catalog/pic.png?w=800');
+    const target = document.querySelector(sel);
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, { eventType: type, sel: selector });
+  assert.equal(await drag('dragenter', '.composer textarea'), true);
+  assert.equal(await drag('dragover', '.composer textarea'), true);
+  await page.waitForSelector('.chat-drop-overlay');
+  assert.match(await page.$eval('.chat-drop-overlay', (el) => el.textContent || ''), /网页图片/);
+  assert.equal(await drag('drop', '.composer textarea'), true);
+  await page.waitForFunction(() => document.querySelector('.attach-preview')?.textContent?.includes('网页图片.png'));
+  assert.deepEqual(scenario.remoteImageRequests, ['https://cdn.example.com/catalog/pic.png?w=800']);
+  assert.ok(await page.$('.attach-preview-thumb'), 'downloaded web image shows a thumbnail');
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'preview must not upload before 发送');
+  await clickText(page, '.attach-preview button', '取消');
+  await page.waitForFunction(() => !document.querySelector('.attach-preview'));
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'cancel uploads nothing');
+});
+
+test('a web image dragged onto another conversation row opens that chat and previews it', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const drag = (type) => page.evaluate((eventType) => {
+    const row = Array.from(document.querySelectorAll('.conv')).find((el) => el.textContent?.includes('Customer B'));
+    const transfer = new DataTransfer();
+    transfer.setData('text/html', '<img src="https://cdn.example.com/row-photo.png">');
+    transfer.setData('text/uri-list', 'https://cdn.example.com/row-photo.png');
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    row.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, type);
+  assert.equal(await drag('dragover'), true);
+  await page.waitForSelector('.conv.drop-target');
+  await drag('drop');
+  await page.waitForFunction(() => document.querySelector('.chat-identity')?.textContent.includes('Customer B'));
+  await page.waitForFunction(() => document.querySelector('.attach-preview')?.textContent?.includes('网页图片.png'));
+  assert.deepEqual(scenario.remoteImageRequests, ['https://cdn.example.com/row-photo.png']);
+});
+
+test('a rich link dragged into the composer is inserted as text and never fetched as an image', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.type('.composer textarea', '参考：');
+  const prevented = await page.evaluate(() => {
+    const ta = document.querySelector('.composer textarea');
+    const transfer = new DataTransfer();
+    transfer.setData('text/html', '<a href="https://example.com/docs">Docs</a>');
+    transfer.setData('text/uri-list', 'https://example.com/docs');
+    const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer });
+    ta.dispatchEvent(over);
+    const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer });
+    ta.dispatchEvent(drop);
+    return { over: over.defaultPrevented, drop: drop.defaultPrevented };
+  });
+  assert.deepEqual(prevented, { over: true, drop: true });
+  await page.waitForFunction(() => document.querySelector('.composer textarea')?.value === '参考：https://example.com/docs');
+  assert.equal(scenario.remoteImageRequests?.length ?? 0, 0, 'a plain link is not downloaded');
+  assert.equal(await page.$('.attach-preview'), null);
+});
+
+test('a web image that fails to download shows an error and leaves no preview', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  scenario.remoteImageFailure = true;
+  await page.evaluate(() => {
+    const transfer = new DataTransfer();
+    transfer.setData('text/html', '<img src="https://cdn.example.com/broken.png">');
+    transfer.setData('text/uri-list', 'https://cdn.example.com/broken.png');
+    const target = document.querySelector('.messages');
+    for (const type of ['dragenter', 'dragover', 'drop']) {
+      target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    }
+  });
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('无法读取拖入的图片'));
+  assert.match(await page.$eval('.toast', (el) => el.textContent || ''), /Fixture 图片不可用/);
+  assert.equal(await page.$('.attach-preview'), null);
+});
+
+test('dropping a file on the list background with no chat open is intercepted and guides the operator', async (t) => {
+  const page = await pageFor(t);
+  const dispatch = (type) => page.evaluate((eventType) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['solo'], '未开会话.pdf', { type: 'application/pdf' }));
+    const ev = new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer });
+    document.querySelector('.list-pane').dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, type);
+  assert.equal(await dispatch('dragenter'), true);
+  assert.equal(await dispatch('dragover'), true);
+  assert.equal(await dispatch('drop'), true);
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('请先打开一个会话'));
+  assert.equal(await page.$('.attach-preview'), null, 'nothing is queued without an open conversation');
 });
 
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {
