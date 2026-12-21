@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { createServer } from 'node:http';
-import { createCipheriv, createHmac, hkdfSync } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, hkdfSync } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync } from 'node:fs';
 import path from 'node:path';
@@ -428,4 +428,59 @@ test('maintenance bounds the media cache by total size, evicting the oldest file
   assert.equal(existsSync(path.join(dir, 'oldest.json')), false, 'its metadata goes with it');
   assert.equal(existsSync(written[1]), true);
   assert.equal(existsSync(written[2]), true);
+});
+
+test('media cache keeps the most recent chats, protecting outbound copies', () => {
+  const account = createAccount('window-session');
+  const recent = service.ensureConversation(account.id, '15550007001@c.us', 'Recent chat');
+  const old = service.ensureConversation(account.id, '15550007002@c.us', 'Old chat');
+  db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(Date.now() + 100_000, recent.id);
+  db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(1000, old.id);
+  const dir = path.join(process.env.DATA_DIR, 'media-cache');
+  mkdirSync(dir, { recursive: true });
+  const put = (id, conversation, direction = 'in') => {
+    db.prepare(
+      'INSERT INTO messages (id, conversation_id, account_id, direction, text, status, created_at) VALUES (?,?,?,?,?,?,?)',
+    ).run(id, conversation.id, account.id, direction, 'x', 'read', Date.now());
+    writeFileSync(path.join(dir, `${id}.bin`), Buffer.alloc(10, 1));
+    writeFileSync(path.join(dir, `${id}.json`), '{}');
+  };
+  put('WINDOWRECENT', recent);
+  put('WINDOWOLD', old);
+  put('WINDOWOUT', old, 'out');
+  process.env.RECENT_CHAT_CACHE_LIMIT = '1';
+  try {
+    service.runMaintenance();
+  } finally {
+    delete process.env.RECENT_CHAT_CACHE_LIMIT;
+  }
+  assert.equal(existsSync(path.join(dir, 'WINDOWRECENT.bin')), true, 'the most recent chat stays cached');
+  assert.equal(existsSync(path.join(dir, 'WINDOWOLD.bin')), false, 'an older chat is evicted');
+  assert.equal(existsSync(path.join(dir, 'WINDOWOLD.json')), false);
+  assert.equal(existsSync(path.join(dir, 'WINDOWOUT.bin')), true, 'outbound media is the only copy of what we sent');
+});
+
+test('avatar cache keeps only pictures a contact still references', () => {
+  const account = createAccount('avatar-prune');
+  const conv = service.ensureConversation(account.id, '15550008001@c.us', 'Avatar chat');
+  db.prepare('UPDATE contacts SET avatar = ? WHERE id = (SELECT contact_id FROM conversations WHERE id = ?)').run(
+    'https://pps.whatsapp.net/v/t61/live.jpg?oe=rotating',
+    conv.id,
+  );
+  const dir = path.join(process.env.DATA_DIR, 'avatar-cache');
+  mkdirSync(dir, { recursive: true });
+  const key = (url) => {
+    const u = new URL(url);
+    return createHash('sha256').update(`${u.hostname}${u.pathname}`).digest('hex');
+  };
+  const live = key('https://pps.whatsapp.net/v/t61/live.jpg?oe=rotating');
+  const dead = key('https://pps.whatsapp.net/v/t61/dead.jpg');
+  for (const k of [live, dead]) {
+    writeFileSync(path.join(dir, `${k}.bin`), 'x');
+    writeFileSync(path.join(dir, `${k}.json`), '{}');
+  }
+  service.runMaintenance();
+  assert.equal(existsSync(path.join(dir, `${live}.bin`)), true, 'a referenced avatar stays');
+  assert.equal(existsSync(path.join(dir, `${dead}.bin`)), false, 'an unreferenced avatar is removed');
+  assert.equal(existsSync(path.join(dir, `${dead}.json`)), false);
 });

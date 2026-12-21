@@ -1802,6 +1802,50 @@ export function runMaintenance(): void {
           /* skip */
         }
       }
+      // Keep the media cache aligned with the N most recently active chats
+      // (plus archived backups and our own outbound copies). Without this the
+      // cache of an old chat lives until the global size cap evicts it by age;
+      // the database itself stays small because only the file cache is pruned.
+      const recentLimit =
+        Number(process.env.RECENT_CHAT_CACHE_LIMIT) > 0 ? Math.trunc(Number(process.env.RECENT_CHAT_CACHE_LIMIT)) : 500;
+      const recent = new Set(
+        (
+          lookup
+            .prepare('SELECT id FROM conversations ORDER BY COALESCE(last_message_at, 0) DESC LIMIT ?')
+            .all(recentLimit) as { id: string }[]
+        ).map((entry) => entry.id),
+      );
+      for (const entry of lookup
+        .prepare('SELECT c.id FROM conversations c JOIN accounts a ON a.id = c.account_id WHERE a.archived = 1')
+        .all() as { id: string }[]) {
+        recent.add(entry.id);
+      }
+      const cacheInfo = lookup.prepare('SELECT conversation_id, direction FROM messages WHERE id = ?');
+      let evictedByWindow = 0;
+      for (const file of readdirSync(dir)) {
+        if (!file.endsWith('.bin')) continue;
+        const id = file.replace(/\.bin$/, '');
+        const info = cacheInfo.get(id) as { conversation_id?: string; direction?: string } | undefined;
+        if (!info) continue;
+        // Outbound media is the only copy of what we sent (the gateway often
+        // cannot serve it later), so it is never evicted by the chat window.
+        if (String(info.direction ?? '') === 'out') continue;
+        if (recent.has(String(info.conversation_id ?? ''))) continue;
+        try {
+          unlinkSync(path.join(dir, file));
+          try {
+            unlinkSync(path.join(dir, `${id}.json`));
+          } catch {
+            /* meta may be missing */
+          }
+          evictedByWindow += 1;
+        } catch {
+          /* skip */
+        }
+      }
+      if (evictedByWindow > 0) {
+        console.info(`[maintenance] media-cache: evicted ${evictedByWindow} file(s) outside the ${recentLimit} most recent chats`);
+      }
       // Bound the cache by total size (LRU by mtime). The orphan sweep above
       // never shrinks a long-lived account, and media-cache grows with every
       // attachment; a full disk would take the whole CRM down. Files stay
@@ -1842,40 +1886,62 @@ export function runMaintenance(): void {
     const avatars = path.join(config.dataDir, 'avatar-cache');
     if (existsSync(avatars)) {
       const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-      const files = readdirSync(avatars)
+      // `/api/avatar` keys its disk cache by host+path of the signed CDN URL.
+      // Keep only pictures a contact still references, so removed contacts or
+      // replaced pictures do not pile up; the age and count caps below remain
+      // as a fallback when the contact table cannot be read or is empty.
+      const liveKeys = new Set<string>();
+      try {
+        const rows = getDb().prepare("SELECT avatar FROM contacts WHERE avatar LIKE 'http%'").all() as { avatar: string }[];
+        for (const row of rows) {
+          try {
+            const u = new URL(row.avatar);
+            liveKeys.add(createHash('sha256').update(`${u.hostname}${u.pathname}`).digest('hex'));
+          } catch {
+            /* not a URL: nothing cached under it */
+          }
+        }
+      } catch {
+        /* best effort */
+      }
+      const entries = readdirSync(avatars)
+        .filter((file) => file.endsWith('.bin'))
         .map((file) => {
           const full = path.join(avatars, file);
           try {
-            return { full, mtime: statSync(full).mtimeMs };
+            return { key: file.slice(0, -4), full, mtime: statSync(full).mtimeMs };
           } catch {
             return null;
           }
         })
-        .filter((f): f is { full: string; mtime: number } => Boolean(f));
-      for (const file of files) {
-        if (file.mtime < cutoff) {
-          try {
-            unlinkSync(file.full);
-          } catch {
-            /* skip */
-          }
+        .filter((f): f is { key: string; full: string; mtime: number } => Boolean(f));
+      const removeAvatar = (entry: { key: string; full: string }) => {
+        try {
+          unlinkSync(entry.full);
+          unlinkSync(path.join(avatars, `${entry.key}.json`));
+        } catch {
+          /* skip */
         }
-      }
-      // `/api/avatar` is an unauthenticated proxy, so bound the directory by
-      // count as well: WhatsApp CDN URLs carry rotating tokens, which means an
-      // endless supply of distinct cache keys.
+      };
+      const survivors = entries.filter((entry) => {
+        if (liveKeys.size > 0 && !liveKeys.has(entry.key)) {
+          removeAvatar(entry);
+          return false;
+        }
+        if (entry.mtime < cutoff) {
+          removeAvatar(entry);
+          return false;
+        }
+        return true;
+      });
+      // Bound the directory by count as well: WhatsApp CDN URLs carry rotating
+      // tokens, which means an endless supply of distinct cache keys.
       const MAX_AVATARS = 3000;
-      if (files.length > MAX_AVATARS) {
-        files
+      if (survivors.length > MAX_AVATARS) {
+        survivors
           .sort((a, b) => a.mtime - b.mtime)
-          .slice(0, files.length - MAX_AVATARS)
-          .forEach((file) => {
-            try {
-              unlinkSync(file.full);
-            } catch {
-              /* skip */
-            }
-          });
+          .slice(0, survivors.length - MAX_AVATARS)
+          .forEach(removeAvatar);
       }
     }
   } catch {
