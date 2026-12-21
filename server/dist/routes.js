@@ -2536,6 +2536,7 @@ export async function registerRoutes(app) {
             return reply;
         try {
             let items = [];
+            let caption = '';
             if (req.isMultipart()) {
                 for await (const part of req.parts()) {
                     if (part.type === 'file') {
@@ -2548,12 +2549,18 @@ export async function registerRoutes(app) {
                             mimetype: part.mimetype || 'image/jpeg',
                         });
                     }
+                    else if (part.fieldname === 'caption') {
+                        caption = String(part.value ?? '').trim();
+                    }
                 }
             }
             else {
                 const b = (req.body ?? {});
                 items = Array.isArray(b.items) ? b.items : [];
+                caption = String(b.caption ?? '').trim();
             }
+            if (caption && items.length > 0 && !items[0].caption)
+                items[0].caption = caption;
             return await sendAlbum(req.params.id, items);
         }
         catch (e) {
@@ -3673,7 +3680,7 @@ export async function registerRoutes(app) {
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.97',
+        version: '0.9.98',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

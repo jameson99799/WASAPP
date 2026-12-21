@@ -2627,6 +2627,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req))) return reply;
     try {
       let items: Array<{ base64: string; mimetype: string; caption?: string }> = [];
+      let caption = '';
       if (req.isMultipart()) {
         for await (const part of req.parts()) {
           if (part.type === 'file') {
@@ -2638,12 +2639,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
               base64: buffer.toString('base64'),
               mimetype: part.mimetype || 'image/jpeg',
             });
+          } else if ((part as any).fieldname === 'caption') {
+            caption = String((part as any).value ?? '').trim();
           }
         }
       } else {
         const b = (req.body ?? {}) as any;
         items = Array.isArray(b.items) ? b.items : [];
+        caption = String(b.caption ?? '').trim();
       }
+      if (caption && items.length > 0 && !items[0].caption) items[0].caption = caption;
       return await sendAlbum((req.params as any).id, items);
     } catch (e) {
       return fail(reply, e);
@@ -3702,7 +3707,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.97',
+    version: '0.9.98',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

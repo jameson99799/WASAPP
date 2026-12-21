@@ -3072,9 +3072,10 @@ export async function sendAlbum(conversationId, items) {
         throw new Error('该账号不支持相册');
     const result = await provider.sendAlbum(pa, conv.wa_chat_id, items);
     const ids = Array.isArray(result?.messages) ? result.messages.map((m) => String(m.messageId ?? '')) : [];
+    const caption = items.map((item) => String(item.caption ?? '').trim()).find(Boolean);
     const message = ingest(account.id, {
         waChatId: conv.wa_chat_id,
-        text: `[相册] ${items.length} 张图片`,
+        text: caption ? `[相册] ${caption}` : `[相册] ${items.length} 张图片`,
         type: 'image',
         fromMe: true,
         waMessageId: ids[0] || undefined,

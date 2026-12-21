@@ -380,11 +380,21 @@ const server = createServer(async (req, res) => {
       }
       const id = endpoint.split('/')[2];
       state.lastMediaUpload = { contentType: String(req.headers['content-type'] ?? ''), raw: body };
+      (state.mediaUploads ??= []).push({ contentType: state.lastMediaUpload.contentType, raw: body });
       const isVoice = /name="voice"/.test(body);
       result = isVoice
         ? { ...message(id, '语音', `sent-voice-${(state.voiceSeq = (state.voiceSeq ?? 0) + 1)}`), type: 'audio', direction: 'out', filename: 'voice.ogg' }
         : { ...message(id, 'media-a.txt', 'sent-media-a'), type: 'document', filename: 'media-a.txt', direction: 'out' };
       state.messages[id].push(result);
+    } else if (endpoint.endsWith('/album') && req.method === 'POST') {
+      if (state.holdMedia) {
+        state.holdMedia.started.resolve();
+        await state.holdMedia.release.promise;
+      }
+      const id = endpoint.split('/')[2];
+      state.albumUploads = (state.albumUploads ?? 0) + 1;
+      state.lastAlbumUpload = { contentType: String(req.headers['content-type'] ?? ''), raw: body };
+      result = { ok: true };
     } else if (endpoint.endsWith('/messages/page')) {
       state.holdPage.started.resolve();
       await state.holdPage.release.promise;
@@ -1819,14 +1829,18 @@ test('messages received during a refresh survive its older response', async (t) 
 test('a delayed media send refreshes the conversation that sent it', async (t) => {
   const page = await pageFor(t);
   await openChat(page, 'A');
-  scenario.holdMedia = { started: deferred(), release: deferred() };
-  t.after(() => scenario.holdMedia?.release.resolve());
   await page.$eval('.composer input[type="file"]', (el) => {
     const transfer = new DataTransfer();
     transfer.items.add(new File(['audit'], 'media-a.txt', { type: 'text/plain' }));
     el.files = transfer.files;
     el.dispatchEvent(new Event('change', { bubbles: true }));
   });
+  // Picking a file previews it first; nothing uploads until 发送 is clicked.
+  await page.waitForSelector('.attach-preview-item');
+  assert.equal(await page.$eval('.attach-preview', (el) => el.textContent || '').then((text) => /media-a\.txt/.test(text)), true);
+  scenario.holdMedia = { started: deferred(), release: deferred() };
+  t.after(() => scenario.holdMedia?.release.resolve());
+  await page.click('.attach-preview .attach-send-btn');
   await scenario.holdMedia.started.promise;
   await openChat(page, 'B');
   scenario.holdMedia.release.resolve();
@@ -2823,6 +2837,122 @@ test('messages that piled up while the computer slept are caught up without repl
   await new Promise((resolve) => setTimeout(resolve, 400));
   const log = await page.evaluate(() => (window.__notifLog || []).filter((e) => e.includes('Arrived while asleep')));
   assert.deepEqual(log, [], 'sleep backlog catch-up must update the list silently');
+});
+
+test('a pasted screenshot is previewed and can be cancelled or sent with a caption', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const pasteImage = async (name) => {
+    await page.evaluate((fileName) => {
+      const bin = atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=');
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], fileName, { type: 'image/png' }));
+      const target = document.querySelector('.composer textarea');
+      let ev;
+      try {
+        ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer });
+      } catch {
+        ev = new Event('paste', { bubbles: true, cancelable: true });
+      }
+      if (!ev.clipboardData || !ev.clipboardData.files || ev.clipboardData.files.length === 0) {
+        Object.defineProperty(ev, 'clipboardData', { value: transfer });
+      }
+      target.dispatchEvent(ev);
+    }, name);
+  };
+  await pasteImage('screenshot.png');
+  await page.waitForSelector('.attach-preview');
+  const previewText = await page.$eval('.attach-preview', (el) => el.textContent || '');
+  assert.match(previewText, /screenshot\.png/);
+  assert.match(previewText, /图片/);
+  assert.ok(await page.$('.attach-preview-thumb'), 'image attachment shows a thumbnail');
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'preview must not upload before sending');
+  await page.type('.composer textarea', '请看截图');
+  await clickText(page, '.attach-preview button', '取消');
+  await page.waitForFunction(() => !document.querySelector('.attach-preview'));
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'cancel uploads nothing');
+  assert.equal(await page.$eval('.composer textarea', (el) => el.value), '请看截图');
+
+  await pasteImage('screenshot.png');
+  await page.waitForSelector('.attach-preview');
+  await page.click('.composer .send-btn[aria-label="发送"]');
+  for (let i = 0; i < 80 && (scenario.mediaUploads?.length ?? 0) === before; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(scenario.mediaUploads?.length, before + 1, 'main send button uploads the previewed attachment');
+  const upload = scenario.mediaUploads.at(-1);
+  assert.match(upload.raw, /screenshot\.png/);
+  assert.match(upload.raw, /name="caption"[\s\S]*请看截图/);
+  await page.waitForFunction(() => !document.querySelector('.attach-preview'));
+  assert.equal(await page.$eval('.composer textarea', (el) => el.value), '', 'caption clears after sending');
+});
+
+test('dragging files onto the chat shows an overlay, previews each type, and sends after confirm', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const before = scenario.mediaUploads?.length ?? 0;
+  const dispatchDrag = (type) => page.evaluate((eventType) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['%PDF-1.4 demo'], '报价单.pdf', { type: 'application/pdf' }));
+    transfer.items.add(new File(['xlsx blob'], '订单.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    transfer.items.add(new File(['zip blob'], '资料.zip', { type: 'application/zip' }));
+    document.querySelector('.chat').dispatchEvent(new DragEvent(eventType, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+  }, type);
+  await dispatchDrag('dragenter');
+  await dispatchDrag('dragover');
+  await page.waitForSelector('.chat-drop-overlay');
+  assert.match(await page.$eval('.chat-drop-overlay', (el) => el.textContent || ''), /松开/);
+  await dispatchDrag('drop');
+  await page.waitForFunction(() => !document.querySelector('.chat-drop-overlay') && document.querySelectorAll('.attach-preview-item').length === 3);
+  const previewText = await page.$eval('.attach-preview', (el) => el.textContent || '');
+  assert.match(previewText, /报价单\.pdf/);
+  assert.match(previewText, /PDF/);
+  assert.match(previewText, /订单\.xlsx/);
+  assert.match(previewText, /XLSX 表格/);
+  assert.match(previewText, /资料\.zip/);
+  assert.match(previewText, /ZIP 压缩包/);
+  assert.equal(scenario.mediaUploads?.length ?? 0, before, 'drop only previews until 发送');
+  await page.type('.composer textarea', '附件说明');
+  await page.click('.attach-preview .attach-send-btn');
+  for (let i = 0; i < 120 && (scenario.mediaUploads?.length ?? 0) < before + 3; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(scenario.mediaUploads?.length, before + 3);
+  const sent = scenario.mediaUploads.slice(before);
+  assert.match(sent[0].raw, /报价单\.pdf/);
+  assert.match(sent[0].raw, /name="caption"[\s\S]*附件说明/);
+  assert.match(sent[1].raw, /订单\.xlsx/);
+  assert.match(sent[2].raw, /资料\.zip/);
+  await page.waitForFunction(() => !document.querySelector('.attach-preview'));
+});
+
+test('dropping several images previews thumbnails and sends one album', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const beforeAlbum = scenario.albumUploads ?? 0;
+  const beforeMedia = scenario.mediaUploads?.length ?? 0;
+  await page.evaluate(() => {
+    const bin = atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6kuUAAAAASUVORK5CYII=');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], 'one.png', { type: 'image/png' }));
+    transfer.items.add(new File([bytes], 'two.png', { type: 'image/png' }));
+    const target = document.querySelector('.chat');
+    target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+  });
+  await page.waitForSelector('.attach-preview');
+  assert.equal(await page.$$eval('.attach-preview-item', (els) => els.length), 2);
+  assert.equal(await page.$$eval('.attach-preview-thumb', (els) => els.length), 2);
+  assert.equal(scenario.albumUploads ?? 0, beforeAlbum);
+  await page.click('.attach-preview .attach-send-btn');
+  for (let i = 0; i < 80 && (scenario.albumUploads ?? 0) === beforeAlbum; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(scenario.albumUploads, beforeAlbum + 1);
+  assert.equal(scenario.mediaUploads?.length ?? 0, beforeMedia, 'two images use the album endpoint, not two separate media uploads');
+  assert.match(scenario.lastAlbumUpload.raw, /one\.png/);
+  assert.match(scenario.lastAlbumUpload.raw, /two\.png/);
+  assert.match(scenario.lastAlbumUpload.raw, /name="files"/);
+  await page.waitForFunction(() => !document.querySelector('.attach-preview'));
 });
 
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {

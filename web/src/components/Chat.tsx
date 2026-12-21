@@ -1,4 +1,4 @@
-﻿import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { del, get, getApiBase, getToken, patch, post, put } from '../api';
 import type { ChatTemplate, Conversation, ConversationDetails, GroupParticipant, Message, SettingsInfo } from '../types';
 import { LANGS, langZh, DEFAULT_DRAFT_LANGS } from '../types';
@@ -55,6 +55,71 @@ interface SyncJobInfo {
   fetched: number;
   inserted?: number;
   error?: string;
+}
+
+/** Local attachment waiting in the composer preview until 发送 / 取消. */
+interface PendingAttachment {
+  id: string;
+  file: File;
+  previewUrl: string | null;
+  kind: 'image' | 'video' | 'audio' | 'document';
+  sticker: boolean;
+}
+
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|heic|heif|avif)$/i;
+const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|avi|3gp)$/i;
+const AUDIO_EXT = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|flac|webm)$/i;
+const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
+const MAX_PENDING_FILES = 30;
+
+function attachmentKind(file: File): PendingAttachment['kind'] {
+  const type = String(file.type || '').toLowerCase();
+  const name = String(file.name || '');
+  if (type.startsWith('image/') || IMAGE_EXT.test(name)) return 'image';
+  if (type.startsWith('video/') || VIDEO_EXT.test(name)) return 'video';
+  if (type.startsWith('audio/') || AUDIO_EXT.test(name)) return 'audio';
+  return 'document';
+}
+
+function formatFileSize(bytes: number): string {
+  const size = Math.max(0, Number(bytes) || 0);
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(size < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+
+function attachmentTypeLabel(file: File, kind: PendingAttachment['kind']): string {
+  if (kind === 'image') return '图片';
+  if (kind === 'video') return '视频';
+  if (kind === 'audio') return '音频';
+  const ext = (/\.([A-Za-z0-9]{1,8})$/.exec(file.name || '')?.[1] ?? '').toUpperCase();
+  if (ext === 'PDF') return 'PDF';
+  if (['ZIP', 'RAR', '7Z', 'TAR', 'GZ', 'BZ2', 'XZ'].includes(ext)) return ext === '7Z' ? '7Z 压缩包' : `${ext} 压缩包`;
+  if (['XLS', 'XLSX', 'CSV', 'ODS'].includes(ext)) return `${ext} 表格`;
+  if (['DOC', 'DOCX', 'RTF', 'TXT', 'MD', 'ODT'].includes(ext)) return `${ext} 文档`;
+  return ext ? `${ext} 文件` : '文件';
+}
+
+function pastedFileName(file: File): string {
+  const existing = String(file.name || '').trim();
+  if (existing) return existing;
+  const mime = String(file.type || 'image/png').toLowerCase();
+  const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : mime.split('/')[1]?.replace(/[^a-z0-9]/g, '') || 'png';
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  return `screenshot-${stamp}.${ext}`;
+}
+
+function clipboardFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  const items = data.items ? Array.from(data.items) : [];
+  for (const item of items) {
+    if (item.kind !== 'file') continue;
+    const file = item.getAsFile();
+    if (file) files.push(file);
+  }
+  if (files.length === 0 && data.files) files.push(...Array.from(data.files));
+  return files;
 }
 
 export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, registerBack }: Props) {
@@ -116,6 +181,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const recordStartAtRef = useRef(0);
   const recordCancelledRef = useRef(false);
   const [attachMode, setAttachMode] = useState<'media' | 'sticker' | 'album'>('media');
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [sendingAttachments, setSendingAttachments] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  const pendingSeqRef = useRef(0);
   const [richMode, setRichMode] = useState<'location' | 'contact' | 'poll' | null>(null);
   const [richForm, setRichForm] = useState({
     lat: '',
@@ -1317,8 +1388,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
   }
 
-  /** Enter dispatch: a ready translation goes out first; otherwise the raw text. */
+  /** Enter dispatch: previewed attachments first, then a ready translation, otherwise the raw text. */
   async function sendOrTranslate() {
+    if (pendingAttachmentsRef.current.length > 0) {
+      await sendPendingAttachments();
+      return;
+    }
     if (preview) await sendTranslated();
     else await doSend();
   }
@@ -1945,73 +2020,256 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     }
   }
 
+  const replacePendingAttachments = useCallback((update: (prev: PendingAttachment[]) => PendingAttachment[]) => {
+    const next = update(pendingAttachmentsRef.current);
+    pendingAttachmentsRef.current = next;
+    setPendingAttachments(next);
+  }, []);
+
+  /** Queues picked/pasted/dropped files for preview; nothing uploads until 发送. */
+  const addPendingFiles = useCallback((incoming: File[], mode: 'media' | 'sticker' | 'album' = 'media') => {
+    if (!incoming || incoming.length === 0) return;
+    const current = pendingAttachmentsRef.current;
+    const room = Math.max(0, MAX_PENDING_FILES - current.length);
+    const accepted: PendingAttachment[] = [];
+    let errorMessage = '';
+    let seq = pendingSeqRef.current;
+    for (const raw of incoming) {
+      if (accepted.length >= room) {
+        errorMessage = `一次最多发送 ${MAX_PENDING_FILES} 个文件`;
+        break;
+      }
+      let file = raw;
+      if (!file.name || !file.name.trim()) {
+        try {
+          file = new File([file], pastedFileName(file), {
+            type: file.type || 'image/png',
+            lastModified: file.lastModified || Date.now(),
+          });
+        } catch {
+          /* keep the original File when the browser refuses reconstruction */
+        }
+      }
+      if (file.size === 0) {
+        errorMessage = `文件为空：${file.name || '未命名文件'}`;
+        continue;
+      }
+      if (file.size > MAX_ATTACH_BYTES) {
+        errorMessage = `文件超过 25MB：${file.name || '未命名文件'}`;
+        continue;
+      }
+      const kind = attachmentKind(file);
+      let previewUrl: string | null = null;
+      if (kind === 'image') {
+        try {
+          previewUrl = URL.createObjectURL(file);
+        } catch {
+          previewUrl = null;
+        }
+      }
+      seq += 1;
+      accepted.push({
+        id: `att-${Date.now()}-${seq}`,
+        file,
+        previewUrl,
+        kind,
+        sticker: mode === 'sticker' && kind === 'image',
+      });
+    }
+    pendingSeqRef.current = seq;
+    if (accepted.length > 0) {
+      replacePendingAttachments((prev) => [...prev, ...accepted]);
+      setError('');
+      setPreview(null);
+    }
+    if (errorMessage) onToast('err', errorMessage);
+  }, [onToast, replacePendingAttachments]);
+
+  function removePendingAttachment(id: string) {
+    if (sendingAttachments) return;
+    const target = pendingAttachmentsRef.current.find((att) => att.id === id);
+    if (target?.previewUrl) {
+      try { URL.revokeObjectURL(target.previewUrl); } catch { /* already gone */ }
+    }
+    replacePendingAttachments((prev) => prev.filter((att) => att.id !== id));
+  }
+
+  function cancelPendingAttachments() {
+    if (sendingAttachments) return;
+    const current = pendingAttachmentsRef.current;
+    for (const att of current) {
+      if (att.previewUrl) {
+        try { URL.revokeObjectURL(att.previewUrl); } catch { /* already gone */ }
+      }
+    }
+    replacePendingAttachments(() => []);
+    setError('');
+    setAttachMode('media');
+  }
+
+  // Pasting screenshots / copied images while the chat is open queues them for
+  // preview, exactly like WhatsApp Web. Text pastes keep their native behaviour.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const composer = taRef.current;
+      if (target && target !== composer) {
+        if (target.closest('input, textarea, select, [contenteditable="true"], .sheet, .media-viewer, .emoji-pop, .doc-preview, .settings-page')) return;
+      }
+      if (target && target.closest?.('.sheet, .media-viewer, .emoji-pop, .doc-preview')) return;
+      const files = clipboardFiles(event.clipboardData ?? null);
+      if (files.length === 0) return;
+      event.preventDefault();
+      addPendingFiles(files, 'media');
+    };
+    document.addEventListener('paste', onPaste as EventListener);
+    return () => document.removeEventListener('paste', onPaste as EventListener);
+  }, [addPendingFiles]);
+
+  // Free any un-sent preview blobs when leaving this conversation (Chat is keyed by chat).
+  useEffect(() => () => {
+    for (const att of pendingAttachmentsRef.current) {
+      if (att.previewUrl) {
+        try { URL.revokeObjectURL(att.previewUrl); } catch { /* already gone */ }
+      }
+    }
+    pendingAttachmentsRef.current = [];
+  }, []);
+
+  const hasDraggedFiles = (event: React.DragEvent<HTMLElement>) =>
+    Array.from(event.dataTransfer?.types ?? []).includes('Files');
+
+  function onChatDragEnter(event: React.DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    if (dragDepthRef.current === 1) setDragActive(true);
+  }
+
+  function onChatDragOver(event: React.DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  }
+
+  function onChatDragLeave(event: React.DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  }
+
+  function onChatDrop(event: React.DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) addPendingFiles(files, 'media');
+  }
+
+  async function rawPostMedia(path: string, form: FormData) {
+    const res = await fetch(`${getApiBase()}/api${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${getToken()}` },
+      body: form,
+      // An upload must not hang forever when the mobile link stalls.
+      signal: AbortSignal.timeout(120_000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as any)?.error || `发送失败（${res.status}）`);
+    return data;
+  }
+
   async function pickFile(event: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (files.length === 0) return;
-    // Attaching a file while replying keeps the quote, like WhatsApp Web.
+    const mode = attachMode;
+    setAttachMode('media');
+    // Same preview step as paste/drop: the operator confirms with 发送 or cancels.
+    addPendingFiles(files, mode);
+  }
+
+  /** Uploads the previewed files (after 发送 / green send button). */
+  async function sendPendingAttachments() {
+    if (sendingAttachments) return;
+    const items = pendingAttachmentsRef.current.slice();
+    if (items.length === 0) return;
+    setSendingAttachments(true);
+    setError('');
+    const caption = String(preview ?? text).trim();
     const reply = replyTo;
-    // FormData streams the file straight off disk — no dataURL/base64 copy in
-    // JS memory, which is what OOM'd low-end phones on 30-image albums.
-    const rawPost = async (path: string, form: FormData) => {
-      const res = await fetch(`${getApiBase()}/api${path}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${getToken()}` },
-        body: form,
-        // An upload must not hang forever when the mobile link stalls.
-        signal: AbortSignal.timeout(120_000),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error((data as any)?.error || `发送失败（${res.status}）`);
-      return data;
-    };
+    let sentAny = false;
     try {
-      if (attachMode === 'album') {
-        const images = files.slice(0, 30).filter((f) => f.type.startsWith('image/'));
-        if (images.length === 0) throw new Error('请选择图片');
-        // 手机相册里只想发一张也允许：单张走普通图片发送，不再强制凑两张。
-        if (images.length === 1) {
-          const file = images[0];
-          if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB');
-          const form = new FormData();
-          form.append('file', file);
-          form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-          if (reply) form.append('replyToWaId', reply.waMessageId);
-          await rawPost(`/conversations/${conversation.id}/media`, form);
-        } else {
-          for (const file of images) {
-            if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB');
-          }
-          const form = new FormData();
-          for (const file of images) form.append('files', file);
-          await rawPost(`/conversations/${conversation.id}/album`, form);
-        }
-      } else {
-        const file = files[0];
-        if (file.size > 25 * 1024 * 1024) throw new Error('文件超过 25MB');
-        const form = new FormData();
-        form.append('file', file);
-        // Idempotency-Key for the gateway: a retry of this upload replays the
-        // first send instead of delivering the file twice.
-        form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-        if (reply) form.append('replyToWaId', reply.waMessageId);
-        if (attachMode === 'sticker') {
+      const allImages = items.every((att) => att.kind === 'image' && !att.sticker);
+      const allStickers = items.every((att) => att.sticker);
+      if (allStickers) {
+        for (const att of items) {
           await post(`/conversations/${conversation.id}/sticker`, {
-            base64: await readBase64(file),
-            mimetype: file.type || 'image/webp',
-            filename: file.name,
+            base64: await readBase64(att.file),
+            mimetype: att.file.type || 'image/webp',
+            filename: att.file.name,
           });
-        } else {
-          await rawPost(`/conversations/${conversation.id}/media`, form);
+          sentAny = true;
+          if (att.previewUrl) {
+            try { URL.revokeObjectURL(att.previewUrl); } catch { /* already gone */ }
+          }
+          replacePendingAttachments((prev) => prev.filter((item) => item.id !== att.id));
+        }
+      } else if (allImages && items.length >= 2) {
+        const form = new FormData();
+        for (const att of items) form.append('files', att.file, att.file.name || 'image');
+        if (caption) form.append('caption', caption);
+        if (reply) form.append('replyToWaId', reply.waMessageId);
+        await rawPostMedia(`/conversations/${conversation.id}/album`, form);
+        sentAny = true;
+      } else {
+        for (let i = 0; i < items.length; i += 1) {
+          const att = items[i];
+          if (att.sticker) {
+            await post(`/conversations/${conversation.id}/sticker`, {
+              base64: await readBase64(att.file),
+              mimetype: att.file.type || 'image/webp',
+              filename: att.file.name,
+            });
+          } else {
+            const form = new FormData();
+            form.append('file', att.file, att.file.name || 'file');
+            // Idempotency-Key for the gateway: a retry of this upload replays the
+            // first send instead of delivering the file twice.
+            form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${i}`);
+            if (!sentAny && caption) form.append('caption', caption);
+            if (!sentAny && reply) form.append('replyToWaId', reply.waMessageId);
+            await rawPostMedia(`/conversations/${conversation.id}/media`, form);
+          }
+          sentAny = true;
+          if (att.previewUrl) {
+            try { URL.revokeObjectURL(att.previewUrl); } catch { /* already gone */ }
+          }
+          replacePendingAttachments((prev) => prev.filter((item) => item.id !== att.id));
         }
       }
-      setAttachOpen(false);
-      if (reply) setReplyTo(null);
+      // Defensive: clear whatever remains after a successful album/sticker batch.
+      for (const att of pendingAttachmentsRef.current) {
+        if (att.previewUrl) {
+          try { URL.revokeObjectURL(att.previewUrl); } catch { /* already gone */ }
+        }
+      }
+      replacePendingAttachments(() => []);
+      setText('');
+      setPreview(null);
+      setReplyTo(null);
+      if (taRef.current) taRef.current.style.height = 'auto';
+      void post(`/conversations/${conversation.id}/typing`, { state: 'paused' }).catch(() => {});
       await onRefreshMessages();
       scrollToLatest('auto');
-      onToast('ok', '已发送');
+      onToast('ok', items.length > 1 ? `已发送 ${items.length} 个附件` : '已发送');
     } catch (e: any) {
-      onToast('err', e.message);
+      const message = e?.message ?? '发送失败';
+      setError(message);
+      onToast('err', message);
+    } finally {
+      setSendingAttachments(false);
     }
   }
 
@@ -2326,7 +2584,19 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const tplGroups = groupTemplates(tplFiltered);
 
   return (
-    <section className="chat">
+    <section
+      className="chat"
+      onDragEnter={onChatDragEnter}
+      onDragOver={onChatDragOver}
+      onDragLeave={onChatDragLeave}
+      onDrop={onChatDrop}
+    >
+      {dragActive && (
+        <div className="chat-drop-overlay" role="status">
+          <strong>松开以发送文件</strong>
+          <small>图片、截图、PDF、表格、压缩包等都可以拖到这里</small>
+        </div>
+      )}
       <header className="chat-head">
         <button className="icon-btn only-mobile" onClick={onBack} aria-label="返回">
           <IconBack />
@@ -2543,7 +2813,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               <span>{preview}</span>
             </div>
             <div className="preview-actions">
-              <button className="btn-mini" disabled={busy !== null} onClick={sendTranslated}>
+              <button
+                className="btn-mini"
+                disabled={busy !== null || sendingAttachments}
+                onClick={() => void (pendingAttachments.length > 0 ? sendPendingAttachments() : sendTranslated())}
+              >
                 发送译文
               </button>
               <button className="btn-mini" disabled={busy !== null} onClick={doTranslate}>
@@ -2551,6 +2825,57 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               </button>
               <button className="icon-btn" onClick={() => setPreview(null)} aria-label="取消译文">
                 <IconX size={16} />
+              </button>
+            </div>
+          </div>
+        )}
+        {pendingAttachments.length > 0 && (
+          <div className="attach-preview" role="region" aria-label="待发送附件">
+            <div className="attach-preview-list">
+              {pendingAttachments.map((att) => (
+                <div key={att.id} className={`attach-preview-item kind-${att.kind}`} data-attach-id={att.id}>
+                  {att.previewUrl ? (
+                    <img className="attach-preview-thumb" src={att.previewUrl} alt={att.file.name || '图片预览'} />
+                  ) : (
+                    <span className="attach-preview-icon" aria-hidden="true">
+                      {attachmentTypeLabel(att.file, att.kind).split(' ')[0].slice(0, 5)}
+                    </span>
+                  )}
+                  <span className="attach-preview-meta">
+                    <span className="attach-preview-name" title={att.file.name}>{att.file.name || '未命名文件'}</span>
+                    <span className="attach-preview-sub">
+                      {attachmentTypeLabel(att.file, att.kind)} · {formatFileSize(att.file.size)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="attach-preview-remove"
+                    aria-label={`移除 ${att.file.name || '附件'}`}
+                    title="移除"
+                    disabled={sendingAttachments}
+                    onClick={() => removePendingAttachment(att.id)}
+                  >
+                    <IconX size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="attach-preview-actions">
+              <button
+                type="button"
+                className="btn-mini attach-cancel-btn"
+                disabled={sendingAttachments}
+                onClick={cancelPendingAttachments}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-mini btn-primary attach-send-btn"
+                disabled={sendingAttachments}
+                onClick={() => void sendPendingAttachments()}
+              >
+                {sendingAttachments ? '发送中…' : '发送'}
               </button>
             </div>
           </div>
@@ -2667,11 +2992,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               <IconSpark />
             </button>
           </div>
-          {!text.trim() && !preview ? (
+          {pendingAttachments.length === 0 && !text.trim() && !preview ? (
             <button
               type="button"
               className="send-btn mic-btn"
-              disabled={busy !== null || sendingVoice}
+              disabled={busy !== null || sendingVoice || sendingAttachments}
               onClick={() => void startVoiceRecording()}
               aria-label="录制语音"
               title="录制语音"
@@ -2680,13 +3005,14 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             </button>
           ) : (
             <button
+              type="button"
               className="send-btn"
-              disabled={!text.trim() || busy !== null}
-              onClick={() => void doSend()}
+              disabled={sendingAttachments || sendingVoice || busy !== null || (pendingAttachments.length === 0 && !text.trim())}
+              onClick={() => void (pendingAttachments.length > 0 ? sendPendingAttachments() : doSend())}
               aria-label="发送"
-              title="发送"
+              title={pendingAttachments.length > 0 ? '发送附件' : '发送'}
             >
-              {busy === 'send' ? <span className="spinner" /> : <IconSend />}
+              {busy === 'send' || sendingAttachments ? <span className="spinner" /> : <IconSend />}
             </button>
           )}
         </div>

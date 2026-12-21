@@ -1364,6 +1364,117 @@ ul { margin: 0; padding: 0; list-style: none; }
   .preview-text { max-height: 24dvh; }
   .preview-actions { justify-content: flex-start; }
 }
+
+/* 拖拽文件到聊天区时的提示层 */
+.chat-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  border: 3px dashed rgba(255, 255, 255, 0.8);
+  border-radius: 8px;
+  background: rgba(11, 20, 26, 0.52);
+  color: #fff;
+  text-align: center;
+  pointer-events: none;
+}
+.chat-drop-overlay strong { font-size: 17px; font-weight: 600; }
+.chat-drop-overlay small { font-size: 12.5px; opacity: 0.9; }
+
+/* 待发送附件预览（粘贴 / 拖拽 / 选择文件后先预览，再发送或取消） */
+.attach-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  border-left: 4px solid var(--wa-green);
+  border-radius: 6px;
+  background: var(--wa-panel);
+  box-shadow: var(--wa-bubble-shadow);
+}
+.attach-preview-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  -webkit-overflow-scrolling: touch;
+}
+.attach-preview-item {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 172px;
+  max-width: 250px;
+  padding: 5px 6px;
+  border: 1px solid var(--wa-border);
+  border-radius: 7px;
+  background: var(--wa-panel-alt);
+}
+.attach-preview-thumb {
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 5px;
+  object-fit: cover;
+  background: rgba(11, 20, 26, 0.08);
+}
+.attach-preview-icon {
+  flex: none;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  background: var(--wa-green-soft);
+  color: var(--wa-green-dark);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.attach-preview-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.attach-preview-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--wa-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attach-preview-sub { font-size: 11px; color: var(--wa-text-2); white-space: nowrap; }
+.attach-preview-remove {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--wa-text-2);
+}
+.attach-preview-remove:hover { background: var(--wa-hover); color: var(--wa-text); }
+.attach-preview-actions { flex: none; display: flex; align-items: center; gap: 5px; }
+.attach-preview .btn-primary {
+  background: var(--wa-green);
+  color: #fff;
+  border-color: transparent;
+}
+.attach-preview .btn-primary:hover { background: var(--wa-green-dark); }
+@media (max-width: 560px) {
+  .attach-preview { flex-wrap: wrap; align-items: stretch; }
+  .attach-preview-list { flex-basis: 100%; }
+  .attach-preview-actions { width: 100%; justify-content: flex-end; }
+}
 .row-actions { display: flex; align-items: center; gap: 4px; }
 
 /* 附件 / 草稿语言选择 */
