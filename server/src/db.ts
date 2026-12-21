@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   wa_chat_id TEXT NOT NULL,
   target_lang TEXT NOT NULL DEFAULT 'zh',
   unread INTEGER NOT NULL DEFAULT 0,
+  read_rowid INTEGER NOT NULL DEFAULT 0,
   pinned INTEGER NOT NULL DEFAULT 0,
   is_group INTEGER NOT NULL DEFAULT 0,
   last_message_at INTEGER NOT NULL,
@@ -274,6 +275,17 @@ function migrate(db: DatabaseSync): void {
   add('conversations', 'sync_total', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'sync_fetched', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'last_synced_at', 'INTEGER');
+  // v0.9.97: read watermark (highest inbound rowid already read) so background
+  // catch-up polls can tell an unread new message from one already read.
+  add('conversations', 'read_rowid', 'INTEGER NOT NULL DEFAULT 0');
+  try {
+    db.exec(`UPDATE conversations
+                SET read_rowid = COALESCE((SELECT MAX(m.rowid) FROM messages m
+                                           WHERE m.conversation_id = conversations.id AND m.direction = 'in'), 0)
+              WHERE read_rowid = 0 AND unread = 0`);
+  } catch {
+    /* migration is best effort */
+  }
   add('contacts', 'note', 'TEXT');
   add('contacts', 'verified_name', 'TEXT');
   add('contacts', 'is_business', 'INTEGER NOT NULL DEFAULT 0');

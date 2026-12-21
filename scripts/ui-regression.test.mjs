@@ -595,9 +595,13 @@ async function pageFor(t, {
     }
     // Record web notifications so tests can assert what the user would see.
     window.__notifLog = window.__notifLog || [];
+    window.__notifOptions = window.__notifOptions || [];
+    window.__notifClosed = window.__notifClosed || [];
     window.Notification = function (title, opts) {
       window.__notifLog.push(String(title) + '|' + String((opts && opts.body) || ''));
-      this.close = function () {};
+      window.__notifOptions.push(opts || {});
+      const record = String(title) + '|' + String((opts && opts.tag) || '');
+      this.close = function () { window.__notifClosed.push(record); };
     };
     window.Notification.permission = 'granted';
     if (opts.forceHidden) {
@@ -2768,6 +2772,57 @@ test('adding a WhatsApp account only needs a remark; gateway defaults live in on
   await clickText(page, '.sheet button', '添加');
   await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('新手机号'));
   assert.deepEqual(scenario.accountCreated, { name: '新手机号', provider: 'openwa', config: {} });
+});
+
+test('a desktop notification fires once per message and closes when the chat is read', async (t) => {
+  const page = await pageFor(t, { forceHidden: true });
+  await page.waitForFunction(() => Array.isArray(window.__notifLog));
+  const msg = { ...message('chat-b', 'Notify once then read', 'notify-once-1'), createdAt: Date.now() };
+  scenario.messages['chat-b'].push(msg);
+  const frame = JSON.stringify({ type: 'message.new', conversationId: 'chat-b', accountId: 'account-a', contactName: 'Customer B', muted: false, message: msg });
+  for (const socket of ws.clients) socket.send(frame);
+  await page.waitForFunction(() => (window.__notifLog || []).some((e) => e.includes('Notify once then read')));
+  // Duplicate delivery of the same message id (WS retry / poll catch-up) is ignored.
+  for (const socket of ws.clients) socket.send(frame);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const log = await page.evaluate(() => (window.__notifLog || []).filter((e) => e.includes('Notify once then read')));
+  assert.equal(log.length, 1, JSON.stringify(log));
+  const opts = await page.evaluate(() => (window.__notifOptions || []).filter((o) => o && o.tag === 'wa-msg-notify-once-1'));
+  assert.equal(opts.length, 1, 'the OS notification is tagged by message id');
+  // Reading the conversation clears the existing toast even if it was never clicked.
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated', conversation: { ...conversations[1], unread: 0 } }));
+  await page.waitForFunction(() => (window.__notifClosed || []).some((entry) => entry.includes('wa-msg-notify-once-1')));
+});
+
+test('an already-read message from the activity poll updates the list without notifying', async (t) => {
+  const page = await pageFor(t, { forceHidden: true });
+  for (let i = 0; i < 60 && !(scenario.activityRequests > 0); i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  const old = { ...message('chat-b', 'Read on another device', 'activity-read-1'), createdAt: Date.now() };
+  scenario.messages['chat-b'].push(old);
+  scenario.activityItems = [{ row: 1, id: old.id, conversationId: 'chat-b', accountId: 'account-a', contactName: 'Customer B', isGroup: false, muted: false, unread: false, message: old }];
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Read on another device'), { timeout: 8000 });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const log = await page.evaluate(() => (window.__notifLog || []).filter((e) => e.includes('Read on another device')));
+  assert.deepEqual(log, [], 'a read message must never raise a late desktop notification');
+});
+
+test('messages that piled up while the computer slept are caught up without replaying notifications', async (t) => {
+  const page = await pageFor(t, { forceHidden: true });
+  for (let i = 0; i < 60 && !(scenario.activityRequests > 0); i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const slept = { ...message('chat-b', 'Arrived while asleep', 'sleep-1'), createdAt: Date.now() };
+  scenario.messages['chat-b'].push(slept);
+  await page.evaluate(() => {
+    const real = Date.now;
+    window.__restoreDateNow = () => { Date.now = real; };
+    Date.now = () => real() + 30_000;
+  });
+  scenario.activityItems = [{ row: 1, id: slept.id, conversationId: 'chat-b', accountId: 'account-a', contactName: 'Customer B', isGroup: false, muted: false, unread: true, message: slept }];
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('Arrived while asleep'), { timeout: 10000 });
+  await page.evaluate(() => window.__restoreDateNow?.());
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const log = await page.evaluate(() => (window.__notifLog || []).filter((e) => e.includes('Arrived while asleep')));
+  assert.deepEqual(log, [], 'sleep backlog catch-up must update the list silently');
 });
 
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {

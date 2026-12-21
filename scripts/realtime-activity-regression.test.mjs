@@ -72,6 +72,7 @@ test('a new inbound message is delivered once, with its conversation metadata', 
   assert.equal(item.contactName, 'Activity customer');
   assert.equal(item.isGroup, false);
   assert.equal(item.muted, false);
+  assert.equal(item.unread, true);
   assert.equal(item.message.id, 'new-inbound');
   assert.equal(item.message.text, 'Fresh inbound');
   assert.equal(item.message.direction, 'in');
@@ -141,6 +142,27 @@ test('the admin poll sees both accounts in ingestion order', async () => {
   const data = (await activity(cursorQuery(adminCursor))).json();
   assert.deepEqual(data.messages.map((item) => item.message.id), ['other-account-inbound', 'staff-account-inbound']);
   adminCursor = data.cursor;
+});
+
+test('reading a conversation marks its activity rows as read so a replay is not notify-worthy', async () => {
+  const cursorBefore = adminCursor;
+  seedIn('read-watermark-row', convA, accountA.id, 'Unread then read', 7000);
+  const unreadPoll = (await activity(cursorQuery(cursorBefore))).json();
+  const unreadItem = unreadPoll.messages.find((item) => item.message.id === 'read-watermark-row');
+  assert.equal(unreadItem?.unread, true, 'a new inbound row starts unread');
+
+  await service.markConversationRead(convA.id);
+  const replay = (await activity(cursorQuery(cursorBefore))).json();
+  const replayItem = replay.messages.find((item) => item.message.id === 'read-watermark-row');
+  assert.equal(replayItem?.unread, false, 'the read watermark must survive a replay of the same cursor');
+  adminCursor = replay.cursor;
+
+  seedIn('after-read-row', convA, accountA.id, 'New after read', 7001);
+  const next = (await activity(cursorQuery(adminCursor))).json();
+  const nextItem = next.messages.find((item) => item.message.id === 'after-read-row');
+  assert.equal(nextItem?.unread, true, 'messages after the read watermark are unread again');
+  assert.equal(next.messages.find((item) => item.message.id === 'read-watermark-row'), undefined);
+  adminCursor = next.cursor;
 });
 
 test('a narrow limit pages through a burst without losing a message', async () => {

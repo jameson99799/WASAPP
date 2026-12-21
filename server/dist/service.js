@@ -2454,7 +2454,13 @@ export async function markConversationRead(conversationId) {
         .all(conversationId);
     // Clear locally FIRST: a gateway round-trip opens a window in which an inbound
     // message can increment unread, and the update below would wipe it again.
-    db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
+    // The watermark records which inbound rowids were read so a later catch-up
+    // poll cannot notify the desktop for a message that is already read.
+    const maxInbound = db
+        .prepare("SELECT COALESCE(MAX(rowid), 0) AS row FROM messages WHERE conversation_id = ? AND direction = 'in'")
+        .get(conversationId);
+    db.prepare('UPDATE conversations SET unread = 0, read_rowid = MAX(read_rowid, ?) WHERE id = ?')
+        .run(Number(maxInbound?.row ?? 0), conversationId);
     // Other devices must lose the badge immediately; a phone that stays "unread"
     // until the next list poll looked like the read never took.
     try {
@@ -4631,7 +4637,8 @@ export function listAccountActivity(opts = {}) {
     const afterRow = Math.max(0, Math.trunc(Number(afterRaw)));
     const afterId = String(opts.afterId ?? '');
     const rows = db
-        .prepare(`SELECT m.*, m.rowid AS _activity_rowid, c.is_group AS _conv_is_group, c.muted AS _conv_muted,
+        .prepare(`SELECT m.*, m.rowid AS _activity_rowid, m.rowid > COALESCE(c.read_rowid, 0) AS _activity_unread,
+              c.is_group AS _conv_is_group, c.muted AS _conv_muted,
               ct.name AS _contact_name
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
@@ -4650,6 +4657,7 @@ export function listAccountActivity(opts = {}) {
         contactName: String(row._contact_name ?? ''),
         isGroup: Boolean(row._conv_is_group),
         muted: Boolean(row._conv_muted),
+        unread: Boolean(row._activity_unread),
         message: messageDto(row),
     }));
     const last = rows[rows.length - 1];

@@ -23,6 +23,53 @@ type Tab = 'chats' | 'templates' | 'contacts' | 'features';
 /** The Android foreground service owns notifications while the app is hidden. */
 let keepAliveRunning = false;
 
+/**
+ * Message ids already announced on this browser profile. The same message can
+ * reach the page over both the WebSocket and the activity poll, or be replayed
+ * after a reconnect/refresh; a customer message must only alert once.
+ */
+const DESKTOP_NOTIFIED_KEY = 'wa_desktop_notified_v1';
+
+function desktopAlreadyNotified(seed: string): boolean {
+  try {
+    const raw = localStorage.getItem(DESKTOP_NOTIFIED_KEY);
+    if (!raw) return false;
+    const list = JSON.parse(raw) as unknown;
+    return Array.isArray(list) && list.includes(seed);
+  } catch {
+    return false;
+  }
+}
+
+function rememberDesktopNotified(seed: string): void {
+  try {
+    const raw = localStorage.getItem(DESKTOP_NOTIFIED_KEY);
+    let list: string[] = [];
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) list = parsed.filter((item): item is string => typeof item === 'string');
+      } catch {
+        list = [];
+      }
+    }
+    if (list.includes(seed)) return;
+    list.push(seed);
+    if (list.length > 300) list = list.slice(-300);
+    localStorage.setItem(DESKTOP_NOTIFIED_KEY, JSON.stringify(list));
+  } catch {
+    /* storage disabled: in-memory dedupe still applies within this page */
+  }
+}
+
+function clearDesktopNotified(): void {
+  try {
+    localStorage.removeItem(DESKTOP_NOTIFIED_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 async function refreshKeepAliveRunning(): Promise<void> {
   try {
     const { Capacitor } = await import('@capacitor/core');
@@ -341,6 +388,34 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  /** Desktop notifications currently on screen, grouped by conversation. */
+  const desktopNotificationsRef = useRef<Map<string, Notification[]>>(new Map());
+  const dismissConversationNotifications = useCallback((conversationId: string) => {
+    if (!conversationId) return;
+    const list = desktopNotificationsRef.current.get(conversationId);
+    if (!list || list.length === 0) return;
+    desktopNotificationsRef.current.delete(conversationId);
+    for (const notification of list) {
+      try {
+        notification.close();
+      } catch {
+        /* already dismissed */
+      }
+    }
+  }, []);
+  const dismissAllConversationNotifications = useCallback(() => {
+    for (const list of desktopNotificationsRef.current.values()) {
+      for (const notification of list) {
+        try {
+          notification.close();
+        } catch {
+          /* already dismissed */
+        }
+      }
+    }
+    desktopNotificationsRef.current.clear();
+  }, []);
+
   /**
    * Switching accounts closes the open chat and clears its messages: a chat
    * pane must never keep showing another account's conversation.
@@ -580,9 +655,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (readReceiptTimer.current) window.clearTimeout(readReceiptTimer.current);
     readReceiptTimer.current = window.setTimeout(() => {
       readReceiptTimer.current = 0;
+      // Reading this chat clears its desktop notification, even if the toast
+      // was never clicked (it used to linger and look like a repeat alert).
+      dismissConversationNotifications(conversationId);
       void post(`/conversations/${conversationId}/read`).catch(() => {});
     }, 1200);
-  }, []);
+  }, [dismissConversationNotifications]);
 
   async function refreshConversationMessages(id: string) {
     if (deletedConversationIds.current.has(id)) return;
@@ -995,6 +1073,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     let activityEpoch = 0;
     let staleListBusy = false;
     let hiddenWhileActive = false;
+    let lastActivityOkAt = 0;
     const seenRealtimeIds = new Set<string>();
     const rememberRealtimeId = (id: string) => {
       if (!id) return;
@@ -1063,11 +1142,22 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             debouncedRefreshList();
             return;
           }
+          // Catch-up/backlog or already-read rows from the HTTP poll update the
+          // list and chat but must not alert again.
+          if ((evt as any).silent) {
+            debouncedRefreshList();
+            return;
+          }
           const msgAccount = String(evt.accountId ?? conv?.accountId ?? '');
           // A message on another account is invisible in the current
           // workspace, so notify even when the window is focused.
           const otherAccount = Boolean(msgAccount) && msgAccount !== accountRef.current;
-          if (!document.hidden && document.hasFocus() && !otherAccount) {
+          // A chat that is currently open and visible is being read right now
+          // (the read receipt is scheduled above): never pop a notification for
+          // it, even if the browser window is not the focused one.
+          const viewingChat =
+            !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === conversationId;
+          if (!otherAccount && ((!document.hidden && document.hasFocus()) || viewingChat)) {
             debouncedRefreshList();
             return;
           }
@@ -1090,6 +1180,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         // it cannot be unread, so never flash a badge on it.
         const snapshot = (evt as any).conversation as Conversation | undefined;
         if (snapshot?.id) {
+          if (Number(snapshot.unread) === 0) dismissConversationNotifications(snapshot.id);
           const viewing =
             !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === snapshot.id;
           applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
@@ -1283,6 +1374,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           signal: AbortSignal.timeout(5000),
         });
         if (closed || epoch !== activityEpoch || getToken() !== token) return;
+        const now = Date.now();
+        // Returning from sleep / a long network gap: what piled up while this
+        // page was not running is caught up silently. Otherwise every reopen
+        // re-announced already-read messages as if they just arrived.
+        const backlog = lastActivityOkAt > 0 && now - lastActivityOkAt > 15_000;
+        lastActivityOkAt = now;
         const cursor = data?.cursor;
         if (cursor && Number.isFinite(Number(cursor.row))) {
           activityCursor = { row: Number(cursor.row), id: String(cursor.id ?? '') };
@@ -1300,6 +1397,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             contactName: item.contactName,
             isGroup: Boolean(item.isGroup),
             muted: Boolean(item.muted),
+            unread: item.unread,
+            silent: backlog || item.unread === false,
             message,
           });
         }
@@ -1415,6 +1514,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     activeRef.current = conv;
     setActiveConv(conv);
     setTab('chats');
+    // Opening the chat reads it: clear its desktop notifications immediately so
+    // an unclicked toast never lingers as a stale alert.
+    dismissConversationNotifications(conv.id);
     let cached = messagesCache.current.get(conv.id);
     if (!cached) {
       // A restart empties the in-memory cache; the persisted tail of the last
@@ -1658,9 +1760,39 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // With the foreground service alive, the native side raises the background
     // notification from the same WS frame. Posting here too would duplicate it.
     if (keepAliveRunning && document.hidden && opts?.conversationId) return;
+    // One alert per customer message: a duplicate WS frame, an activity-poll
+    // catch-up, a reload or a second tab must not pop the same message again.
+    const dedupe = Boolean(opts?.seed && opts?.conversationId);
+    if (dedupe) {
+      const seed = String(opts?.seed);
+      if (desktopAlreadyNotified(seed)) return;
+      rememberDesktopNotified(seed);
+    }
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        const notification = new Notification(title, { body, icon: '/icon.svg' });
+        const notification = new Notification(title, {
+          body,
+          icon: '/icon.svg',
+          // Reusing the message id as the OS tag replaces a duplicate silently
+          // instead of showing a second toast for the same message.
+          tag: opts?.seed ? `wa-msg-${opts.seed}` : undefined,
+          data: opts?.conversationId ? { conversationId: opts.conversationId } : undefined,
+        });
+        if (opts?.conversationId) {
+          const conversationId = opts.conversationId;
+          const map = desktopNotificationsRef.current;
+          const list = map.get(conversationId) ?? [];
+          list.push(notification);
+          if (list.length > 20) list.shift();
+          map.set(conversationId, list);
+          notification.onclose = () => {
+            const current = map.get(conversationId);
+            if (!current) return;
+            const index = current.indexOf(notification);
+            if (index >= 0) current.splice(index, 1);
+            if (current.length === 0) map.delete(conversationId);
+          };
+        }
         // Clicking the desktop toast must land on the conversation, like the
         // native Android notification does.
         notification.onclick = () => {
@@ -1776,6 +1908,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     setSearchResults([]);
     messagesCache.current.clear();
     conversationListCache.current.clear();
+    dismissAllConversationNotifications();
+    clearDesktopNotified();
     clearMediaCache();
     clearSnapshots();
     setSettingsOpen(false);

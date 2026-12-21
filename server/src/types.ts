@@ -35,6 +35,7 @@ export interface ConversationRow {
   wa_chat_id: string;
   target_lang: string;
   unread: number;
+  read_rowid?: number;
   pinned: number;
   is_group: number;
   draft_lang: string | null;

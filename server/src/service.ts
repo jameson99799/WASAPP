@@ -2563,7 +2563,13 @@ export async function markConversationRead(conversationId: string) {
     .all(conversationId) as { wa_message_id: string }[];
   // Clear locally FIRST: a gateway round-trip opens a window in which an inbound
   // message can increment unread, and the update below would wipe it again.
-  db.prepare('UPDATE conversations SET unread = 0 WHERE id = ?').run(conversationId);
+  // The watermark records which inbound rowids were read so a later catch-up
+  // poll cannot notify the desktop for a message that is already read.
+  const maxInbound = db
+    .prepare("SELECT COALESCE(MAX(rowid), 0) AS row FROM messages WHERE conversation_id = ? AND direction = 'in'")
+    .get(conversationId) as { row?: number };
+  db.prepare('UPDATE conversations SET unread = 0, read_rowid = MAX(read_rowid, ?) WHERE id = ?')
+    .run(Number(maxInbound?.row ?? 0), conversationId);
   // Other devices must lose the badge immediately; a phone that stays "unread"
   // until the next list poll looked like the read never took.
   try {
@@ -4798,6 +4804,8 @@ export interface AccountActivityItem {
   contactName: string;
   isGroup: boolean;
   muted: boolean;
+  /** Still unread (rowid newer than the conversation's read watermark). */
+  unread: boolean;
   message: ReturnType<typeof messageDto>;
 }
 
@@ -4826,7 +4834,8 @@ export function listAccountActivity(
   const afterId = String(opts.afterId ?? '');
   const rows = db
     .prepare(
-      `SELECT m.*, m.rowid AS _activity_rowid, c.is_group AS _conv_is_group, c.muted AS _conv_muted,
+      `SELECT m.*, m.rowid AS _activity_rowid, m.rowid > COALESCE(c.read_rowid, 0) AS _activity_unread,
+              c.is_group AS _conv_is_group, c.muted AS _conv_muted,
               ct.name AS _contact_name
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
@@ -4839,6 +4848,7 @@ export function listAccountActivity(
     )
     .all(accountId, accountId, afterRow, afterId, afterRow, afterId, cap) as unknown as (MessageRow & {
     _activity_rowid?: number;
+    _activity_unread?: number;
     _conv_is_group?: number;
     _conv_muted?: number;
     _contact_name?: string | null;
@@ -4850,6 +4860,7 @@ export function listAccountActivity(
     contactName: String(row._contact_name ?? ''),
     isGroup: Boolean(row._conv_is_group),
     muted: Boolean(row._conv_muted),
+    unread: Boolean(row._activity_unread),
     message: messageDto(row),
   }));
   const last = rows[rows.length - 1];

@@ -262,6 +262,8 @@ public class KeepAliveService extends Service {
                                 for (int i = 0; i < count; i++) {
                                     JSONObject item = messages.optJSONObject(i);
                                     if (item == null) continue;
+                                    // Already read (read watermark on the server): never notify late.
+                                    if (!item.optBoolean("unread", true)) continue;
                                     JSONObject message = item.optJSONObject("message");
                                     if (message == null) continue;
                                     handleIncoming(
