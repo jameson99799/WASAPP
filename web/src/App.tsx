@@ -16,7 +16,6 @@ import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
 import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
 import { humanizeMessageText } from './messageText';
-import { filesFromDataTransfer, hasRichDrag, imageUrlsFromDataTransfer, isFileDrag } from './dragFiles';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
@@ -391,53 +390,6 @@ export default function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
-
-  // Safety net for file/image drops when no chat pane is mounted (no open
-  // conversation, or the Features tab). Without this the browser would open
-  // the dropped file and navigate away from the CRM. Conversation rows handle
-  // their own drops; with an open chat, Chat's capture listener queues files.
-  useEffect(() => {
-    if (!token) return;
-    const claimableTarget = (target: EventTarget | null) =>
-      target instanceof Element &&
-      Boolean(target.closest('.app')) &&
-      !target.closest('.conv, .sheet, .media-viewer, .emoji-pop, .doc-preview, .settings-page, input, textarea, select, [contenteditable="true"]');
-    const isPayload = (data: DataTransfer | null) => isFileDrag(data) || hasRichDrag(data);
-    const onDrag = (event: DragEvent) => {
-      if (!claimableTarget(event.target) || !isPayload(event.dataTransfer)) return;
-      event.preventDefault();
-      if (event.type !== 'drop' && event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-    };
-    const onDrop = (event: DragEvent) => {
-      if (!claimableTarget(event.target) || !isPayload(event.dataTransfer)) return;
-      event.preventDefault();
-      const data = event.dataTransfer;
-      // Chat stays mounted on the chats/templates/contacts tabs while a
-      // conversation is open; its own listener has already handled the drop.
-      const chatMounted = tabRef.current !== 'features' && Boolean(activeRef.current);
-      if (chatMounted) return;
-      const files = filesFromDataTransfer(data);
-      const urls = imageUrlsFromDataTransfer(data);
-      if (files.length > 0 || urls.length > 0) {
-        showToast(
-          'err',
-          tabRef.current === 'chats'
-            ? '请先打开一个会话，或把文件/图片拖到左侧某个会话行'
-            : '请先切回「会话」页并打开一个会话，再拖入文件',
-        );
-      } else if (isFileDrag(data)) {
-        showToast('err', '未能读取拖入的文件，请改用附件按钮选择');
-      }
-    };
-    window.addEventListener('dragenter', onDrag, true);
-    window.addEventListener('dragover', onDrag, true);
-    window.addEventListener('drop', onDrop, true);
-    return () => {
-      window.removeEventListener('dragenter', onDrag, true);
-      window.removeEventListener('dragover', onDrag, true);
-      window.removeEventListener('drop', onDrop, true);
-    };
-  }, [token, showToast]);
 
   /** Desktop notifications currently on screen, grouped by conversation. */
   const desktopNotificationsRef = useRef<Map<string, Notification[]>>(new Map());
@@ -2114,7 +2066,6 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
-              onToast={showToast}
               registerBack={registerBack}
               onCreatedConversation={async (conv) => {
                 await refreshConversations();
@@ -2154,7 +2105,6 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
-              onToast={showToast}
               registerBack={registerBack}
               onCreatedConversation={async (conv) => {
                 await refreshConversations();

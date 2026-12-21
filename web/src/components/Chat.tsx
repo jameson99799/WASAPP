@@ -10,8 +10,7 @@ import { Capacitor } from '@capacitor/core';
 import { humanizeMessageText } from '../messageText';
 import { describeMicError, ensureMicrophoneAccess, formatRecTime, microphonePermissionState, pickVoiceMime, voiceExtension } from '../voice';
 import { copyToClipboard } from '../clipboard';
-import { filesFromDataTransfer, hasRichDrag, imageUrlsFromDataTransfer, isFileDrag, plainTextFromDataTransfer } from '../dragFiles';
-import { fetchRemoteImageFiles } from '../remoteImages';
+import { filesFromDataTransfer, isFileDrag } from '../dragFiles';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind, cachedMediaPreview } from './MediaInline';
@@ -2140,67 +2139,29 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     pendingAttachmentsRef.current = [];
   }, []);
 
-  // Accept file and rich-content drops over the chat pane (header, messages,
-  // composer) and over the rest of the app shell. Capture on window so child
-  // elements cannot swallow the event. Besides real files (including Firefox
-  // and proprietary Windows drag types), images dragged out of another web
-  // page arrive as text/html ("<img src=…>") + text/uri-list without a File;
-  // those are fetched by the authenticated server and previewed the same way.
+  // Accept file drops anywhere over the chat pane (header, messages, composer).
+  // Capture on window so child elements cannot swallow the event, and accept
+  // Firefox ("application/x-moz-file") plus proprietary Windows drag types.
   useEffect(() => {
-    let disposed = false;
+    // Accept drops anywhere in the app shell (chat, list background, rail),
+    // except over a conversation row which targets that conversation itself.
+    const insideApp = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest('.app'));
     const overConversationRow = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest('.conv'));
-    const overOverlay = (target: EventTarget | null) =>
-      target instanceof Element &&
-      Boolean(target.closest('.sheet, .media-viewer, .emoji-pop, .doc-preview, .settings-page'));
-    const inChatPane = (target: EventTarget | null) =>
-      target instanceof Element && Boolean(target.closest('.chat-pane'));
-    const inApp = (target: EventTarget | null) =>
-      target instanceof Element && Boolean(target.closest('.app'));
     const inEditable = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest('textarea, input, [contenteditable="true"]'));
-    const isPayload = (data: DataTransfer | null) => isFileDrag(data) || hasRichDrag(data);
-    // Inside the chat pane, claim payload drags everywhere (including the
-    // composer) plus unknown non-text drags; outside it, claim payload drags
-    // over the app shell except modals and form fields. Conversation rows are
-    // handled by ConversationList so drops target that row's own chat.
-    const shouldClaim = (event: DragEvent) => {
-      const target = event.target;
-      if (overConversationRow(target) || overOverlay(target)) return false;
-      const payload = isPayload(event.dataTransfer);
-      if (inChatPane(target)) return payload || !inEditable(target);
-      if (!inApp(target) || inEditable(target)) return false;
-      return payload;
-    };
+    // Claim every drag except plain text drags into the composer and drops on a
+    // conversation row: shell extensions occasionally attach text/uri-list to a
+    // file drag, and claiming lets us still read dataTransfer.files on drop.
+    const shouldClaim = (event: DragEvent) =>
+      insideApp(event.target) && !overConversationRow(event.target) && (isFileDrag(event.dataTransfer) || !inEditable(event.target));
     const resetDrag = () => setDragActive(false);
-
-    const insertDroppedText = (value: string) => {
-      if (!value) return;
-      const ta = taRef.current;
-      const start = ta?.selectionStart;
-      const end = ta?.selectionEnd;
-      setText((prev) => {
-        const from = typeof start === 'number' ? Math.min(Math.max(start, 0), prev.length) : prev.length;
-        const to = typeof end === 'number' ? Math.min(Math.max(end, from), prev.length) : prev.length;
-        const next = prev.slice(0, from) + value + prev.slice(to);
-        requestAnimationFrame(() => {
-          const node = taRef.current;
-          if (!node) return;
-          node.focus();
-          const pos = Math.min(from + value.length, next.length);
-          node.setSelectionRange(pos, pos);
-          node.style.height = 'auto';
-          node.style.height = Math.min(node.scrollHeight, 120) + 'px';
-        });
-        return next;
-      });
-      setPreview(null);
-    };
 
     const onDragEnter = (event: DragEvent) => {
       if (!shouldClaim(event)) return;
       event.preventDefault();
-      setDragActive(isPayload(event.dataTransfer));
+      setDragActive(isFileDrag(event.dataTransfer));
     };
     const onDragOver = (event: DragEvent) => {
       if (!shouldClaim(event)) return;
@@ -2210,41 +2171,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const onDragLeave = (event: DragEvent) => {
       const next = event.relatedTarget;
       // Moving within the app shell keeps the overlay; moving onto a
-      // conversation row or into a modal hides it.
-      if (next instanceof Element && next.closest('.app') && !overConversationRow(next) && !overOverlay(next)) return;
+      // conversation row hides it so that row's own highlight is visible.
+      if (next instanceof Element && next.closest('.app') && !next.closest('.conv')) return;
       resetDrag();
     };
     const onDrop = (event: DragEvent) => {
       if (!shouldClaim(event)) return;
       event.preventDefault();
       resetDrag();
-      const data = event.dataTransfer;
-      const files = filesFromDataTransfer(data);
-      if (files.length > 0) {
-        addPendingFiles(files, 'media');
-        return;
-      }
-      const urls = imageUrlsFromDataTransfer(data);
-      if (urls.length > 0) {
-        onToast('ok', urls.length > 1 ? `正在读取拖入的 ${urls.length} 张图片…` : '正在读取拖入的图片…');
-        void fetchRemoteImageFiles(urls).then(({ files: fetched, errors }) => {
-          if (disposed) return;
-          if (fetched.length > 0) addPendingFiles(fetched, 'media');
-          if (errors.length > 0) {
-            onToast(
-              'err',
-              fetched.length === 0 ? `无法读取拖入的图片：${errors[0]}` : `有 ${errors.length} 张图片未能读取：${errors[0]}`,
-            );
-          }
-        });
-        return;
-      }
-      if (isFileDrag(data)) {
-        onToast('err', '未能读取拖入的文件，请改用附件按钮选择');
-        return;
-      }
-      // A link or selected rich text dragged into the composer keeps its text.
-      if (inEditable(event.target)) insertDroppedText(plainTextFromDataTransfer(data));
+      const files = filesFromDataTransfer(event.dataTransfer);
+      if (files.length > 0) addPendingFiles(files, 'media');
+      else if (isFileDrag(event.dataTransfer)) onToast('err', '未能读取拖入的文件，请改用附件按钮选择');
     };
     const onDragEnd = () => resetDrag();
 
@@ -2255,7 +2192,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     window.addEventListener('dragend', onDragEnd, true);
     window.addEventListener('blur', onDragEnd);
     return () => {
-      disposed = true;
       window.removeEventListener('dragenter', onDragEnter, true);
       window.removeEventListener('dragover', onDragOver, true);
       window.removeEventListener('dragleave', onDragLeave, true);
@@ -2695,9 +2631,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     <section className="chat">
       {dragActive && (
         <div className="chat-drop-overlay" role="status">
-          <strong>松开以发送图片或文件</strong>
+          <strong>松开以发送文件</strong>
           <small>
-            当前会话：{contactTitle(conversation.contact, conversation.isGroup)} · 支持图片、PDF、表格、压缩包和网页图片；拖到左侧某个会话行可发给该会话，预览确认后才上传
+            当前会话：{contactTitle(conversation.contact, conversation.isGroup)} · 拖到左侧某个会话行可发给该会话，预览确认后才上传
           </small>
         </div>
       )}
