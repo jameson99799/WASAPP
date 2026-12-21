@@ -6219,11 +6219,20 @@ export async function getMessageReceipts(messageId: string) {
   const receipts = m.wa_message_id
     ? await provider.getReceipts?.(pa, conv.wa_chat_id, m.wa_message_id).catch(() => null)
     : null;
+  // Per-recipient receipts persisted from message.receipt webhooks: the live
+  // gateway query above is not supported by every engine/version, but these
+  // survive a reload and drive "A delivered, B read" in the sheet.
+  const members = (
+    db
+      .prepare('SELECT participant, status, updated_at FROM message_receipts WHERE message_id = ? ORDER BY updated_at ASC')
+      .all(messageId) as { participant: string; status: string; updated_at: number }[]
+  ).map((entry) => ({ participant: entry.participant, status: entry.status, updatedAt: entry.updated_at }));
   return {
     messageId: m.id,
     status: m.status,
     createdAt: m.created_at,
     receipts: receipts ?? null,
+    members,
   };
 }
 

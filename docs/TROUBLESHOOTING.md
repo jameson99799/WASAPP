@@ -940,6 +940,13 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **消息游标取了待发送气泡**：打开会话的 4 秒增量轮询用 `messages[messages.length-1]` 当游标。`sortMessages` 把 `status='pending'` 的乐观气泡永远排在最后，且它的 `createdAt` 是本机时间；一旦有发送卡在网关上，游标就跳到未来，比它早的真实入站消息全部被 `(created_at,id) > 游标` 跳过（要等 12 秒整页对账才补回，看起来就是“消息不全、不实时”）。修复：游标只取最新的**已确认**消息，并把时间回退 2 秒、`afterId` 留空，按消息 id 去重；同一毫秒边界和轻微时钟偏差都不会漏。
     红线：**未确认的乐观消息永远不能作为服务端游标**；**URL 里不得再出现登录会话 token**；**头像失败必须能在依赖到达后重试**，不能永久记住首次失败。
     验证：服务端 **264 项中 263 通过、1 项跳过**（ffmpeg 未安装；含媒体票据、限流、缓存上限、回应合并）；翻译性能 34/34；浏览器 **136/136**（新增：待发送气泡存在时游标仍不大于随后到达的入站消息时间；原有 135 项全部通过）；冒烟 `ok: true`。APK 0.9.103 / code 151；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`、证书不变；根 APK 大小 5,647,869 字节，SHA-256：`545474FA7221EE02310C95956C09DA1C2570E7699D42BA3A6893A188B3054E51`。
+140. **群头像闪一下、群消息看不到逐成员已读、中国网络连接、标点名字进通知**（0.9.104）：
+    ① **头像闪白**：`Avatar` 原来在 `src` 变化时立即换 `<img src>`；群资料刷新、网关轮换签名 URL 时新地址尚未下载，图片区域就是空白，看起来“闪一下才出来”。现在外层始终渲染首字母渐变底色，新地址先用 `new Image()` 预加载，成功后才切换并淡入；失败保留旧图或首字母。备注名如果仍在打开会话后短暂变化，需要具体截图/例子再定位（当前只清理了标点名字）。
+    ② **逐成员回执**：`message.receipt` webhook 早已在服务端处理并广播，但前端没有任何监听；群里 A 已送达、B 已读只能看到一个汇总状态。修复：新增 `message_receipts(message_id, participant, status, updated_at)` 表；webhook 按 `delivered < read/played` 只升级不回退地 upsert；`GET /api/messages/:id/receipts` 同时返回网关实时回执与本地 `members`；聊天面板把两者合并成一人一行，并监听 `wa-ws` 的 `message.receipt` 实时更新。和 WhatsApp 一样，气泡上仍只有汇总勾，逐人详情在面板里。
+    ③ **中国网络连接**：Node 的 HTTP keep-alive 默认 5 秒关闭空闲连接，而跨境 RTT 常 200–400ms，3–4 秒一次的 activity/message 轮询几乎每次都要重新 TCP+TLS。现在 `server.keepAliveTimeout=65s`、`headersTimeout=66s`（必须大于 keep-alive），同一连接覆盖整个轮询周期。进一步（nginx 开 HTTP/2、`/ws` 独立 location、香港/EdgeOne 中转）仍属部署项，按此前约束未改 nginx。
+    ④ **标点名字**：通知标题取 `contactName`，纯标点的推送名/联系人名会原样显示；前端新增 `isPlaceholderName`/`usableName`（空、`null`、`undefined`、`群成员`、无任何字母/数字/emoji 的纯标点都算占位），用于 `contactTitle`、`senderTitle`、`contactSubtitle` 和桌面通知标题；安卓 `KeepAliveService` 用同样的规则过滤发送者前缀和标题，回退到「WA 客服台」。仅 emoji 的名字是有意的，保留。
+    红线：**头像切换不得出现空白帧**（旧图或首字母必须在）；**回执状态只能升级不能回退**；**keep-alive 必须小于 headersTimeout**；**纯标点名字不能当身份**。
+    验证：服务端 **265 项中 264 通过、1 项跳过**（ffmpeg 未安装；新增逐成员回执持久化：A 已送达、B 已读、迟到的 delivered 不降级）；翻译性能 34/34；浏览器 **137/137**（新增回执面板一人一行；原有头像失败后换新地址、回应、游标等全部通过）；冒烟 `ok: true`。APK 0.9.104 / code 152；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`、证书不变；根 APK 大小 5,649,127 字节，SHA-256：`8296DA4F42C41CB07BFBB2DDA6DE04989C43F338B517E5CB8952D2E415A60235`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

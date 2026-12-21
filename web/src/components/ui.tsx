@@ -59,7 +59,7 @@ export const IconSearchOff = IconSearch;
 
 export function Avatar({ name, size = 48, src }: { name: string; size?: number; src?: string | null }) {
   const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
-  const [, setTicketTick] = React.useState(0);
+  const [ticketReady, setTicketReady] = React.useState(0);
   // On a cold start the media ticket is fetched asynchronously. An <img>
   // rendered before it arrived would 401 and stay broken (memoized lists do not
   // re-render on their own), so each avatar asks for the ticket and retries
@@ -68,35 +68,46 @@ export function Avatar({ name, size = 48, src }: { name: string; size?: number; 
     if (!src || !/^https?:\/\//i.test(src) || currentMediaTicket()) return undefined;
     let alive = true;
     void ensureMediaTicket().then((ticket) => {
-      if (alive && ticket) setTicketTick((n) => n + 1);
+      if (alive && ticket) setTicketReady((n) => n + 1);
     });
     return () => {
       alive = false;
     };
   }, [src]);
+  const resolved = avatarSrc(src);
+  // Keep the previous picture (or the initials) on screen while a new signed
+  // URL loads. Group avatars used to blank for a frame every time the gateway
+  // rotated the URL, which looked like the avatar "flashing".
+  const [displaySrc, setDisplaySrc] = React.useState<string | null>(resolved);
+  const [loadedSrc, setLoadedSrc] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (!resolved || resolved === failedSrc) {
+      setDisplaySrc(null);
+      return undefined;
+    }
+    if (resolved === displaySrc) return undefined;
+    let alive = true;
+    const probe = new Image();
+    probe.onload = () => {
+      if (!alive) return;
+      setDisplaySrc(resolved);
+      setLoadedSrc(resolved);
+    };
+    probe.onerror = () => {
+      if (alive) setFailedSrc(resolved);
+    };
+    probe.src = resolved;
+    return () => {
+      alive = false;
+    };
+  }, [resolved, failedSrc, displaySrc, ticketReady]);
   const seed = Array.from(name || '?').reduce((a, c) => a + c.charCodeAt(0), 0);
   const hue = seed % 360;
   const hue2 = (hue + 45) % 360;
   const initials = (name || '?').trim().slice(0, 1).toUpperCase() + ((name || '').trim().length > 1 ? (name || '').trim().slice(1, 2) : '');
-  if (src && src !== failedSrc) {
-    return (
-      <img
-        className="avatar avatar-img"
-        src={avatarSrc(src) ?? undefined}
-        alt={name}
-        style={{ width: size, height: size }}
-        // The conversation list renders every chat at once: without lazy
-        // decoding a long list fired one avatar request per row and starved the
-        // phone's six connections, which delayed opening any chat by seconds.
-        loading="lazy"
-        decoding="async"
-        onError={() => setFailedSrc(src)}
-      />
-    );
-  }
   return (
     <span
-      className="avatar"
+      className="avatar avatar-stack"
       style={{
         width: size,
         height: size,
@@ -104,7 +115,24 @@ export function Avatar({ name, size = 48, src }: { name: string; size?: number; 
         background: `linear-gradient(135deg, hsl(${hue} 72% 58%), hsl(${hue2} 78% 46%))`,
       }}
     >
-      {initials}
+      <span className="avatar-initials" aria-hidden={displaySrc && loadedSrc === displaySrc ? true : undefined}>
+        {initials}
+      </span>
+      {displaySrc && displaySrc !== failedSrc && (
+        <img
+          className="avatar-img avatar-layer"
+          src={displaySrc}
+          alt={name}
+          // The conversation list renders every chat at once: without lazy
+          // decoding a long list fired one avatar request per row and starved
+          // the phone's six connections, which delayed opening any chat.
+          loading="lazy"
+          decoding="async"
+          style={{ opacity: loadedSrc === displaySrc ? 1 : 0 }}
+          onLoad={() => setLoadedSrc(displaySrc)}
+          onError={() => setFailedSrc(displaySrc)}
+        />
+      )}
     </span>
   );
 }

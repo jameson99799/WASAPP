@@ -37,20 +37,38 @@ export function isNumericName(name: string | null | undefined): boolean {
   return !text || /^[+\d\s()-]+$/.test(text);
 }
 
+/**
+ * Names that carry no identity: empty, literal "null"/"undefined", the generic
+ * "群成员", or punctuation-only strings ("。", "...", "~"). Such a name must
+ * never become a chat title or a notification sender; the number is shown
+ * instead. Emoji-only names are intentional and stay.
+ */
+export function isPlaceholderName(name: string | null | undefined): boolean {
+  const text = String(name ?? '').trim();
+  if (!text) return true;
+  if (/^(null|undefined|none|nan|群成员|\?+)$/i.test(text)) return true;
+  return !/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text);
+}
+
+/** True when a name is worth showing (not a phone number and not a placeholder). */
+export function usableName(name: string | null | undefined): boolean {
+  return !isNumericName(name) && !isPlaceholderName(name);
+}
+
 /** Title shown in the chat list and header, like WhatsApp Web. */
 export function contactTitle(contact: Contact | null | undefined, isGroup = false): string {
   if (!contact) return '';
-  if (isGroup) return contact.name || '群组';
+  if (isGroup) return usableName(contact.name) ? contact.name : '群组';
   const digits = digitsOf(contact.waId);
   const unresolvedLid = Boolean(contact.lid && digits && digits === digitsOf(contact.lid));
-  if (!isNumericName(contact.name) && (contact.isMyContact || unresolvedLid)) return contact.name;
+  if (usableName(contact.name) && (contact.isMyContact || unresolvedLid)) return contact.name;
   if (unresolvedLid) {
     const push = String(contact.pushName ?? '').trim();
-    if (push && !isNumericName(push)) return push;
+    if (usableName(push)) return push;
     return '未知号码';
   }
-  if (contact.isMyContact && !isNumericName(contact.name)) return contact.name;
-  return formatPhone(contact.waId) || contact.name || '';
+  if (contact.isMyContact && usableName(contact.name)) return contact.name;
+  return formatPhone(contact.waId) || (usableName(contact.name) ? contact.name : '');
 }
 
 /** Second line: @username, ~pushName, or the phone number. */
@@ -60,7 +78,7 @@ export function contactSubtitle(contact: Contact | null | undefined, isGroup = f
   if (contact.username) return `@${contact.username.replace(/^@/, '')}`;
   const push = String(contact.pushName ?? '').trim();
   const title = contactTitle(contact, false);
-  if (push && push !== title && !/^\d+$/.test(push)) return `~${push}`;
+  if (usableName(push) && push !== title) return `~${push}`;
   const phone = formatPhone(contact.waId);
   return phone && phone !== title ? phone : '';
 }
@@ -82,13 +100,13 @@ export function findParticipant(message: { senderId: string | null; senderPhone:
 export function senderTitle(message: { senderName: string | null; senderId: string | null; senderPhone: string | null }, participants: GroupParticipant[]): string {
   const hit = findParticipant(message, participants);
   if (hit) {
-    if (hit.name && !isNumericName(hit.name)) return hit.name;
-    if (hit.pushName && !isNumericName(hit.pushName)) return `~${hit.pushName}`;
+    if (hit.name && usableName(hit.name)) return hit.name;
+    if (hit.pushName && usableName(hit.pushName)) return `~${hit.pushName}`;
     if (hit.number) return formatPhone(hit.number);
     return hit.waId;
   }
   if (message.senderPhone) return formatPhone(message.senderPhone);
-  if (message.senderName && !isNumericName(message.senderName)) return message.senderName;
+  if (message.senderName && usableName(message.senderName)) return message.senderName;
   return formatPhone(message.senderId || '') || (message.senderName && message.senderName !== '?' ? message.senderName : '群成员');
 }
 

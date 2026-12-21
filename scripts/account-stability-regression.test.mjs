@@ -648,6 +648,42 @@ test('1:1 reactions from the customer and our own account coexist', async () => 
   assert.equal(row.reaction, '👍🔥');
 });
 
+test('per-member receipts persist: one member delivered, another read', async () => {
+  const account = openwaAccount('group-receipts', 'sess-group-receipts');
+  const chatId = '120363000000000011@g.us';
+  const waId = 'wa-group-receipt-1';
+  let response = await webhookPost(account.id, {
+    event: 'message.received',
+    data: { id: waId, chatId, body: 'group receipt', type: 'text', author: '111@c.us', pushName: 'Alice' },
+  });
+  assert.equal(response.statusCode, 200);
+  await webhookPost(account.id, {
+    event: 'message.receipt',
+    data: { messageId: waId, chatId, participant: '111@c.us', status: 'delivered' },
+  });
+  await webhookPost(account.id, {
+    event: 'message.receipt',
+    data: { messageId: waId, chatId, participant: '222@c.us', status: 'read' },
+  });
+  // A late "delivered" for someone already read must not downgrade them.
+  await webhookPost(account.id, {
+    event: 'message.receipt',
+    data: { messageId: waId, chatId, participant: '222@c.us', status: 'delivered' },
+  });
+  const row = getDb().prepare('SELECT id FROM messages WHERE wa_message_id = ?').get(waId);
+  response = await app.inject({
+    method: 'GET',
+    url: `/api/messages/${row.id}/receipts`,
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  const body = JSON.parse(response.body);
+  assert.deepEqual(
+    body.members.map((m) => [m.participant, m.status]),
+    [['111@c.us', 'delivered'], ['222@c.us', 'read']],
+  );
+});
+
 test('diagnostics lists gateway sessions, webhooks and the transcoder state', async () => {
   const account = openwaAccount('ops-diag', 'sess-ops');
   sessions.get('sess-ops').webhooks = [{ id: 'hook-1', url: 'http://127.0.0.1:1/hook', events: ['message.received'] }];

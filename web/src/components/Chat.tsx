@@ -242,7 +242,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   const [memberSearchOpen, setMemberSearchOpen] = useState(false);
   const [groupAddOpen, setGroupAddOpen] = useState(false);
-  const [receiptView, setReceiptView] = useState<{ status: string; receipts: any } | null>(null);
+  const [receiptView, setReceiptView] = useState<{ messageId: string; status: string; receipts: any; members: { participant: string; status: string; updatedAt: number }[] } | null>(null);
   const [reactionsView, setReactionsView] = useState<any[] | null>(null);
   const [voteMsg, setVoteMsg] = useState<Message | null>(null);
   const [voteOptions, setVoteOptions] = useState('');
@@ -688,6 +688,34 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     };
   }, [conversation.id, conversation.isGroup, detailsRetry]);
 
+  // Live per-member receipts while the 送达 / 已读详情 sheet is open: the server
+  // broadcasts message.receipt for group members (message.ack only moves the
+  // aggregate tick), so merge each frame without refetching.
+  useEffect(() => {
+    const rank = (value: string) => (value === 'read' || value === 'played' ? 2 : value === 'delivered' ? 1 : 0);
+    const onReceipt = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail?.type !== 'message.receipt') return;
+      const participant = String(detail.participant ?? '').trim();
+      const status = String(detail.status ?? '');
+      if (!participant || !status) return;
+      setReceiptView((view) => {
+        if (!view || view.messageId !== String(detail.messageId ?? '')) return view;
+        const members = view.members.slice();
+        const index = members.findIndex((m) => m.participant === participant);
+        if (index >= 0) {
+          if (rank(status) < rank(members[index].status)) return view;
+          members[index] = { ...members[index], status, updatedAt: Date.now() };
+        } else {
+          members.push({ participant, status, updatedAt: Date.now() });
+        }
+        return { ...view, members };
+      });
+    };
+    window.addEventListener('wa-ws', onReceipt);
+    return () => window.removeEventListener('wa-ws', onReceipt);
+  }, []);
+
   useEffect(() => {
     const convId = conversation.id;
     const send = (state: 'typing' | 'paused') =>
@@ -959,8 +987,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   async function loadReceipts(message: Message) {
     try {
-      const data = await get<{ status: string; receipts: any }>(`/messages/${message.id}/receipts`);
-      setReceiptView({ status: data.status, receipts: data.receipts });
+      const data = await get<{ status: string; receipts: any; members?: any[] }>(`/messages/${message.id}/receipts`);
+      setReceiptView({
+        messageId: message.id,
+        status: data.status,
+        receipts: data.receipts,
+        members: Array.isArray(data.members) ? data.members : [],
+      });
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -2636,6 +2669,32 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const tplFiltered = filterTemplates(templates, tplQuery, tplCat);
   const tplGroups = groupTemplates(tplFiltered);
 
+  // One row per recipient with their latest receipt state, so a group can show
+  // "A 已送达, B 已读" instead of two unrelated lists (or nothing).
+  const receiptRank = (value: string) => (value === 'read' || value === 'played' ? 2 : value === 'delivered' ? 1 : 0);
+  const receiptRows = (() => {
+    if (!receiptView) return [] as { participant: string; status: string; at: number | null }[];
+    const map = new Map<string, { participant: string; status: string; at: number | null }>();
+    const put = (participant: string, status: string, at: number | null) => {
+      const key = String(participant ?? '').trim();
+      if (!key || !status) return;
+      const previous = map.get(key);
+      if (previous && receiptRank(previous.status) > receiptRank(status)) return;
+      map.set(key, { participant: key, status, at: at ?? previous?.at ?? null });
+    };
+    for (const r of receiptView.receipts?.delivery ?? []) put(String(r?.participant ?? ''), 'delivered', Number(r?.timestamp) * 1000 || null);
+    for (const r of receiptView.receipts?.read ?? []) put(String(r?.participant ?? ''), 'read', Number(r?.timestamp) * 1000 || null);
+    for (const r of receiptView.members) put(r.participant, r.status, r.updatedAt || null);
+    return [...map.values()].sort((a, b) => receiptRank(b.status) - receiptRank(a.status) || (a.at ?? 0) - (b.at ?? 0));
+  })();
+  const receiptName = (participant: string) => {
+    const hit = findParticipant({ senderId: participant, senderPhone: null }, participants);
+    if (hit) return hit.name || hit.pushName || formatPhone(hit.number || '') || hit.waId;
+    return formatPhone(participant) || participant;
+  };
+  const receiptStatusLabel = (status: string) =>
+    status === 'read' ? '已读' : status === 'played' ? '已播放' : status === 'delivered' ? '已送达' : status;
+
   return (
     <section className="chat">
       {dragActive && (
@@ -3804,28 +3863,24 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                       : '已发送'}
               </strong>
             </div>
-            {receiptView.receipts?.delivery?.length ? (
+            {receiptRows.length ? (
               <>
-                <h4 className="tpl-cat">已送达</h4>
-                {receiptView.receipts.delivery.map((r: any) => (
-                  <div className="kv" key={`d-${r.participant}`}>
-                    <span>{formatPhone(r.participant) || r.participant}</span>
-                    <code>{new Date(Number(r.timestamp) * 1000).toLocaleString('zh-CN')}</code>
+                <h4 className="tpl-cat">逐成员回执</h4>
+                {receiptRows.map((r) => (
+                  <div className="kv" key={`m-${r.participant}`}>
+                    <span>{receiptName(r.participant)}</span>
+                    <code>
+                      {receiptStatusLabel(r.status)}
+                      {r.at ? ` · ${new Date(r.at).toLocaleString('zh-CN')}` : ''}
+                    </code>
                   </div>
                 ))}
               </>
-            ) : null}
-            {receiptView.receipts?.read?.length ? (
-              <>
-                <h4 className="tpl-cat">已读</h4>
-                {receiptView.receipts.read.map((r: any) => (
-                  <div className="kv" key={`r-${r.participant}`}>
-                    <span>{formatPhone(r.participant) || r.participant}</span>
-                    <code>{new Date(Number(r.timestamp) * 1000).toLocaleString('zh-CN')}</code>
-                  </div>
-                ))}
-              </>
-            ) : null}
+            ) : (
+              <p className="muted">
+                网关没有返回逐成员回执。部分引擎/版本只给汇总状态；群成员回执到达后会在这里实时更新。
+              </p>
+            )}
           </div>
         )}
       </Sheet>

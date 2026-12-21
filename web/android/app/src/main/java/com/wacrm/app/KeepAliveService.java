@@ -394,11 +394,11 @@ public class KeepAliveService extends Service {
         if (text.isEmpty()) text = "收到新消息";
         if (isGroup) {
             String sender = strOrNull(message, "senderName");
-            if (sender != null && !sender.isEmpty() && !"群成员".equals(sender)) text = sender + "：" + text;
+            if (usableName(sender) && !"群成员".equals(sender)) text = sender + "：" + text;
         }
         String title;
         synchronized (nameCache) { title = nameCache.get(conversationId); }
-        postNotification(conversationId, title == null || title.isEmpty() ? "WA 客服台" : title, text);
+        postNotification(conversationId, usableName(title) ? title : "WA 客服台", text);
     }
 
     /** 静音会话清单（WebView 同步写进 prefs）：这些会话不弹原生通知。 */
@@ -437,6 +437,20 @@ public class KeepAliveService extends Service {
         return value instanceof String ? (String) value : null;
     }
 
+    /**
+     * A name worth showing: not empty, not the literal "null", not "群成员",
+     * and not punctuation-only ("。", "...", "~"). Emoji-only names stay.
+     */
+    private static boolean usableName(String name) {
+        if (name == null) return false;
+        String value = name.trim();
+        if (value.isEmpty() || "null".equalsIgnoreCase(value) || "群成员".equals(value)) return false;
+        for (int cp : value.codePoints().toArray()) {
+            if (Character.isLetterOrDigit(cp) || cp >= 0x1F000) return true;
+        }
+        return false;
+    }
+
     /** 拉一次会话列表建立 id→名称缓存；此后收到新会话名字暂时用兜底标题。 */
     private void refreshNames() {
         SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -468,7 +482,7 @@ public class KeepAliveService extends Service {
                         if (conv == null) continue;
                         JSONObject contact = conv.optJSONObject("contact");
                         String name = contact == null ? "" : contact.optString("name", "");
-                        if (!name.isEmpty()) names.put(conv.optString("id", ""), name);
+                        if (usableName(name)) names.put(conv.optString("id", ""), name);
                     }
                     synchronized (nameCache) {
                         nameCache.clear();

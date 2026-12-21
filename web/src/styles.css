@@ -138,6 +138,11 @@ ul { margin: 0; padding: 0; list-style: none; }
   user-select: none;
 }
 .avatar-img { object-fit: cover; background: var(--wa-panel-alt); }
+/* Avatars keep their initials underneath and fade the picture in on top, so a
+ * rotated signed URL or a slow image never blanks the row for a frame. */
+.avatar-stack { position: relative; }
+.avatar-initials { position: relative; z-index: 0; }
+.avatar-layer { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; transition: opacity 0.15s ease; }
 
 /* 小标签 */
 .badge-soft {

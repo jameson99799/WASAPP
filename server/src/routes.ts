@@ -2458,6 +2458,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       if (!row) return { ok: true, ignored: true };
       const conv = db.prepare('SELECT is_group FROM conversations WHERE id = ?').get(row.conversation_id) as { is_group?: number } | undefined;
       const next = requested === 'delivered' ? 'delivered' : 'read';
+      // Keep per-recipient state for the receipt sheet ("A delivered, B read").
+      // message.ack only carries the aggregate tick, so this is the only place
+      // the per-member truth is persisted.
+      const participant = String(data.participant ?? data.senderId ?? '').trim() || (conv?.is_group ? '' : 'contact');
+      if (participant) {
+        const rank = (value: string) => (value === 'read' || value === 'played' ? 2 : value === 'delivered' ? 1 : 0);
+        const existing = db
+          .prepare('SELECT status FROM message_receipts WHERE message_id = ? AND participant = ?')
+          .get(row.id, participant) as { status?: string } | undefined;
+        if (!existing || rank(requested) >= rank(String(existing.status ?? ''))) {
+          db.prepare(
+            `INSERT INTO message_receipts (message_id, participant, status, updated_at) VALUES (?,?,?,?)
+             ON CONFLICT(message_id, participant) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
+          ).run(row.id, participant, requested, Date.now());
+        }
+      }
       // Group receipts are per member; the aggregate message.ack already decides
       // the group tick, so per-member receipts only feed the receipt sheet.
       if (conv && !conv.is_group) {
@@ -3750,7 +3766,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
   app.get('/api/version', async () => ({
-    version: '0.9.103',
+    version: '0.9.104',
     apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
     repoUrl: 'https://github.com/jameson99799/WASAPP',
   }));

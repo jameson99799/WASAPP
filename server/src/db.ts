@@ -55,6 +55,17 @@ CREATE TABLE IF NOT EXISTS messages (
   forwarded INTEGER NOT NULL DEFAULT 0
 );CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_wa ON messages(account_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
+-- Per-recipient delivery/read state for sent messages (group members and
+-- played voice notes). message.ack only carries the aggregate tick; this table
+-- keeps "A delivered, B read" available to the receipt sheet.
+CREATE TABLE IF NOT EXISTS message_receipts (
+  message_id TEXT NOT NULL,
+  participant TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, participant)
+);
+CREATE INDEX IF NOT EXISTS idx_message_receipts_message ON message_receipts(message_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_contact ON conversations(contact_id);
 CREATE TABLE IF NOT EXISTS ai_configs (
   id TEXT PRIMARY KEY,

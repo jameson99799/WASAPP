@@ -16,6 +16,7 @@ import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
 import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
 import { humanizeMessageText } from './messageText';
+import { usableName } from './contact';
 import { clearMediaTicket, ensureMediaTicket } from './mediaTicket';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 
@@ -1198,7 +1199,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             debouncedRefreshList();
             return;
           }
-          const contactName = String(evt.contactName ?? conv?.contact.name ?? '新消息');
+          const contactName = usableName(evt.contactName)
+            ? String(evt.contactName)
+            : usableName(conv?.contact.name)
+              ? String(conv?.contact.name)
+              : '新消息';
           const account = accountsRef.current.find((a) => a.id === (evt.accountId ?? conv?.accountId));
           const title = accountsRef.current.length > 1 && account ? `${contactName} · ${account.name}` : contactName;
           notify(

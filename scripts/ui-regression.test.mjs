@@ -367,6 +367,15 @@ const server = createServer(async (req, res) => {
         }
       }
     }
+    else if (/^\/messages\/[^/]+\/receipts$/.test(endpoint) && req.method === 'GET') {
+      result = {
+        messageId: endpoint.split('/')[2],
+        status: 'delivered',
+        createdAt: 1000,
+        receipts: { delivery: [{ participant: '111@c.us', timestamp: 1000 }], read: [] },
+        members: [{ participant: '222@c.us', status: 'read', updatedAt: 2000 }],
+      };
+    }
     else if (/^\/messages\/[^/]+\/media$/.test(endpoint) && req.method === 'GET') {
       state.mediaReads = (state.mediaReads ?? 0) + 1;
       (state.mediaRequests ??= []).push(`${endpoint}${url.search}`);
@@ -1928,12 +1937,12 @@ test('a new avatar URL is loaded after the previous avatar failed', async (t) =>
   for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
   // The list refresh is rate-limited (one per ~1.5s), so the new picture can
   // arrive a beat later — wait for it instead of assuming the next idle frame.
-  await page.waitForFunction(() => document.querySelector('.conv .avatar')?.tagName === 'IMG', { timeout: 6000 });
+  await page.waitForFunction(() => document.querySelector('.conv img.avatar-layer'), { timeout: 6000 });
   await page.waitForFunction(() => {
-    const img = document.querySelector('.conv img.avatar');
+    const img = document.querySelector('.conv img.avatar-layer');
     return Boolean(img && img.complete && img.naturalWidth > 0);
   }, { timeout: 6000 });
-  assert.equal(await page.$eval('.conv .avatar', (el) => el.tagName), 'IMG');
+  assert.ok(await page.$('.conv img.avatar-layer'));
 });
 
 test('holding a mobile conversation for three seconds opens confirmation without opening the chat', async (t) => {
@@ -3162,6 +3171,24 @@ test('a pending send never becomes the message poll cursor', async (t) => {
       `cursor ${params.get('after')} must not skip ${late.createdAt}`,
     );
   }
+});
+
+test('the receipt sheet shows one row per member with their own state (A delivered, B read)', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push({ ...message('chat-a', 'Receipt target', 'receipt-out'), direction: 'out', status: 'delivered' });
+  await openChat(page, 'A');
+  await page.hover('[data-mid="receipt-out"]');
+  await page.click('[data-mid="receipt-out"] .msg-act[title="更多操作"]');
+  await clickText(page, '.menu-list button', '送达 / 已读详情');
+  await page.waitForFunction(() => document.querySelector('.sheet')?.textContent?.includes('逐成员回执'));
+  const rows = await page.$$eval('.sheet .kv', (els) =>
+    els.map((el) => el.textContent.replace(/\s+/g, ' ').trim()),
+  );
+  // The first kv is the aggregate "当前状态"; member rows carry their own time.
+  const memberRows = rows.filter((row) => /已送达|已读/.test(row) && row.includes('·'));
+  assert.ok(memberRows.some((row) => row.includes('已送达')), JSON.stringify(rows));
+  assert.ok(memberRows.some((row) => row.includes('已读')), JSON.stringify(rows));
+  assert.equal(memberRows.length, 2, 'one row per member, not two lists');
 });
 
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {
