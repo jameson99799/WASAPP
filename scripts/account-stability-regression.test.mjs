@@ -50,6 +50,18 @@ const gateway = createServer(async (req, res) => {
     res.end(JSON.stringify({ sessions: 2, messages: 99 }));
     return;
   }
+  if (parts[2] === 'sessions' && parts[4] === 'messages' && parts[7] === 'receipts') {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    res.end(JSON.stringify({
+      delivery: [{ participant: '333@c.us', timestamp: nowSeconds }],
+      read: [{ participant: '444@c.us', timestamp: nowSeconds }],
+      played: [{ participant: '555@c.us', timestamp: nowSeconds }],
+      deliveryRemaining: 1,
+      readRemaining: 2,
+      playedRemaining: 3,
+    }));
+    return;
+  }
   if (parts[2] === 'sessions' && !sessionId && req.method === 'GET') {
     res.end(JSON.stringify([...sessions.entries()].map(([id, st]) => ({
       id, name: st.name ?? id, status: st.status, phone: st.phone ?? null, engineLoaded: true,
@@ -678,10 +690,15 @@ test('per-member receipts persist: one member delivered, another read', async ()
   });
   assert.equal(response.statusCode, 200, response.body);
   const body = JSON.parse(response.body);
-  assert.deepEqual(
-    body.members.map((m) => [m.participant, m.status]),
-    [['111@c.us', 'delivered'], ['222@c.us', 'read']],
-  );
+  const statuses = Object.fromEntries(body.members.map((m) => [m.participant, m.status]));
+  assert.deepEqual(statuses, {
+    '111@c.us': 'delivered',
+    '222@c.us': 'read',
+    '333@c.us': 'delivered',
+    '444@c.us': 'read',
+    '555@c.us': 'played',
+  });
+  assert.equal(body.receipts.deliveryRemaining, 1, 'gateway remaining counts pass through');
 });
 
 test('diagnostics lists gateway sessions, webhooks and the transcoder state', async () => {

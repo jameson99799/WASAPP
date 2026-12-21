@@ -6206,6 +6206,34 @@ export async function getConversationPresence(conversationId: string) {
   };
 }
 
+/** Delivery/read/played ordering for per-recipient receipts. */
+const RECEIPT_RANK: Record<string, number> = { delivered: 1, read: 2, played: 3 };
+
+/** Stores one per-recipient receipt, never downgrading a later state. */
+export function upsertMessageReceipt(messageId: string, participant: string, status: string, at = Date.now()): void {
+  const value = String(status ?? '').toLowerCase();
+  const who = String(participant ?? '').trim();
+  if (!messageId || !who || !(value in RECEIPT_RANK)) return;
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT status FROM message_receipts WHERE message_id = ? AND participant = ?')
+    .get(messageId, who) as { status?: string } | undefined;
+  if (existing && (RECEIPT_RANK[String(existing.status)] ?? 0) >= RECEIPT_RANK[value]) return;
+  db.prepare(
+    `INSERT INTO message_receipts (message_id, participant, status, updated_at) VALUES (?,?,?,?)
+     ON CONFLICT(message_id, participant) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
+  ).run(messageId, who, value, Number.isFinite(at) && at > 0 ? at : Date.now());
+}
+
+/** Per-recipient receipts stored for one message, oldest first. */
+export function messageReceiptMembers(messageId: string): { participant: string; status: string; updatedAt: number }[] {
+  return (
+    getDb()
+      .prepare('SELECT participant, status, updated_at FROM message_receipts WHERE message_id = ? ORDER BY updated_at ASC')
+      .all(messageId) as { participant: string; status: string; updated_at: number }[]
+  ).map((entry) => ({ participant: entry.participant, status: entry.status, updatedAt: entry.updated_at }));
+}
+
 /** Aggregate delivery/read state plus per-recipient receipts when the engine supports them. */
 export async function getMessageReceipts(messageId: string) {
   const db = getDb();
@@ -6219,20 +6247,29 @@ export async function getMessageReceipts(messageId: string) {
   const receipts = m.wa_message_id
     ? await provider.getReceipts?.(pa, conv.wa_chat_id, m.wa_message_id).catch(() => null)
     : null;
-  // Per-recipient receipts persisted from message.receipt webhooks: the live
-  // gateway query above is not supported by every engine/version, but these
-  // survive a reload and drive "A delivered, B read" in the sheet.
-  const members = (
-    db
-      .prepare('SELECT participant, status, updated_at FROM message_receipts WHERE message_id = ? ORDER BY updated_at ASC')
-      .all(messageId) as { participant: string; status: string; updated_at: number }[]
-  ).map((entry) => ({ participant: entry.participant, status: entry.status, updatedAt: entry.updated_at }));
+  // OpenWA answers { delivery, read, played, *Remaining } with
+  // { participant, timestamp(seconds) } entries. Persist them (forward-only)
+  // so a later engine/version that cannot answer still shows what was known.
+  if (receipts && typeof receipts === 'object') {
+    for (const [status, key] of [['delivered', 'delivery'], ['read', 'read'], ['played', 'played']] as const) {
+      const list = Array.isArray((receipts as any)[key]) ? (receipts as any)[key] : [];
+      for (const entry of list) {
+        const stamp = Number(entry?.timestamp);
+        upsertMessageReceipt(
+          m.id,
+          String(entry?.participant ?? ''),
+          status,
+          stamp > 0 ? stamp * 1000 : Date.now(),
+        );
+      }
+    }
+  }
   return {
     messageId: m.id,
     status: m.status,
     createdAt: m.created_at,
     receipts: receipts ?? null,
-    members,
+    members: messageReceiptMembers(m.id),
   };
 }
 

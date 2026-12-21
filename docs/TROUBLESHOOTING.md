@@ -947,6 +947,12 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ④ **标点名字**：通知标题取 `contactName`，纯标点的推送名/联系人名会原样显示；前端新增 `isPlaceholderName`/`usableName`（空、`null`、`undefined`、`群成员`、无任何字母/数字/emoji 的纯标点都算占位），用于 `contactTitle`、`senderTitle`、`contactSubtitle` 和桌面通知标题；安卓 `KeepAliveService` 用同样的规则过滤发送者前缀和标题，回退到「WA 客服台」。仅 emoji 的名字是有意的，保留。
     红线：**头像切换不得出现空白帧**（旧图或首字母必须在）；**回执状态只能升级不能回退**；**keep-alive 必须小于 headersTimeout**；**纯标点名字不能当身份**。
     验证：服务端 **265 项中 264 通过、1 项跳过**（ffmpeg 未安装；新增逐成员回执持久化：A 已送达、B 已读、迟到的 delivered 不降级）；翻译性能 34/34；浏览器 **137/137**（新增回执面板一人一行；原有头像失败后换新地址、回应、游标等全部通过）；冒烟 `ok: true`。APK 0.9.104 / code 152；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`、证书不变；根 APK 大小 5,649,127 字节，SHA-256：`8296DA4F42C41CB07BFBB2DDA6DE04989C43F338B517E5CB8952D2E415A60235`。
+141. **0.9.104 之后网络反而更慢、逐成员回执只有一行说明**（0.9.105）：
+    ① **头像预加载绕过懒加载**：0.9.104 的 `Avatar` 对每个头像 URL 都 `new Image()` 预取，`new Image()` 不支持 `loading="lazy"`，会话列表一次渲染就把所有头像（含屏幕外）全部请求出去，重新制造了条目 98 修过的「头像风暴」，在 6 连接上限的手机/弱网上反而更慢。修复：删除预取，保留首字母底色 + 真实 `<img loading="lazy">` 的 `onLoad` 淡入；换地址时先显示首字母，不白屏、不多发请求。
+    ② **keep-alive 默认值**：Node 默认 5 秒已覆盖 3–4 秒轮询；65 秒在部分代理/上游组合下可能引发连接复用问题。现在默认 5 秒，只有显式 `HTTP_KEEP_ALIVE_TIMEOUT_MS` 才延长（`headersTimeout` 始终 +1 秒）。真正的跨境提速仍是部署层的 HTTP/2、`/ws` 独立 location 与中转，未改 nginx。
+    ③ **逐成员回执**：OpenWA 的 `MessageReceiptsResponseDto` 是 `{ delivery, read, played, deliveryRemaining, readRemaining, playedRemaining }`，每项 `{ participant, timestamp(秒) }`。0.9.104 只显示 delivery/read，且网关查询为空时显示一长行说明。现在：`getMessageReceipts()` 解析三类回执并写入 `message_receipts`（只升级），`played` 与剩余人数一起显示，说明文字删除（无数据只显示「暂无回执」）。
+    红线：**懒加载图片不得用 `new Image()` 预取**；**回执只能升级**；**不得用说明文字代替缺失的数据**。
+    验证：服务端 **265 项中 264 通过、1 项跳过**（新增网关 `delivery/read/played/*Remaining` 解析与持久化断言）；翻译性能 34/34；浏览器 **137/137**；冒烟 `ok: true`。APK 0.9.105 / code 153；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`、证书不变；根 APK 大小 5,649,238 字节，SHA-256：`D1141DF71F3FF2D047AC9DB74AC783383E6353C2DB36D7D9D2AFFE919EFEE77E`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

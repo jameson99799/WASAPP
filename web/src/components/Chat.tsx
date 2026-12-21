@@ -2684,6 +2684,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     };
     for (const r of receiptView.receipts?.delivery ?? []) put(String(r?.participant ?? ''), 'delivered', Number(r?.timestamp) * 1000 || null);
     for (const r of receiptView.receipts?.read ?? []) put(String(r?.participant ?? ''), 'read', Number(r?.timestamp) * 1000 || null);
+    for (const r of receiptView.receipts?.played ?? []) put(String(r?.participant ?? ''), 'played', Number(r?.timestamp) * 1000 || null);
     for (const r of receiptView.members) put(r.participant, r.status, r.updatedAt || null);
     return [...map.values()].sort((a, b) => receiptRank(b.status) - receiptRank(a.status) || (a.at ?? 0) - (b.at ?? 0));
   })();
@@ -3877,9 +3878,16 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                 ))}
               </>
             ) : (
-              <p className="muted">
-                网关没有返回逐成员回执。部分引擎/版本只给汇总状态；群成员回执到达后会在这里实时更新。
-              </p>
+              <p className="muted">暂无回执</p>
+            )}
+            {receiptView.receipts?.deliveryRemaining > 0 && (
+              <div className="kv"><span>未送达</span><code>{receiptView.receipts.deliveryRemaining} 人</code></div>
+            )}
+            {receiptView.receipts?.readRemaining > 0 && (
+              <div className="kv"><span>未读</span><code>{receiptView.receipts.readRemaining} 人</code></div>
+            )}
+            {receiptView.receipts?.playedRemaining > 0 && (
+              <div className="kv"><span>未播放</span><code>{receiptView.receipts.playedRemaining} 人</code></div>
             )}
           </div>
         )}

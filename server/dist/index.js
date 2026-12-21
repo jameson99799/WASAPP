@@ -34,13 +34,15 @@ function httpsOptions() {
 }
 const tls = httpsOptions();
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024, ...(tls ? { https: tls } : {}) });
-// Node closes idle keep-alive connections after 5 s by default. On a China →
-// US link one RTT is often 200–400 ms, so every 3–4 s poll would otherwise pay
-// a fresh TCP+TLS handshake. Keep sockets for 65 s (headersTimeout must stay
-// above it) so the activity poll, chat poll and media reads reuse one
-// connection instead of reconnecting constantly.
-app.server.keepAliveTimeout = 65_000;
-app.server.headersTimeout = 66_000;
+// Node closes idle keep-alive connections after 5 s by default, which already
+// covers the 3–4 s activity/chat polls. Keeping sockets longer is opt-in: on
+// some proxy setups a long server idle timeout interacts badly with the proxy's
+// own upstream timeout, and users reported the link feeling slower, so the
+// default stays at Node's value. Set HTTP_KEEP_ALIVE_TIMEOUT_MS=65000 to reuse
+// connections across longer gaps on a high-RTT link.
+const keepAliveMs = Number(process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS);
+app.server.keepAliveTimeout = Number.isFinite(keepAliveMs) && keepAliveMs >= 1000 ? keepAliveMs : 5_000;
+app.server.headersTimeout = app.server.keepAliveTimeout + 1_000;
 // The web app is served from this same origin, so CORS is only needed for
 // the Android/iOS WebView (https://localhost / capacitor://localhost) and a
 // local dev server. Reflecting any Origin let every website read API answers
