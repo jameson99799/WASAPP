@@ -142,6 +142,9 @@ const server = createServer(async (req, res) => {
       result = { redriven: 1, delivered: 1, enqueued: 0, failed: 0, skipped: 0, remaining: 0 };
     }
     else if (endpoint === '/ws-ticket') result = { ticket: 'fixture' };
+    else if (endpoint === '/calls/link') {
+      result = { link: `https://call.whatsapp.com/${input.type === 'video' ? 'video' : 'voice'}/fixture-call-link` };
+    }
     else if (endpoint === '/conversations') result = fixtureConversations(state)
       .filter((c) => !state.deleted.has(c.id))
       .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
@@ -2200,6 +2203,37 @@ test('status account selection and refresh stay visible with long account remark
     }));
     assert.ok(controls.every((control) => control.visible), `account controls must fit ${width}px: ${JSON.stringify(controls)}`);
   }
+});
+
+test('an incoming call raises one OS notification even when the gateway repeats the frame', async (t) => {
+  const page = await pageFor(t);
+  for (const socket of ws.clients) {
+    for (let i = 0; i < 2; i += 1) {
+      socket.send(JSON.stringify({
+        type: 'call.received', accountId: 'account-a', from: '15550007777@c.us', isVideo: false, callId: 'call-1',
+      }));
+    }
+  }
+  await page.waitForFunction(() => (window.__notifLog || []).some((entry) => entry.includes('📞 语音来电') && entry.includes('15550007777')));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const log = await page.evaluate(() => (window.__notifLog || []).filter((entry) => entry.includes('📞 语音来电')));
+  assert.equal(log.length, 1, JSON.stringify(log));
+});
+
+test('the call link card states that the gateway cannot join or be notified of link joins', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 4);
+  await page.waitForSelector('.features-tabs');
+  await clickText(page, '.features-tabs button', '我的资料');
+  await page.waitForFunction(() => [...document.querySelectorAll('.features-tabs button')]
+    .some((el) => el.classList.contains('on') && el.textContent.trim() === '我的资料'));
+  await clickText(page, '.features-body button', '生成语音通话链接');
+  await page.waitForFunction(() => [...document.querySelectorAll('.features-body input')]
+    .some((el) => el.value.includes('call.whatsapp.com/voice/fixture-call-link')));
+  const text = await page.$eval('.features-body', (el) => el.textContent);
+  assert.match(text, /客服台不能加入、接听或发起/);
+  assert.match(text, /对方加入链接时 OpenWA 不会通知客服台/);
+  assert.match(text, /双方都加入后才能通话/);
 });
 
 test('account chips never offer an all-accounts view', async (t) => {

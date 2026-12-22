@@ -2153,21 +2153,34 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 <p className="field-hint">关闭后账号在 WhatsApp 上显示为离线，但仍可正常收发消息。</p>
                 <div className="feature-action-row">
                   <button className="btn-mini" onClick={() => void makeCallLink('audio')}>
-                    语音通话链接
+                    生成语音通话链接
                   </button>
                   <button className="btn-mini" onClick={() => void makeCallLink('video')}>
-                    视频通话链接
+                    生成视频通话链接
                   </button>
                 </div>
                 {callLink && (
-                  <div className="feature-action-row">
-                    <input className="input" readOnly value={callLink} />
-                    <button className="btn-mini" onClick={() => void copyCallLink()}>
-                      复制
-                    </button>
-                  </div>
+                  <>
+                    <div className="feature-action-row">
+                      <input className="input" readOnly value={callLink} />
+                      <button className="btn-mini" onClick={() => void copyCallLink()}>
+                        复制
+                      </button>
+                      <button className="btn-mini" onClick={() => window.open(callLink, '_blank', 'noopener,noreferrer')}>
+                        打开
+                      </button>
+                    </div>
+                    <p className="field-hint">
+                      请先用你自己的手机或 WhatsApp 客户端打开上面的链接加入通话，再把同一链接发给对方；双方都加入后才能通话。
+                    </p>
+                  </>
                 )}
-                <p className="field-hint">把链接发给客户，对方点击即可加入通话。</p>
+                <p className="field-hint">
+                  仅生成 WhatsApp 通话链接：客服台不能加入、接听或发起语音/视频通话，需要你用手机或 WhatsApp 客户端打开同一链接加入。对方加入链接时 OpenWA 不会通知客服台。
+                </p>
+                <p className="field-hint">
+                  有人直接拨打此 WhatsApp 号码时客服台会弹来电提示（Baileys 引擎；WhatsApp Web 引擎不保证），但接听仍需在手机上完成。
+                </p>
               </div>
             </div>
           </>

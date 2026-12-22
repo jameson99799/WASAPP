@@ -1276,7 +1276,13 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       } else if (evt.type === 'account.reconnect') {
         showToast('err', `账号反复重连（第 ${evt.attempts ?? 0} 次），请检查网关或网络`);
       } else if (evt.type === 'call.received') {
-        showToast('ok', `📞 来电：${evt.from ?? ''}${evt.isVideo ? '（视频）' : ''}`);
+        const caller = String(evt.from ?? '').replace(/@(c\.us|lid|s\.whatsapp\.net)$/i, '') || '未知号码';
+        const kind = evt.isVideo ? '视频' : '语音';
+        const callId = String(evt.callId ?? '');
+        // OpenWA's call.received is the only call signal the gateway exposes
+        // (no answer/join API): at least make the phone ring unmistakably.
+        notify(`📞 ${kind}来电`, caller, { seed: `call:${callId || `${caller}:${Date.now()}`}` });
+        showToast('ok', `📞 ${kind}来电：${caller}（需在手机上接听）`);
       } else if (evt.type === 'call.ended') {
         const outcome = String(evt.outcome ?? '');
         showToast('ok', outcome === 'rejected' ? '已拒接的来电结束' : outcome === 'missed' ? '未接来电' : '来电已结束');
@@ -1809,9 +1815,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // With the foreground service alive, the native side raises the background
     // notification from the same WS frame. Posting here too would duplicate it.
     if (keepAliveRunning && document.hidden && opts?.conversationId) return;
-    // One alert per customer message: a duplicate WS frame, an activity-poll
-    // catch-up, a reload or a second tab must not pop the same message again.
-    const dedupe = Boolean(opts?.seed && opts?.conversationId);
+    // One alert per call/message: a duplicate WS frame, an activity-poll
+    // catch-up, a reload or a second tab must not pop the same alert again.
+    const dedupe = Boolean(opts?.seed);
     if (dedupe) {
       const seed = String(opts?.seed);
       if (desktopAlreadyNotified(seed)) return;

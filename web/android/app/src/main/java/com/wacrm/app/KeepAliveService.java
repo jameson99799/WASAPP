@@ -337,6 +337,14 @@ public class KeepAliveService extends Service {
                 syncMute(evt.optJSONObject("conversation"));
                 return;
             }
+            if ("call.received".equals(type)) {
+                if (webAlive) return;
+                postCallNotification(
+                    evt.optString("callId", ""),
+                    evt.optString("from", ""),
+                    evt.optBoolean("isVideo", false));
+                return;
+            }
             if (!"message.new".equals(type)) return;
             if (webAlive) return;
             String conversationId = evt.optString("conversationId", "");
@@ -495,6 +503,44 @@ public class KeepAliveService extends Service {
                 }
             }
         });
+    }
+
+    /**
+     * Background incoming-call alert. OpenWA has no answer/join API -- the
+     * operator still has to pick the call up on the phone -- but a silent
+     * missed call was worse: alert once per callId on the high-importance
+     * channel. Only fires while the WebView is gone (webAlive=false);
+     * otherwise the page's own notify() handles it.
+     */
+    private void postCallNotification(String callId, String from, boolean video) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null || !nm.areNotificationsEnabled()) return;
+        if (callId == null) callId = "";
+        String seed = "call:" + (callId.isEmpty() ? String.valueOf(System.currentTimeMillis()) : callId);
+        synchronized (recentIds) {
+            if (recentIds.contains(seed)) return;
+            recentIds.addFirst(seed);
+            while (recentIds.size() > 128) recentIds.removeLast();
+        }
+        String caller = from == null ? "" : from.replaceFirst("@(c\\.us|lid|s\\.whatsapp\\.net)$", "");
+        if (!usableName(caller)) caller = "未知号码";
+        String title = video ? "📞 视频来电" : "📞 语音来电";
+        int id = Math.abs(seed.hashCode()) % 1_000_000 + 3_000_000;
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pending = PendingIntent.getActivity(
+            this, id, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = new NotificationCompat.Builder(this, MESSAGE_CHANNEL_ID)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setSmallIcon(R.drawable.ic_stat_wa)
+            .setContentTitle(title)
+            .setContentText(caller)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(caller + "（客服台不能接听，请在手机上接听）"))
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build();
+        nm.notify(id, notification);
     }
 
     private void postNotification(String conversationId, String title, String body) {
