@@ -194,3 +194,45 @@ test('archived accounts disappear from workspace conversations, contacts, search
   assert.equal(archiveList.statusCode, 200, archiveList.body);
   assert.equal(archiveList.json().length, 1);
 });
+
+test('translate stream allows the same-origin website Origin and rejects cross-site origins', async (t) => {
+  db.prepare('INSERT OR REPLACE INTO ai_configs (id,name,url,api_key,model,system_prompt,temperature,is_default,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('stream-origin-ai', 'Stream origin fixture', 'https://translation-fixture.invalid/v1', 'never-a-real-key', 'model-one', 'Translate into ${to}', 0.2, 0, 1);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(String(url));
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '流式译文' } }] });
+  });
+  // Browsers send Origin on same-origin POST requests too; the production
+  // website must keep SSE streaming instead of falling back to /api/translate.
+  const same = await app.inject({
+    method: 'POST',
+    url: '/api/translate/stream',
+    headers: { ...admin, host: 'wa.example.test', origin: 'https://wa.example.test' },
+    payload: { text: 'Hello stream origin', target: 'zh' },
+  });
+  assert.equal(same.statusCode, 200, same.body);
+  assert.match(String(same.headers['content-type']), /text\/event-stream/);
+  assert.match(same.body, /"done":true/);
+  assert.match(same.body, /流式译文/);
+  assert.equal(calls.length, 1);
+  // Behind reverse proxies that rewrite Host, the forwarded host still counts.
+  const forwarded = await app.inject({
+    method: 'POST',
+    url: '/api/translate/stream',
+    headers: { ...admin, host: '127.0.0.1:8787', 'x-forwarded-host': 'wa.example.test', origin: 'https://wa.example.test' },
+    payload: { text: 'Behind proxy stream', target: 'zh' },
+  });
+  assert.equal(forwarded.statusCode, 200, forwarded.body);
+  assert.match(forwarded.body, /"done":true/);
+  // A different site may not use the hijacked SSE writer.
+  const evil = await app.inject({
+    method: 'POST',
+    url: '/api/translate/stream',
+    headers: { ...admin, host: 'wa.example.test', origin: 'https://evil.example' },
+    payload: { text: 'Cross site stream', target: 'zh' },
+  });
+  assert.equal(evil.statusCode, 403);
+  assert.equal(evil.json().error, 'origin not allowed');
+  assert.equal(calls.length, 2, 'cross-site request must not reach the AI provider');
+});

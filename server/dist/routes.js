@@ -1261,7 +1261,7 @@ export async function registerRoutes(app) {
         try {
             if (conv.is_group)
                 return { language: null, contact: null, group: true };
-            const language = await detectContactLanguage(conv.contact_id, { force: Boolean(req.body?.force) });
+            const language = await detectContactLanguage(conv.contact_id, { force: Boolean(req.body?.force), priority: 'interactive' });
             const dto = conversationDto(id);
             return { language: language ?? null, contact: dto?.contact ?? null };
         }
@@ -1563,12 +1563,25 @@ export async function registerRoutes(app) {
         if (!body.text?.trim() || !body.target) {
             return reply.code(400).send({ error: '缺少原文或目标语言' });
         }
-        const extraCorsOrigins = String(process.env.CORS_ORIGINS ?? '').split(',').map((v) => v.trim()).filter(Boolean);
         const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+        // Same-origin browser requests carry Origin on POST too (https://<site>):
+        // only an allow-list made the production web app fail with 403 and lose
+        // SSE streaming, falling back to the slower non-streaming endpoint.
+        const extraCorsOrigins = String(process.env.CORS_ORIGINS ?? '').split(',').map((v) => v.trim()).filter(Boolean);
+        const requestHost = String(req.headers.host ?? '').trim().toLowerCase();
+        const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim().toLowerCase();
+        let originHost = '';
+        try {
+            originHost = origin ? new URL(origin).host.toLowerCase() : '';
+        }
+        catch {
+            originHost = '';
+        }
         const originAllowed = !origin ||
             extraCorsOrigins.includes(origin) ||
             /^(capacitor|ionic):\/\/localhost$/i.test(origin) ||
-            /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+            /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+            (Boolean(originHost) && (originHost === requestHost || originHost === forwardedHost));
         if (!originAllowed)
             return reply.code(403).send({ error: 'origin not allowed' });
         reply.hijack();
@@ -4232,8 +4245,8 @@ export async function registerRoutes(app) {
         }
         const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
         return {
-            version: '0.9.118',
-            versionCode: 166,
+            version: '0.9.119',
+            versionCode: 167,
             apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
             apkHosted: Boolean(file),
             ...(apkSize ? { apkSize, apkSha256 } : {}),

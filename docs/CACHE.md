@@ -123,3 +123,10 @@ SQLite 数据库只保存消息正文和元数据，**不保存图片/视频/文
   - 重新打开：`Settings` 的「打开备份」调用 App `onOpenBackup` → `reopenBackup(id)` 清除隐藏标记 + 关闭设置 + `selectAccount(id)`，备份按钮重新出现在账号栏最右侧并打开只读工作区。
 - **红线**：自动关闭从进入备份视图即计时，不能依赖失焦/离开；关闭必须真正 `selectAccount` 离开归档账号并清空聊天/搜索，并把备份按钮从账号栏隐藏（持久化），不能只隐藏界面；关闭不删除/修改备份、不产生归档账号写请求；重开只通过「设置 → 备份 → 打开备份」；只读轮询/翻译默认隐藏/后台备份等红线不变。
 - **验证**：`scripts/ui-regression.test.mjs` 151→154 项（新增/更新：停留备份页自动关闭后 chip 从账号栏消失并持久化、刷新仍隐藏、设置中重新打开恢复；无关闭按钮行/聊天按钮；鼠标长按 3 秒前不弹窗、确认后隐藏并清空聊天与搜索；390px 触摸长按 3 秒确认关闭；后台任务/只读轮询/翻译保持通过）；服务端 299/299、翻译 34/34、冒烟 ALL PASS。
+
+## 8. 翻译流式输出与草稿语言切换（0.9.119）
+
+- **流式链路**：草稿翻译走 `POST /api/translate/stream`（SSE，逐字返回）。旧实现只接受 localhost/127.0.0.1/`CORS_ORIGINS` 的 `Origin`，而浏览器同源 POST 也带 `Origin: https://<站点>`，线上被判 403 → 前端回退非流式 `POST /api/translate`，要等整段译文完成（约 4–5 秒）才显示；这不是缓存变慢。现在同源（`Origin` 的 host 等于请求 `Host` 或 `X-Forwarded-Host` 首项）也放行，校验通过后才写 `Access-Control-Allow-Origin`；外站仍 403 且不会触达 AI。
+- **语言识别优先级**：`POST /api/conversations/:id/detect-language` 使用 `detectContactLanguage(..., { priority: 'interactive' })` → `detectLanguageByAi(text, configId, 'interactive')`，与用户手动翻译/单条翻译共用交互槽位；后台批量翻译、整会话翻译等仍走 `background`，不会让切换语言时的识别排在长队列之后。
+- **前端缓存与竞态**：`changeDraftLang` 乐观更新两个下拉（`.pill-lang-select` 与 `.composer .lang-select`）、清空旧预览、abort 在途翻译；PATCH 成功/失败按请求序号回滚；`doTranslate({ target, restart, noCache })` 在切换语言后立即按新目标重译（`noCache: false`，仍可复用新目标语言缓存；旧语言的迟到结果因 target/seq 不匹配被丢弃，也不会触发非流式回退）；服务端 `translate_cache`（30 天清理）与同文并发合并/强制翻译逻辑不变。
+- **验证**：`scripts/audit-fixes-regression.test.mjs`（同源/`X-Forwarded-Host` SSE 200、外站 403）、`scripts/translation-performance-regression.test.mjs`（交互识别优先于后台队列，35 项）、`scripts/ui-regression.test.mjs`（3 个语言切换用例，157 项）。

@@ -115,6 +115,29 @@ const server = createServer(async (req, res) => {
       res.end();
       return;
     }
+    if (endpoint === '/translate/stream') {
+      (state.translateStreamRequests ??= []).push({
+        text: input.text, target: input.target, noCache: Boolean(input.noCache), origin: req.headers.origin ?? '',
+      });
+      const gateKey = `${input.target ?? ''}`;
+      const gate = state.streamGates?.[gateKey];
+      if (gate) {
+        gate.started.resolve();
+        await gate.release.promise;
+        if (res.destroyed || res.writableEnded) return;
+      }
+      if (state.failStream) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'origin not allowed' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(`data: ${JSON.stringify({ partial: state.streamPartial ?? '…' })}\n\n`);
+      const reply = state.streamReplies?.[gateKey] ?? state.translateReply ?? 'Recovered draft translation';
+      res.write(`data: ${JSON.stringify({ done: true, text: reply })}\n\n`);
+      res.end();
+      return;
+    }
     if (endpoint === '/translate') {
       state.translateFallbackRequests = (state.translateFallbackRequests ?? 0) + 1;
       result = { text: state.translateReply ?? 'Recovered draft translation' };
@@ -385,11 +408,20 @@ const server = createServer(async (req, res) => {
     else if (/^\/conversations\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
       const id = endpoint.split('/')[2];
       (state.conversationPatches ??= []).push({ id, input });
-      const baseConv = fixtureConversations(state).find((c) => c.id === id);
-      result = baseConv
-        ? { ...baseConv, draftLang: input.draftLang !== undefined ? (input.draftLang || null) : baseConv.draftLang,
-            contact: { ...baseConv.contact, ...(input.language ? { language: input.language } : {}) } }
-        : { ok: true };
+      if (state.holdConvPatch) {
+        state.holdConvPatch.started.resolve();
+        await state.holdConvPatch.release.promise;
+      }
+      if (state.failConvPatch) {
+        status = 502;
+        result = { error: 'Fixture language save failed' };
+      } else {
+        const baseConv = fixtureConversations(state).find((c) => c.id === id);
+        result = baseConv
+          ? { ...baseConv, draftLang: input.draftLang !== undefined ? (input.draftLang || null) : baseConv.draftLang,
+              contact: { ...baseConv.contact, ...(input.language ? { language: input.language } : {}) } }
+          : { ok: true };
+      }
     }
     else if (/^\/conversations\/[^/]+\/detect-language$/.test(endpoint) && req.method === 'POST') {
       const id = endpoint.split('/')[2];
@@ -1169,7 +1201,7 @@ test('choosing 跟随对方 detects the customer language and translates into it
   assert.deepEqual(scenario.langDetectCalls, [{ id: 'chat-a', force: true }]);
   assert.match(await page.$eval('.toast', (el) => el.textContent), /葡萄牙语/);
   await page.type('.composer-input textarea', '你好，请问什么时候发货？');
-  const translation = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/translate' && req.method() === 'POST');
+  const translation = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/translate/stream' && req.method() === 'POST');
   await page.click('.composer-input .btn-translate, .composer-input .icon-btn.accent');
   const request = await translation;
   assert.equal(JSON.parse(request.postData() || '{}').target, 'pt', 'the draft translates into the detected customer language');
@@ -3554,6 +3586,84 @@ test('the main send button sends the translated preview instead of the original'
   assert.equal(body.text, '原始中文草稿');
 });
 
+test('switching draft language applies immediately and retranslates the visible preview into the new language', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['contact', 'en', 'zh', 'pt'] } });
+  scenario.streamReplies = { zh: 'Old Chinese preview', pt: 'Nova prévia em português' };
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdConvPatch = hold;
+  t.after(() => hold.release.resolve());
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', 'Hello draft');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Old Chinese preview'), { timeout: 8000 });
+  assert.equal(scenario.translateStreamRequests.at(-1).target, 'zh');
+  await page.select('.composer .lang-select', 'pt');
+  // While the PATCH is still in flight, both selects already show the new
+  // language and the old-language preview is no longer offerable.
+  await page.waitForFunction(() => {
+    const selects = [document.querySelector('.composer .lang-select'), document.querySelector('.pill-lang-select')].filter(Boolean);
+    return selects.length === 2 && selects.every((el) => el.value === 'pt') && !document.querySelector('.preview-bar');
+  }, { timeout: 500 });
+  assert.equal(scenario.conversationPatches.length, 1);
+  assert.equal(scenario.conversationPatches[0].input.draftLang, 'pt');
+  await hold.started.promise;
+  hold.release.resolve();
+  scenario.holdConvPatch = null;
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Nova prévia em português'), { timeout: 8000 });
+  assert.equal(scenario.translateStreamRequests.at(-1).target, 'pt');
+  assert.equal(scenario.translateStreamRequests.at(-1).noCache, false);
+});
+
+test('an in-flight translation for the old language cannot overwrite the preview after switching languages', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['contact', 'en', 'zh', 'pt'] } });
+  const oldGate = { started: deferred(), release: deferred() };
+  const newGate = { started: deferred(), release: deferred() };
+  scenario.streamGates = { zh: oldGate, pt: newGate };
+  scenario.streamReplies = { zh: 'Stale old-language result', pt: 'Resultado novo' };
+  t.after(() => { oldGate.release.resolve(); newGate.release.resolve(); });
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', 'Hello draft');
+  await page.click('button[aria-label="翻译草稿"]');
+  await oldGate.started.promise;
+  await page.select('.composer .lang-select', 'pt');
+  await newGate.started.promise;
+  oldGate.release.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const shown = await page.evaluate(() => document.querySelector('.preview-bar')?.textContent || '');
+  assert.doesNotMatch(shown, /Stale old-language result/, 'aborted old-language output must never appear');
+  newGate.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Resultado novo'), { timeout: 8000 });
+  assert.deepEqual(scenario.translateStreamRequests.map((r) => r.target), ['zh', 'pt']);
+});
+
+test('a failed draft-language save rolls back the selects and restores the old preview', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['contact', 'en', 'zh', 'pt'] } });
+  scenario.failConvPatch = true;
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdConvPatch = hold;
+  scenario.streamReplies = { zh: 'Preview before failure' };
+  t.after(() => hold.release.resolve());
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', 'Hello draft');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Preview before failure'), { timeout: 8000 });
+  await page.select('.composer .lang-select', 'pt');
+  await page.waitForFunction(() => {
+    const selects = [document.querySelector('.composer .lang-select'), document.querySelector('.pill-lang-select')].filter(Boolean);
+    return selects.length === 2 && selects.every((el) => el.value === 'pt') && !document.querySelector('.preview-bar');
+  }, { timeout: 500 });
+  await hold.started.promise;
+  hold.release.resolve();
+  scenario.holdConvPatch = null;
+  await page.waitForFunction(() => {
+    const selects = [document.querySelector('.composer .lang-select'), document.querySelector('.pill-lang-select')].filter(Boolean);
+    return selects.length === 2 && selects.every((el) => el.value === '')
+      && Boolean(document.querySelector('.preview-bar')?.textContent?.includes('Preview before failure'));
+  }, { timeout: 8000 });
+  assert.match(await page.$eval('.toast', (el) => el.textContent || ''), /Fixture language save failed/);
+  assert.deepEqual(scenario.translateStreamRequests.map((r) => r.target), ['zh'], 'a failed switch must not start a translation into the rejected language');
+});
+
 // ---------- Online update semantics, local backups, settings UX ----------
 
 test('the update button never downloads when the app is already the latest version', async (t) => {
@@ -3771,6 +3881,10 @@ test('manual backup creation respects the selected content switches and opens as
   assert.equal(await page.$('.messages .bubble-trans'), null, 'a saved translation must not show on open');
   const translateButton = await page.$('.messages .msg-trans');
   assert.ok(translateButton, 'backup messages keep the 译 button');
+  // The "backup created" toast is pinned over the bottom of the chat for
+  // 3.2s and would intercept the tap on 译; wait for it to clear first.
+  await page.waitForFunction(() => !document.querySelector('.toast'));
+  await translateButton.evaluate((el) => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
   await translateButton.click();
   await page.waitForFunction(() => /New translation \d+/.test(document.querySelector('.messages .bubble-trans')?.textContent ?? ''));
   const translateRequests = scenario.translateRequests.length;

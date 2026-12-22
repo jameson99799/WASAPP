@@ -2356,7 +2356,7 @@ const LANGUAGE_RECHECK_MS = 24 * 60 * 60_000;
  */
 export async function detectContactLanguage(
   contactId: string,
-  opts: { text?: string; force?: boolean } = {},
+  opts: { text?: string; force?: boolean; priority?: 'interactive' | 'background' } = {},
 ): Promise<string | null> {
   const db = getDb();
   const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(contactId) as unknown as ContactRow | undefined;
@@ -2395,7 +2395,7 @@ export async function detectContactLanguage(
     const inflightKey = contactId;
     let job = languageDetectInFlight.get(inflightKey);
     if (!job) {
-      job = detectLanguageByAi(sample).finally(() => languageDetectInFlight.delete(inflightKey));
+      job = detectLanguageByAi(sample, undefined, opts.priority).finally(() => languageDetectInFlight.delete(inflightKey));
       languageDetectInFlight.set(inflightKey, job);
     }
     detected = await job;

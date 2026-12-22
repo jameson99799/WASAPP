@@ -2228,7 +2228,7 @@ export async function detectContactLanguage(contactId, opts = {}) {
         const inflightKey = contactId;
         let job = languageDetectInFlight.get(inflightKey);
         if (!job) {
-            job = detectLanguageByAi(sample).finally(() => languageDetectInFlight.delete(inflightKey));
+            job = detectLanguageByAi(sample, undefined, opts.priority).finally(() => languageDetectInFlight.delete(inflightKey));
             languageDetectInFlight.set(inflightKey, job);
         }
         detected = await job;

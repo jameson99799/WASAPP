@@ -1291,3 +1291,34 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK 0.9.118 / code 166，minSdk 26 / targetSdk 34，证书 SHA-256 保持 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；大小 5,609,782 字节，SHA-256 `5408F027CECC57E6EB08096574643B3FD6A6EE46C7A8F687EDB615B3D6FD350A`；APK 内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`。
 - 未连接 Android 真机；覆盖安装与真机长按手感/触控反馈需部署后确认，本次未向真实 WhatsApp 客户发送任何消息。
 
+---
+
+## 十六、0.9.119 翻译变慢与切换语言延迟
+
+### 16.1 现象与根因
+
+- 反馈：翻译速度比之前慢；修改翻译语言后不是立即生效，要等 4–5 秒才改过来。
+- 根因 1（主）：`POST /api/translate/stream` 的 `Origin` 白名单只有 `CORS_ORIGINS`、Capacitor 与 localhost/127.0.0.1；生产站 `https://wa.sunseasteel.com` 的同源浏览器 POST 也携带 `Origin`，被 403 `origin not allowed`，前端 `doTranslate` 捕获流式失败后回退到非流式 `POST /api/translate`，必须等整段译文生成完（4–5 秒）才显示，逐字输出的体验消失。
+- 根因 2：`changeDraftLang` 旧逻辑先等 PATCH `/api/conversations/:id` 返回（乐观更新顺序不当）再清旧预览/重译，且不中止旧请求，旧语言的迟到结果可能覆盖新预览；选「跟随对方」后走后台优先级识别，排队慢。
+- 根因 3：`detect-language` 在没有语言时调用 `detectContactLanguage`，其 AI 识别默认走 `background` 槽位，容易排在后台批量翻译/整会话翻译后。
+
+### 16.2 修复
+
+- 服务端 `routes.ts`：`/api/translate/stream` 在保留 `CORS_ORIGINS`、Capacitor、localhost 白名单与对外站 403 的前提下，增加同源判断（`new URL(origin).host` 与 `Host` 或 `X-Forwarded-Host` 首项小写比较）；仅校验通过后回写 `Access-Control-Allow-Origin`。`detect-language` 路由传 `priority: 'interactive'`；`translation.ts` `detectLanguageByAi(text, configId?, priority)`、`service.ts` `detectContactLanguage` 的 `opts.priority` 透传。
+- 前端 `Chat.tsx`：新增 `conversationRef`/`draftLangSeqRef`/`translateSeqRef`/`translateAbortRef`/`targetRef` 与 `draftTargetFor`；切换会话 cleanup 中止在途翻译；`changeDraftLang` 乐观更新两个下拉（`.pill-lang-select` 与 `.composer .lang-select`），先清旧预览并 abort 旧翻译，PATCH 失败按序号回滚旧语言并恢复旧预览；选「跟随对方」传 `force: true`；之前有预览或正在翻译时立即按新 target 调 `doTranslate({ target, restart: true, noCache: false })`；`doTranslate`/`hotkeyTranslate` 用当前会话、原文、`targetRef` 与请求序号 `stillHere()` 校验，陈旧响应丢弃且不触发非流式回退；early return 补 `setBusy(null)`。
+- 注意：语言切换后新目标可复用其缓存；清掉的是旧语言的预览与请求，不要为了「立即生效」改成全量强制执行或绕过缓存。
+
+### 16.3 以后必须遵守的规则
+
+1. 任何新增的浏览器 `POST` 流式/SSE 路由（包括 `/api/translate/stream`）都不能只按 `CORS_ORIGINS` 白名单判断 `Origin`；生产站同源 `Origin` 必须放行（同时保留对外站 403）。如果反代改了 Host，需同时兼容 `X-Forwarded-Host`（取首个值），不要简单反射任意 `Origin`。
+2. `Origin` 校验必须在触碰 AI 配置/发起上游请求之前；只有校验通过才写 `Access-Control-Allow-Origin`。
+3. 语言下拉切换必须先乐观更新并清掉旧预览/中止旧请求，再发 PATCH；PATCH 失败回滚并恢复旧预览；任何翻译响应都必须校验会话、原文、目标语言与请求序号，陈旧响应不能回填预览，也不能让旧流式请求的回退覆盖新结果。
+4. 交互式语言识别/手动翻译必须走 `interactive` 优先槽位，不能排进后台批量翻译队列。
+5. 测试要覆盖：同源 Origin SSE 200、代理 `X-Forwarded-Host` 200、外站 403 不触达 AI；PATCH 挂起时两个下拉立即更新且旧预览消失；旧语言迟到结果不覆盖；PATCH 失败回滚。
+
+### 16.4 验证
+
+- 服务端 300/300（`audit-fixes-regression` 新增同源/代理 Origin 流式用例）、翻译 35/35（新增交互式语言识别优先用例）、浏览器回归 157/157（新增 3 个草稿语言切换用例；另将备份只读翻译用例改为等待创建备份 toast 消失后再点「译」，避免被底部提示条拦截）、冒烟 ALL PASS。
+- APK 0.9.119 / code 167，minSdk 26 / targetSdk 34，证书 SHA-256 保持 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；大小 5,610,274 字节，SHA-256 `3E1C662DED352A5BD4868D8B6B98F1FF1E22C270C8190BDBF874C54003B3B222`；APK 内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`。
+- 未连接真实服务器/真机；同源放行与切换行为由本地隔离 fixture 验证，部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测流式翻译与切换语言。
+

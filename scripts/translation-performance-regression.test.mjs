@@ -657,3 +657,25 @@ test('a provider length cutoff is reported instead of sending a half translation
     (error) => error.code === 'AI_TRUNCATED',
   );
 });
+
+test('interactive language detection uses the overflow permit instead of waiting behind a full background queue', async () => {
+  const f = fixture(['Bonjour tout le monde']);
+  const gates = [deferred(), deferred()];
+  const held = gates.map((gate) =>
+    translation.withAiSlot(() => gate.promise, { priority: 'background' }),
+  );
+  respond = async () => response('fr');
+  try {
+    const started = Date.now();
+    const language = await service.detectContactLanguage(f.conv.contact_id, { force: true, priority: 'interactive' });
+    assert.equal(language, 'fr');
+    assert.ok(Date.now() - started < 1000, 'interactive detection must not wait for the blocked background slots');
+    assert.equal(requests.length, 1);
+    assert.match(requests[0].body.messages[0].content, /identify the language/i);
+    const contact = db.prepare('SELECT language FROM contacts WHERE id = ?').get(f.conv.contact_id);
+    assert.equal(contact.language, 'fr');
+  } finally {
+    gates.forEach((gate) => gate.resolve());
+    await Promise.all(held);
+  }
+});

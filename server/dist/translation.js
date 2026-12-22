@@ -538,7 +538,7 @@ export function normalizeLanguageCode(raw) {
  * Ask the configured AI model which language a (Latin-script) message is in.
  * Best effort: returns null when no AI config exists or the answer is unusable.
  */
-export async function detectLanguageByAi(text, configId) {
+export async function detectLanguageByAi(text, configId, priority = 'background') {
     const sample = String(text ?? '').trim().slice(0, 600);
     if (!sample)
         return null;
@@ -563,7 +563,7 @@ export async function detectLanguageByAi(text, configId) {
                 ],
             }),
             signal: AbortSignal.timeout(20_000),
-        }), { priority: 'background' });
+        }), { priority });
         if (!res.ok)
             return null;
         const json = await res.json();

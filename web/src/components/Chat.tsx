@@ -358,10 +358,31 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const activeConvIdRef = useRef(conversation.id);
   const textRef = useRef(text);
   textRef.current = text;
+  // Latest conversation/target for async translation handlers: an optimistic
+  // draft-language switch must make an older in-flight result stale at once.
+  const conversationRef = useRef(conversation);
+  conversationRef.current = conversation;
+  const draftLangSeqRef = useRef(0);
+  const translateSeqRef = useRef(0);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const draftTargetFor = (conv: Conversation, draftText: string): string => {
+    const configured = conv.draftLang || '';
+    if (configured === 'contact') return conv.contact.language || 'en';
+    if (configured) return configured;
+    // AUTO: Chinese draft → customer language, otherwise translate into our reading language.
+    if (/[\u4e00-\u9fff]/.test(draftText)) return conv.contact.language || 'en';
+    return conv.targetLang || 'zh';
+  };
+  const targetRef = useRef(draftTargetFor(conversation, text));
+  targetRef.current = draftTargetFor(conversation, text);
 
   useEffect(() => {
     activeConvIdRef.current = conversation.id;
-    return () => { activeConvIdRef.current = ''; };
+    return () => {
+      activeConvIdRef.current = '';
+      translateAbortRef.current?.abort();
+      translateAbortRef.current = null;
+    };
   }, [conversation.id]);
 
   function restoreFailedDraft(original: string, reply: typeof replyTo, translated?: string) {
@@ -1288,81 +1309,143 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
    * translated into English.
    */
   async function changeDraftLang(value: string) {
+    if (readOnly) return;
+    const previous = conversationRef.current;
+    if ((previous.draftLang ?? '') === value) return;
+    const seq = ++draftLangSeqRef.current;
+    const previousPreview = preview;
+    const previousText = textRef.current;
+    const shouldRetranslate =
+      (Boolean(previousPreview) || busy === 'translate') && Boolean(previousText.trim());
+    // Optimistic: both language selects switch on the tap frame instead of
+    // waiting for the PATCH round trip on a slow link. A preview translated
+    // into the old language must never stay sendable under the new selection,
+    // and an in-flight stream for the old language is cancelled at once.
+    const optimistic = { ...previous, draftLang: value || null } as Conversation;
+    conversationRef.current = optimistic;
+    targetRef.current = draftTargetFor(optimistic, previousText);
+    if (previousPreview) setPreview(null);
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
+    await onConversationUpdated(optimistic);
+    let nextConv = optimistic;
     try {
-      const updated = await patch<Conversation>(`/conversations/${conversation.id}`, { draftLang: value });
-      await onConversationUpdated(updated);
-      if (value === 'contact' && !conversation.isGroup) {
-        const detected = await post<{ language?: string | null; contact?: any }>(
-          `/conversations/${conversation.id}/detect-language`,
-          { force: true },
-        ).catch(() => null);
-        if (detected?.contact) {
-          await onConversationUpdated({ ...updated, contact: detected.contact });
-        }
-        if (detected?.language) {
-          onToast('ok', `已设为跟随对方（${langZh(detected.language)}）`);
-        } else {
-          onToast('err', '未能识别对方的语言，请先在联系人资料里手动选择对方语言');
-        }
-      }
+      const updated = await patch<Conversation>(`/conversations/${previous.id}`, { draftLang: value });
+      if (draftLangSeqRef.current !== seq) return;
+      nextConv = updated;
+      conversationRef.current = nextConv;
+      targetRef.current = draftTargetFor(nextConv, previousText);
+      await onConversationUpdated(nextConv);
     } catch (err: any) {
-      onToast('err', err.message);
+      if (draftLangSeqRef.current === seq) {
+        conversationRef.current = previous;
+        targetRef.current = draftTargetFor(previous, previousText);
+        await onConversationUpdated(previous);
+        if (previousPreview && textRef.current === previousText) setPreview(previousPreview);
+        onToast('err', err.message);
+      }
+      return;
+    }
+    if (value === 'contact' && !previous.isGroup) {
+      const detected = await post<{ language?: string | null; contact?: any }>(
+        `/conversations/${nextConv.id}/detect-language`,
+        { force: true },
+      ).catch(() => null);
+      if (draftLangSeqRef.current !== seq) return;
+      if (detected?.contact) {
+        nextConv = { ...nextConv, contact: detected.contact };
+        conversationRef.current = nextConv;
+        targetRef.current = draftTargetFor(nextConv, previousText);
+        await onConversationUpdated(nextConv);
+      }
+      if (detected?.language) {
+        onToast('ok', `已设为跟随对方（${langZh(detected.language)}）`);
+      } else {
+        onToast('err', '未能识别对方的语言，请先在联系人资料里手动选择对方语言');
+      }
+    }
+    if (shouldRetranslate && textRef.current === previousText && textRef.current.trim()) {
+      // The operator already had a translation on screen: refresh it into the
+      // newly chosen language right away instead of waiting for another click.
+      void doTranslate({
+        target: draftTargetFor(conversationRef.current, textRef.current),
+        restart: true,
+        noCache: false,
+      });
     }
   }
 
   function draftTarget(): string {
-    const configured = conversation.draftLang || '';
-    if (configured === 'contact') return conversation.contact.language || 'en';
-    if (configured) return configured;
-    // AUTO: Chinese draft → customer language, otherwise translate into our reading language.
-    if (/[\u4e00-\u9fff]/.test(text)) return conversation.contact.language || 'en';
-    return conversation.targetLang || 'zh';
+    return draftTargetFor(conversationRef.current, textRef.current);
   }
 
-  async function doTranslate() {
-    if (!text.trim() || busy) return;
+  async function doTranslate(opts: { target?: string; restart?: boolean; noCache?: boolean } = {}) {
+    if (!text.trim() || busy === 'send') return;
+    if (busy === 'translate' && !opts.restart) return;
+    const seq = ++translateSeqRef.current;
+    if (opts.restart) translateAbortRef.current?.abort();
     setBusy('translate');
     setError('');
-    const convId = conversation.id;
+    const convId = conversationRef.current.id;
     const sourceText = text;
+    let target = opts.target ?? draftTarget();
+    targetRef.current = target;
     // Capture whether a translation was already on screen: `preview` is null in
     // this render, so reading it after the awaits would always be falsy.
     const hadPreview = Boolean(preview);
-    // The stream may outlive this conversation OR the draft may be edited while
-    // it runs; stale/partial output must never attach to newer text.
-    const stillHere = () => activeConvIdRef.current === convId && textRef.current === sourceText;
+    const forceFresh = opts.noCache ?? hadPreview;
+    // The stream may outlive this conversation, the draft may be edited, or the
+    // target language may change while it runs; stale/partial output must never
+    // attach to the newer state.
+    const stillHere = () =>
+      activeConvIdRef.current === convId &&
+      textRef.current === sourceText &&
+      targetRef.current === target &&
+      seq === translateSeqRef.current;
     const setPreviewSafe = (value: string) => {
       if (stillHere()) setPreview(value);
     };
-    let target = draftTarget();
     // "跟随对方": confirm the contact's language before translating when the
     // stored value may still be the legacy default 'en'.
-    if ((conversation.draftLang || '') === 'contact' && !conversation.isGroup && (!conversation.contact.language || conversation.contact.language === 'en')) {
+    if (!opts.target && (conversationRef.current.draftLang || '') === 'contact' && !conversationRef.current.isGroup && (!conversationRef.current.contact.language || conversationRef.current.contact.language === 'en')) {
       try {
+        const current = conversationRef.current;
         const detected = await post<{ language?: string | null; contact?: any }>(
-          `/conversations/${conversation.id}/detect-language`,
+          `/conversations/${current.id}/detect-language`,
           {},
         );
-        if (detected?.contact) {
-          await onConversationUpdated({ ...conversation, contact: detected.contact });
+        if (!stillHere()) {
+          if (seq === translateSeqRef.current) setBusy(null);
+          return;
         }
-        if (detected?.language) target = detected.language;
+        if (detected?.contact) {
+          conversationRef.current = { ...current, contact: detected.contact };
+          await onConversationUpdated(conversationRef.current);
+        }
+        if (detected?.language) {
+          target = detected.language;
+          targetRef.current = target;
+        }
       } catch {
         /* keep the stored/default target */
       }
-      if (!stillHere()) return;
+      if (!stillHere()) {
+        if (seq === translateSeqRef.current) setBusy(null);
+        return;
+      }
     }
     const fallback = async () => {
       const result = await post<{ text: string }>('/translate', {
         text,
         target,
-        noCache: hadPreview,
+        noCache: forceFresh,
       });
       if (stillHere()) setPreview(result.text);
     };
     try {
       let streamed = false;
       const controller = new AbortController();
+      translateAbortRef.current = controller;
       const timer = window.setTimeout(() => controller.abort(), 45_000);
       try {
         const res = await fetch(`${getApiBase()}/api/translate/stream`, {
@@ -1371,7 +1454,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             'Content-Type': 'application/json',
             Authorization: `Bearer ${getToken()}`,
           },
-          body: JSON.stringify({ text, target, noCache: hadPreview }),
+          body: JSON.stringify({ text, target, noCache: forceFresh }),
           signal: controller.signal,
         });
         if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
@@ -1415,22 +1498,27 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         if (!finalText && !completed) throw new Error('译文未完成，请重试');
         if (finalText) setPreviewSafe(finalText);
       } catch (streamError: any) {
+        // A language/conversation switch made this request stale: never start a
+        // fallback request for the old target. A timeout while still current
+        // keeps recovering through the plain endpoint.
+        if (!stillHere()) throw streamError;
         // Android WebView / proxies can refuse or buffer SSE. Always fall back to the plain API.
         if (streamed) throw streamError;
         await fallback();
       } finally {
         window.clearTimeout(timer);
+        if (translateAbortRef.current === controller) translateAbortRef.current = null;
         controller.abort();
       }
       if (hadPreview && stillHere()) onToast('ok', '已重新翻译');
     } catch (e: any) {
-      if (activeConvIdRef.current === convId && textRef.current === sourceText) {
+      if (stillHere()) {
         // Never leave a partial/stale translation sendable after a failure.
         setPreview(null);
         setError(e.message ?? '翻译失败');
       }
     } finally {
-      if (activeConvIdRef.current === convId) setBusy(null);
+      if (seq === translateSeqRef.current) setBusy(null);
     }
   }
 
@@ -1502,9 +1590,16 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       // Force a fresh translation of the ORIGINAL text.
       setBusy('translate');
       setError('');
-      const convId = conversation.id;
-      const stillHere = () => activeConvIdRef.current === convId;
+      const seq = ++translateSeqRef.current;
+      const convId = conversationRef.current.id;
       const target = draftTarget();
+      targetRef.current = target;
+      const sourceText = text;
+      const stillHere = () =>
+        activeConvIdRef.current === convId &&
+        textRef.current === sourceText &&
+        targetRef.current === target &&
+        seq === translateSeqRef.current;
       try {
         const result = await post<{ text: string }>('/translate', { text, target, noCache: true });
         if (!stillHere()) return;
@@ -1513,7 +1608,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       } catch (e: any) {
         if (stillHere()) setError(e.message ?? '翻译失败');
       } finally {
-        setBusy(null);
+        if (seq === translateSeqRef.current) setBusy(null);
       }
       return;
     }
@@ -3044,7 +3139,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               >
                 发送译文
               </button>
-              <button className="btn-mini" disabled={busy !== null} onClick={doTranslate}>
+              <button className="btn-mini" disabled={busy !== null} onClick={() => void doTranslate()}>
                 {busy === 'translate' ? '翻译中…' : '重新翻译'}
               </button>
               <button className="icon-btn" onClick={() => setPreview(null)} aria-label="取消译文">
@@ -3211,7 +3306,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               title={preview ? `重新翻译（${settings.translateHotkey || 'F4'} ${settings.hotkeyRepeatSeconds || 5} 秒内）` : `翻译草稿（${settings.translateHotkey || 'F4'}）`}
               aria-label="翻译草稿"
               disabled={!text.trim() || busy !== null}
-              onClick={doTranslate}
+              onClick={() => void doTranslate()}
             >
               <IconSpark />
             </button>
