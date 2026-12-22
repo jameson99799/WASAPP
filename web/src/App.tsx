@@ -136,8 +136,10 @@ function sortConversations(list: Conversation[]): Conversation[] {
 
 /** Persisted workspace account: every list and write action is scoped to it. */
 const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
-/** Minutes to keep an unwatched backup workspace selected (0 = never close). */
+/** Minutes before an opened backup view closes itself (0 = never close). */
 const BACKUP_AUTOCLOSE_KEY = 'wa_backup_autoclose_minutes';
+/** Backup snapshot ids currently hidden from the workspace account bar. */
+const BACKUP_CLOSED_KEY = 'wa_backup_closed_ids';
 /** Backup job ids whose completion toast was already shown on this profile. */
 const BACKUP_TOASTED_KEY = 'wa_backup_toasted_jobs';
 
@@ -154,6 +156,16 @@ const BACKUP_FAILURE_LABELS: Record<string, string> = {
 
 function backupFailureText(reason: string): string {
   return BACKUP_FAILURE_LABELS[reason] ?? reason;
+}
+
+function loadClosedBackupIds(): string[] {
+  try {
+    const raw = localStorage.getItem(BACKUP_CLOSED_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 function loadToastedBackupJobs(): Set<string> {
@@ -260,6 +272,10 @@ export default function App() {
   /** Read-only backup snapshots, appended to the workspace chips (admin only). */
   const [archivedAccounts, setArchivedAccounts] = useState<Account[]>([]);
   const archivedAccountsRef = useRef<Account[]>([]);
+  /** Closed backups stay in Settings → 备份 but are hidden from the account bar. */
+  const [closedBackupIds, setClosedBackupIds] = useState<string[]>(() => loadClosedBackupIds());
+  const closedBackupIdsRef = useRef<string[]>(closedBackupIds);
+  const closedBackupSet = useMemo(() => new Set(closedBackupIds), [closedBackupIds]);
   const [conversations, setConversations] = useState<Conversation[]>(bootSnapshot?.conversations ?? []);
   const [activeAccount, setActiveAccount] = useState(() => localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '');
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
@@ -295,7 +311,10 @@ export default function App() {
   // Realtime loops are created once, so they read the read-only state from a ref.
   const readOnlyRef = useRef(false);
   readOnlyRef.current = readOnlyWorkspace;
-  const workspaceAccounts = useMemo(() => [...accounts, ...archivedAccounts], [accounts, archivedAccounts]);
+  const workspaceAccounts = useMemo(
+    () => [...accounts, ...archivedAccounts.filter((a) => !closedBackupSet.has(a.id))],
+    [accounts, archivedAccounts, closedBackupSet],
+  );
   const isArchivedWorkspace = useCallback(
     (id?: string | null) => Boolean(id && archivedAccountsRef.current.some((a) => a.id === id)),
     [],
@@ -931,7 +950,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     archivedAccountsRef.current = backups;
     setAccounts(accs);
     accountsRef.current = accs;
-    const next = resolveActiveAccount([...accs, ...backups], accountRef.current);
+    // A closed backup must stay out of the workspace after a refresh/reload;
+    // fall back to a normal account until the operator reopens it in settings.
+    const visibleBackups = backups.filter((b) => !closedBackupIdsRef.current.includes(b.id));
+    const next = resolveActiveAccount([...accs, ...visibleBackups], accountRef.current);
     if (next !== accountRef.current) {
       accountRef.current = next;
       setActiveAccount(next);
@@ -1250,21 +1272,59 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
 
   // Privacy: a backup snapshot should not stay in front of the next person.
   // Opening it arms a timer; when it fires (even while the operator is still
-  // looking at the backup), the workspace switches back to a normal account.
-  // Manual close uses the same fallback (selectAccount clears chat/search).
-  const exitBackup = useCallback(() => {
-    const archived = archivedAccountsRef.current;
-    const fallback = accountsRef.current.find((a) => !archived.some((b) => b.id === a.id));
-    selectAccount(fallback?.id ?? '');
+  // looking at the backup), the backup is closed: hidden from the account bar
+  // and the workspace switches back to a normal account. It stays in
+  // Settings → 备份 where「打开备份」can show it again.
+  const rememberClosedBackups = useCallback((ids: string[]) => {
+    closedBackupIdsRef.current = ids;
+    setClosedBackupIds(ids);
+    try {
+      if (ids.length > 0) localStorage.setItem(BACKUP_CLOSED_KEY, JSON.stringify(ids));
+      else localStorage.removeItem(BACKUP_CLOSED_KEY);
+    } catch {
+      /* storage disabled: in-memory state still hides it */
+    }
+  }, []);
+
+  const hideBackup = useCallback((id: string) => {
+    if (!id || closedBackupIdsRef.current.includes(id)) return;
+    rememberClosedBackups([...closedBackupIdsRef.current, id]);
+  }, [rememberClosedBackups]);
+
+  const reopenBackup = useCallback((id: string) => {
+    if (!id || !closedBackupIdsRef.current.includes(id)) return;
+    rememberClosedBackups(closedBackupIdsRef.current.filter((entry) => entry !== id));
+  }, [rememberClosedBackups]);
+
+  const leaveBackup = useCallback((id: string) => {
+    const fallback = accountsRef.current.find((a) => !archivedAccountsRef.current.some((b) => b.id === a.id));
+    if (accountRef.current === id) selectAccount(fallback?.id ?? '');
   }, [selectAccount]);
+
+  const closeActiveBackup = useCallback((id: string) => {
+    hideBackup(id);
+    leaveBackup(id);
+  }, [hideBackup, leaveBackup]);
+
+  const closeBackup = useCallback((id: string) => {
+    const backup = archivedAccountsRef.current.find((a) => a.id === id);
+    if (!backup) return;
+    if (!window.confirm(
+      `关闭备份「${backup.name}」？\n\n关闭后它会从工作区账号栏隐藏，备份数据不会被删除；需要再次查看时，请到「设置 → 备份」点「打开备份」。`,
+    )) return;
+    hideBackup(id);
+    leaveBackup(id);
+    showToast('ok', `已关闭备份「${backup.name}」，可在设置 → 备份中重新打开`);
+  }, [hideBackup, leaveBackup, showToast]);
 
   useEffect(() => {
     if (!readOnlyWorkspace || !backupAutoClose) return undefined;
+    const id = activeAccount;
     const timer = window.setTimeout(() => {
-      exitBackup();
+      closeActiveBackup(id);
     }, backupAutoClose * 60_000);
     return () => window.clearTimeout(timer);
-  }, [readOnlyWorkspace, activeAccount, backupAutoClose, exitBackup]);
+  }, [readOnlyWorkspace, activeAccount, backupAutoClose, closeActiveBackup]);
 
   // Desktop browsers need an explicit permission grant; the app used to be
   // silent until the operator found 设置 → 通知. Ask on the first click after
@@ -2509,7 +2569,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               syncing={syncing}
               canSimulate={canSimulate && !readOnlyWorkspace}
               readOnly={readOnlyWorkspace}
-              onExitBackup={exitBackup}
+              onRequestCloseBackup={closeBackup}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
@@ -2550,7 +2610,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               syncing={syncing}
               canSimulate={canSimulate && !readOnlyWorkspace}
               readOnly={readOnlyWorkspace}
-              onExitBackup={exitBackup}
+              onRequestCloseBackup={closeBackup}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
@@ -2616,7 +2676,6 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               onIncomingFilesConsumed={() => setIncomingFiles((cur) => (cur && cur.convId === activeConv.id ? null : cur))}
               registerBack={registerBack}
               readOnly={readOnlyWorkspace}
-              onExitBackup={exitBackup}
             />
           ) : (
             <div className="empty-chat">
@@ -2667,6 +2726,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           activeAccount={activeAccount}
           onAccountChange={selectAccount}
           onOpenBackup={(id) => {
+            reopenBackup(id);
             setSettingsOpen(false);
             selectAccount(id);
           }}

@@ -19,7 +19,7 @@ interface Props {
   onAccountChange: (id: string) => void;
   /** Opens an archived/manual backup as a read-only workspace account. */
   onOpenBackup?: (id: string) => void;
-  /** Minutes before an unwatched backup workspace is deselected (0 = off). */
+  /** Minutes before an opened backup closes itself (0 = off). */
   backupAutoClose?: number;
   onBackupAutoCloseChange?: (minutes: number) => void;
   /** Server-side manual backup jobs tracked globally by App. */
@@ -797,8 +797,9 @@ function BackupManager({
         <p className="field-hint">
           手动备份会把所选账号的聊天记录和媒体复制一份保存在服务器本地；创建前会先从网关自动补拉尚未缓存的媒体，
           并提前生成图片缩略图，备份在服务器后台执行，可以离开页面。
-          备份会以「账号名备份」出现在工作区账号栏的最右侧，
-          点开即可只读查看全部对话、图片、视频、语音和文件；也可以恢复为账号或随时删除。删除账号时也会自动留下一份归档备份。
+          备份会以「账号名备份」出现在工作区账号栏的最右侧，点开即可只读查看全部对话、图片、视频、语音和文件；
+          长按备份按钮 3 秒（手机长按 3 秒）可确认关闭并从账号栏隐藏，需要时在本页点「打开备份」重新打开；
+          也可以恢复为账号或随时删除。删除账号时也会自动留下一份归档备份。
         </p>
         {accounts.length === 0 && <p className="field-hint">还没有可备份的 WhatsApp 账号，请先在「账号」页添加并扫码登录。</p>}
       </div>
@@ -912,9 +913,9 @@ function BackupManager({
           <span className="muted">分钟</span>
         </div>
         <p className="field-hint">
-          打开备份账号后，超过这个分钟数会自动关闭备份视图并切回普通账号（即使一直停留在备份页面也会关闭），
-          避免备份数据一直显示在前台。备份本身不会被删除，随时可以再点开。填 0 表示不自动关闭；
-          也可以随时点「关闭备份」手动退出。
+          打开备份账号后，超过这个分钟数会自动关闭备份并从工作区账号栏隐藏，切回普通账号（即使一直停留在备份页面也会关闭），
+          避免备份数据一直显示在前台。备份本身不会被删除，需要时可在本页点「打开备份」重新打开。填 0 表示不自动关闭；
+          也可以在工作区长按备份按钮 3 秒（手机长按）手动关闭。
         </p>
       </div>
 

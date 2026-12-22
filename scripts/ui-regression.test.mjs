@@ -3992,11 +3992,14 @@ test('a backup workspace closes itself after the configured minutes away', async
   await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('account-a备份'));
   await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'), { timeout: 4000 });
   await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.includes('account-a'));
+  assert.equal(await page.$('.list-wrap .chips button.chip-backup'), null, 'the closed backup chip is hidden from the account bar');
+  const closed = await page.evaluate(() => JSON.parse(localStorage.getItem('wa_backup_closed_ids') || '[]'));
+  assert.ok(closed.includes('acc-backup-auto'), 'the closed backup id is remembered');
   assert.ok(await page.$('.settings-page'), 'only the backup selection closes, settings stays open');
   assert.ok(await page.evaluate(() => document.querySelector('.settings-page')?.textContent.includes('account-a备份')), 'the backup itself stays in the list');
 });
 
-test('an opened backup closes itself after the configured minutes even while still being viewed', async (t) => {
+test('an opened backup closes itself after the configured minutes even while still being viewed and can be reopened from settings', async (t) => {
   const page = await pageFor(t);
   await page.evaluate(() => localStorage.setItem('wa_backup_autoclose_minutes', '0.03'));
   scenario.archiveRows.push({
@@ -4010,25 +4013,43 @@ test('an opened backup closes itself after the configured minutes even while sti
   await page.waitForSelector('.list-wrap .chips button.chip-backup');
   await page.evaluate(() => document.querySelector('.list-wrap .chips button.chip-backup').click());
   await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
-  await page.waitForSelector('.backup-exit-bar');
+  assert.equal(await page.$('.backup-exit-bar'), null, 'there is no close-backup row under the header');
   await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
   await clickText(page, '.conv .conv-name-text', 'Customer A');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
   await page.waitForSelector('.backup-chat-banner');
+  assert.equal(await page.$('.backup-chat-banner button'), null, 'the backup banner has no close button');
   // Keep the tab visible and focused on the backup page; the privacy timer still fires.
   await page.type('.search input', 'Customer');
   await page.waitForFunction(() => document.querySelector('.search input')?.value === 'Customer');
-  await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'), { timeout: 5000 });
+  await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup'), { timeout: 5000 });
   await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.includes('account-a'));
   assert.equal(await page.$('.backup-chat-banner'), null, 'the backup chat closes');
-  assert.equal(await page.$('.backup-exit-bar'), null, 'the backup list bar closes');
   assert.equal(await page.$('.messages'), null, 'the open backup conversation is cleared');
   assert.equal(await page.$eval('.search input', (el) => el.value), '', 'the search query is cleared');
-  assert.ok(await page.$('.list-wrap .chips button.chip-backup'), 'the backup stays in the chip bar');
+  const closed = await page.evaluate(() => JSON.parse(localStorage.getItem('wa_backup_closed_ids') || '[]'));
+  assert.ok(closed.includes('acc-backup-auto-view'), 'auto-closed backup is hidden from the account bar');
+  // A reload must keep the closed backup out of the account bar.
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
+  assert.equal(await page.$('.list-wrap .chips button.chip-backup'), null, 'closed backup stays hidden after reload');
+  assert.ok(await page.evaluate(() => document.querySelector('.list-wrap .chips button.on')?.textContent.includes('account-a')));
+  // Reopening happens from Settings → 备份 → 打开备份; the chip returns and is selected.
+  await rail(page, 0);
+  await page.waitForSelector('.settings-page');
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('account-a备份'));
+  await clickText(page, '.backup-card button', '打开备份');
+  await page.waitForFunction(() => !document.querySelector('.settings-page'));
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
+  const reopened = await page.evaluate(() => JSON.parse(localStorage.getItem('wa_backup_closed_ids') || '[]'));
+  assert.equal(reopened.includes('acc-backup-auto-view'), false, 'reopening clears the hidden flag');
+  assert.ok(await page.$('.list-wrap .chips button.chip-backup'), 'the chip is back in the account bar');
 });
 
-test('an opened backup can be closed manually from the chat banner and the list bar', async (t) => {
+test('long-pressing a backup chip for three seconds asks to close it and hides it from the account bar', async (t) => {
   const page = await pageFor(t);
+  await page.evaluate(() => localStorage.setItem('wa_backup_autoclose_minutes', '0'));
   scenario.archiveRows.push({
     id: 'acc-backup-manual-close', name: 'account-a备份', provider: 'openwa',
     archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: 'account-a',
@@ -4038,33 +4059,97 @@ test('an opened backup can be closed manually from the chat banner and the list 
   });
   await page.reload({ waitUntil: 'networkidle0' });
   await page.waitForSelector('.list-wrap .chips button.chip-backup');
-  const openBackup = async () => {
-    await page.evaluate(() => document.querySelector('.list-wrap .chips button.chip-backup').click());
-    await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
-    await page.waitForSelector('.backup-exit-bar');
-  };
-  const assertClosed = async () => {
-    await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
-    await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.includes('account-a'));
-    assert.equal(await page.$('.backup-chat-banner'), null);
-    assert.equal(await page.$('.backup-exit-bar'), null);
-    assert.equal(await page.$('.messages'), null, 'closing the backup clears the open chat');
-    assert.ok(await page.$('.list-wrap .chips button.chip-backup'), 'closing keeps the backup readable');
-  };
-  await openBackup();
-  const bar = await page.$eval('.backup-exit-bar', (el) => ({ text: el.textContent.replace(/\s+/g, ' '), width: el.scrollWidth, client: el.clientWidth }));
-  assert.match(bar.text, /正在查看只读备份「account-a备份」/);
-  assert.match(bar.text, /关闭备份/);
-  assert.ok(bar.width <= bar.client + 1, 'the exit bar does not overflow horizontally');
-  // Closing while a backup conversation is open (mobile layout shows only the chat).
+  // Open the backup and a chat first: neither the list nor the chat banner may offer a close button.
+  await page.evaluate(() => document.querySelector('.list-wrap .chips button.chip-backup').click());
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
+  assert.equal(await page.$('.backup-exit-bar'), null, 'the old close-backup row is gone');
   await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
   await clickText(page, '.conv .conv-name-text', 'Customer A');
   await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
-  await page.waitForSelector('.backup-chat-banner .backup-exit-btn');
-  await page.click('.backup-chat-banner .backup-exit-btn');
-  await assertClosed();
-  // Re-open the backup and close it from the list bar without opening a chat.
-  await openBackup();
-  await page.click('.backup-exit-bar .backup-exit-btn');
-  await assertClosed();
+  await page.waitForSelector('.backup-chat-banner');
+  const closeButtons = await page.evaluate(() => [...document.querySelectorAll('.list-wrap button, .backup-chat-banner button')]
+    .filter((b) => b.textContent.includes('关闭备份')).length);
+  assert.equal(closeButtons, 0, 'no visible 关闭备份 button remains');
+  // Hold the left mouse button on the backup chip for 3 seconds.
+  const box = await (await page.$('.list-wrap .chips button.chip-backup')).boundingBox();
+  let dialogMessage = '';
+  let resolveDialog;
+  const dialogSeen = new Promise((resolve) => { resolveDialog = resolve; });
+  page.once('dialog', async (dialog) => {
+    dialogMessage = dialog.message();
+    await dialog.accept();
+    resolveDialog();
+  });
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 2700));
+  assert.equal(dialogMessage, '', 'the confirmation must not appear before three seconds');
+  await Promise.race([
+    dialogSeen,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('long-press confirmation did not appear')), 3000)),
+  ]);
+  await page.mouse.up();
+  await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup'));
+  assert.match(dialogMessage, /关闭备份「account-a备份」/);
+  assert.match(dialogMessage, /从工作区账号栏隐藏/);
+  assert.match(dialogMessage, /设置 → 备份/);
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('已关闭备份「account-a备份」'));
+  assert.equal(await page.$('.backup-chat-banner'), null, 'closing clears the backup chat');
+  assert.equal(await page.$('.messages'), null, 'closing clears the open conversation');
+  assert.ok(await page.evaluate(() => {
+    const live = document.querySelector('.list-wrap .chips button.on');
+    return Boolean(live && !live.classList.contains('chip-backup') && live.textContent.includes('account-a'));
+  }), 'the workspace returns to a normal account');
+  const closed = await page.evaluate(() => JSON.parse(localStorage.getItem('wa_backup_closed_ids') || '[]'));
+  assert.ok(closed.includes('acc-backup-manual-close'));
+  // Reopen from Settings → 备份 → 打开备份.
+  await rail(page, 0);
+  await page.waitForSelector('.settings-page');
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('account-a备份'));
+  await clickText(page, '.backup-card button', '打开备份');
+  await page.waitForFunction(() => !document.querySelector('.settings-page'));
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
+  assert.equal(await page.evaluate(() => document.querySelector('.list-wrap .chips button.chip-backup')?.textContent.includes('account-a备份')), true);
+});
+
+test('long-pressing a backup chip with touch also asks to close it on mobile', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 390, height: 780, isMobile: true, hasTouch: true });
+  await page.evaluate(() => localStorage.setItem('wa_backup_autoclose_minutes', '0'));
+  scenario.archiveRows.push({
+    id: 'acc-backup-touch-close', name: 'account-a备份', provider: 'openwa',
+    archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: 'account-a',
+    options: { text: true, image: true, video: true, audio: true, file: true },
+    counts: { conversations: 2, messages: 2, mediaFiles: 0, mediaBytes: 0, missingMedia: 0, skippedByOption: 0 },
+    conversations: 2, messages: 2,
+  });
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForSelector('.list-wrap .chips button.chip-backup');
+  const box = await (await page.$('.list-wrap .chips button.chip-backup')).boundingBox();
+  const client = await page.createCDPSession();
+  let dialogMessage = '';
+  let resolveDialog;
+  const dialogSeen = new Promise((resolve) => { resolveDialog = resolve; });
+  page.once('dialog', async (dialog) => {
+    dialogMessage = dialog.message();
+    await dialog.accept();
+    resolveDialog();
+  });
+  await client.send('Input.dispatchTouchEvent', {
+    type: 'touchStart', touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }],
+  });
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 2700)));
+  assert.equal(dialogMessage, '', 'touch confirmation must not appear before three seconds');
+  await Promise.race([
+    dialogSeen,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('touch long-press confirmation did not appear')), 3000)),
+  ]);
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup'));
+  assert.match(dialogMessage, /关闭备份「account-a备份」/);
+  assert.ok(await page.evaluate(() => {
+    const live = document.querySelector('.list-wrap .chips button.on');
+    return Boolean(live && !live.classList.contains('chip-backup') && live.textContent.includes('account-a'));
+  }), 'closing on mobile returns to the normal account');
 });

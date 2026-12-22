@@ -46,8 +46,8 @@ interface Props {
   registerBack?: (handler: () => boolean) => () => void;
   /** Backup snapshot: hide send/sync/delete affordances. */
   readOnly?: boolean;
-  /** Leaves the read-only backup workspace and returns to a normal account. */
-  onExitBackup?: () => void;
+  /** Long-press (3s) on a backup chip: asks to close/hide that backup. */
+  onRequestCloseBackup?: (id: string) => void;
 }
 
 type Filter = 'all' | 'unread' | 'groups' | 'archived';
@@ -57,7 +57,7 @@ export function ConversationList(props: Props) {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
     timeColor, onCreatedConversation, onDeleteConversation, onDropFiles, registerBack, readOnly = false,
-    onExitBackup,
+    onRequestCloseBackup,
   } = props;
 
   // Re-render every 30s so the country clocks in the list stay current.
@@ -74,10 +74,18 @@ export function ConversationList(props: Props) {
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const hold = useRef<{ timer: number; x: number; y: number; id: string } | null>(null);
   const suppressClick = useRef<string | null>(null);
+  /** Long-press on a backup chip (mouse left button or finger) to close it. */
+  const chipHold = useRef<{ timer: number; x: number; y: number; id: string } | null>(null);
+  const suppressChipClick = useRef<string | null>(null);
 
   function cancelHold() {
     if (hold.current) window.clearTimeout(hold.current.timer);
     hold.current = null;
+  }
+
+  function cancelChipHold() {
+    if (chipHold.current) window.clearTimeout(chipHold.current.timer);
+    chipHold.current = null;
   }
 
   function confirmDelete(conv: Conversation) {
@@ -88,16 +96,23 @@ export function ConversationList(props: Props) {
   }
 
   useEffect(() => {
-    const cancel = () => cancelHold();
+    const cancel = () => {
+      cancelHold();
+      cancelChipHold();
+    };
     window.addEventListener('blur', cancel);
     document.addEventListener('visibilitychange', cancel);
     return () => {
       cancelHold();
+      cancelChipHold();
       window.removeEventListener('blur', cancel);
       document.removeEventListener('visibilitychange', cancel);
     };
   }, []);
-  useEffect(() => { cancelHold(); }, [activeAccount, filter, query]);
+  useEffect(() => {
+    cancelHold();
+    cancelChipHold();
+  }, [activeAccount, filter, query]);
   useEffect(() => registerBack?.(() => {
     if (!deleteTarget) return false;
     if (!deleteBusy) setDeleteTarget(null);
@@ -225,21 +240,43 @@ export function ConversationList(props: Props) {
         </div>
       </header>
 
-      {readOnly && onExitBackup && (
-        <div className="backup-exit-bar" role="status">
-          <span>正在查看只读备份{accounts.find((a) => a.id === activeAccount)?.name ? `「${accounts.find((a) => a.id === activeAccount)?.name}」` : ''}</span>
-          <button type="button" className="btn-mini backup-exit-btn" onClick={onExitBackup}>关闭备份</button>
-        </div>
-      )}
-
       {accounts.length > 1 && (
-        <div className="chips">
+        <div className="chips" onScroll={cancelChipHold}>
           {accounts.map((a) => (
             <button
               key={a.id}
               className={`chip ${activeAccount === a.id ? 'on' : ''} ${a.archived ? 'chip-backup' : ''}`}
-              onClick={() => onAccountChange(a.id)}
-              title={a.archived ? `${a.name} · 只读备份` : `${a.name} · ${a.status}`}
+              onPointerDown={a.archived ? (e) => {
+                cancelChipHold();
+                suppressChipClick.current = null;
+                if (!onRequestCloseBackup || !e.isPrimary || e.button !== 0) return;
+                const id = a.id;
+                chipHold.current = { x: e.clientX, y: e.clientY, id, timer: window.setTimeout(() => {
+                  suppressChipClick.current = id;
+                  onRequestCloseBackup(id);
+                }, 3000) };
+              } : undefined}
+              onPointerMove={a.archived ? (e) => {
+                const current = chipHold.current;
+                if (current && Math.hypot(e.clientX - current.x, e.clientY - current.y) > 10) {
+                  suppressChipClick.current = current.id;
+                  cancelChipHold();
+                }
+              } : undefined}
+              onPointerUp={a.archived ? cancelChipHold : undefined}
+              onPointerCancel={a.archived ? cancelChipHold : undefined}
+              onPointerLeave={a.archived ? cancelChipHold : undefined}
+              onContextMenu={a.archived ? (e) => e.preventDefault() : undefined}
+              onClick={(e) => {
+                if (a.archived && e.detail !== 0 && suppressChipClick.current === a.id) {
+                  e.preventDefault();
+                  suppressChipClick.current = null;
+                  return;
+                }
+                suppressChipClick.current = null;
+                onAccountChange(a.id);
+              }}
+              title={a.archived ? `${a.name} · 只读备份（长按 3 秒可关闭）` : `${a.name} · ${a.status}`}
             >
               {a.archived ? (
                 <span className="chip-backup-icon" aria-hidden="true">🔒</span>
