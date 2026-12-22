@@ -18,6 +18,7 @@ export function registerAuthGuard(app) {
         if (pathname === '/api/auth/login' ||
             pathname === '/api/public-config' ||
             pathname === '/api/version' ||
+            pathname === '/api/mobile/app.apk' ||
             /^\/api\/webhooks\/[^/]+\/[^/]+$/.test(pathname)) {
             return;
         }

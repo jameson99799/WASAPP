@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, createReadStream, statSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions, revokeSessionToken, revokeAllAdminSessions } from './auth.js';
@@ -3998,11 +3998,87 @@ export async function registerRoutes(app) {
     });
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
-    app.get('/api/version', async () => ({
-        version: '0.9.111',
-        apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
-        repoUrl: 'https://github.com/jameson99799/WASAPP',
-    }));
+    // APK update hosting: the phone downloads directly from this server instead
+    // of depending on GitHub. `scp`/git pull refreshes wa-crm-debug.apk in the
+    // repo root, or set APK_PATH to a custom location. Public by design (an APK
+    // is not a secret and Android's download manager cannot attach a Bearer token).
+    const apkHashCache = new Map();
+    function findApkFile() {
+        const candidates = [
+            process.env.APK_PATH ? path.resolve(process.env.APK_PATH) : '',
+            path.join(config.dataDir, 'wa-crm-debug.apk'),
+            path.resolve(process.cwd(), 'wa-crm-debug.apk'),
+            path.resolve(process.cwd(), '..', 'wa-crm-debug.apk'),
+        ].filter(Boolean);
+        for (const candidate of candidates) {
+            try {
+                if (existsSync(candidate) && statSync(candidate).size > 1024)
+                    return candidate;
+            }
+            catch {
+                /* try next */
+            }
+        }
+        return null;
+    }
+    function apkMetadata(file) {
+        const st = statSync(file);
+        const cached = apkHashCache.get(file);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size)
+            return { size: st.size, sha256: cached.sha256 };
+        const sha256 = createHash('sha256').update(readFileSync(file)).digest('hex').toUpperCase();
+        apkHashCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, sha256 });
+        return { size: st.size, sha256 };
+    }
+    app.get('/api/mobile/app.apk', async (_req, reply) => {
+        const file = findApkFile();
+        if (!file)
+            return reply.code(404).send({ error: '服务器上还没有手机安装包（请把 wa-crm-debug.apk 放到项目根目录）' });
+        let size = 0;
+        try {
+            size = statSync(file).size;
+        }
+        catch {
+            return reply.code(404).send({ error: '安装包不可读' });
+        }
+        reply.header('Content-Type', 'application/vnd.android.package-archive');
+        reply.header('Content-Length', String(size));
+        reply.header('Content-Disposition', 'attachment; filename="wa-crm-latest.apk"');
+        reply.header('Cache-Control', 'no-store');
+        return reply.send(createReadStream(file));
+    });
+    app.get('/api/version', async (req) => {
+        const file = findApkFile();
+        let apkSize;
+        let apkSha256;
+        if (file) {
+            try {
+                const info = apkMetadata(file);
+                apkSize = info.size;
+                apkSha256 = info.sha256;
+            }
+            catch {
+                /* metadata is best effort */
+            }
+        }
+        let base = publicWebhookBase();
+        if (!base) {
+            const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
+            const proto = forwardedProto || req.protocol || 'http';
+            const host = String(req.headers.host ?? '').trim();
+            if (host)
+                base = `${proto}://${host}`;
+        }
+        const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
+        return {
+            version: '0.9.112',
+            versionCode: 160,
+            apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
+            apkHosted: Boolean(file),
+            ...(apkSize ? { apkSize, apkSha256 } : {}),
+            repoUrl: 'https://github.com/jameson99799/WASAPP',
+        };
+    });
 }
 function aiSafeAccount(row) {
     if (!row)

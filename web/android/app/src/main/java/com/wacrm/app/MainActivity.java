@@ -12,6 +12,7 @@ public class MainActivity extends BridgeActivity {
         KeepAliveService.setWebAlive(true);
         registerPlugin(SaveMediaPlugin.class);
         registerPlugin(KeepAlivePlugin.class);
+        registerPlugin(AppUpdatePlugin.class);
         super.onCreate(savedInstanceState);
         capture(getIntent());
     }

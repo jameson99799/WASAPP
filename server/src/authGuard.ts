@@ -20,6 +20,7 @@ export function registerAuthGuard(app: FastifyInstance): void {
       pathname === '/api/auth/login' ||
       pathname === '/api/public-config' ||
       pathname === '/api/version' ||
+      pathname === '/api/mobile/app.apk' ||
       /^\/api\/webhooks\/[^/]+\/[^/]+$/.test(pathname)
     ) {
       return;

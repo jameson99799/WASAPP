@@ -4,12 +4,17 @@
 // node --test scripts/audit-fixes-regression.test.mjs
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import { existsSync, mkdtempSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const temp = path.join(process.env.LOCALAPPDATA || process.cwd(), 'Temp', 'opencode');
 mkdirSync(temp, { recursive: true });
 process.env.DATA_DIR = mkdtempSync(path.join(temp, 'wa-audit-fixes-'));
+const dummyApkPath = path.join(process.env.DATA_DIR, 'test-update.apk');
+const dummyApk = Buffer.concat([Buffer.from('PK\u0003\u0004apk-fixture'), Buffer.alloc(2048, 1)]);
+writeFileSync(dummyApkPath, dummyApk);
+const dummyApkSize = dummyApk.length;
+process.env.APK_PATH = dummyApkPath;
 process.env.SEED_DEMO = '0';
 process.env.ACCESS_KEY = 'audit-fixes-admin-key';
 process.env.TOKEN_SECRET = 'audit-fixes-token-secret-0123456789';
@@ -154,6 +159,21 @@ test('staff cannot import templates or create groups while template sync is off'
   const grp = await app.inject({ method: 'POST', url: '/api/templates/groups', headers: bobHeaders, payload: { name: 'g1' } });
   assert.equal(grp.statusCode, 403, grp.body);
   await app.inject({ method: 'PUT', url: '/api/settings', headers: admin, payload: { staffTemplatesSync: true } });
+});
+
+test('the server hosts the APK itself and /api/version advertises the local URL with checksum', async () => {
+  const download = await app.inject({ method: 'GET', url: '/api/mobile/app.apk' });
+  assert.equal(download.statusCode, 200, download.body);
+  assert.match(String(download.headers['content-type']), /android\.package-archive/);
+  assert.equal(download.rawPayload.length, dummyApkSize, 'streams the APK bytes publicly');
+  const info = await app.inject({ method: 'GET', url: '/api/version', headers: { host: 'crm.example.test' } });
+  assert.equal(info.statusCode, 200);
+  const body = info.json();
+  assert.equal(body.version, '0.9.112');
+  assert.equal(body.apkHosted, true);
+  assert.match(body.apkUrl, /^http:\/\/crm\.example\.test\/api\/mobile\/app\.apk$/);
+  assert.match(body.apkSha256, /^[0-9A-F]{64}$/);
+  assert.equal(body.apkSize, dummyApkSize);
 });
 
 test('archived accounts disappear from workspace conversations, contacts, search and overview', async () => {

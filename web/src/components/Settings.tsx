@@ -39,6 +39,18 @@ function isOnlineStatus(status: string): boolean {
   return ['connected', 'ready', 'authenticated', 'online', 'open'].includes(v);
 }
 
+/** True only when remote is a strictly newer dotted version than current. */
+function versionNewer(remote: string, current: string): boolean {
+  const a = String(remote ?? '').split('.').map((n) => Number(n) || 0);
+  const b = String(current ?? '').split('.').map((n) => Number(n) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
 function statusLabel(status: string): string {
   const v = (status || '').trim().toLowerCase();
   if (v === 'connecting') return '连接中';
@@ -845,7 +857,8 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   const [modelQuery, setModelQuery] = useState('');
   const [loadingModels, setLoadingModels] = useState(false);
   const [formModelQuery, setFormModelQuery] = useState('');
-  const [versionInfo, setVersionInfo] = useState<{ version: string; apkUrl: string } | null>(null);
+  const [versionInfo, setVersionInfo] = useState<{ version: string; versionCode?: number; apkUrl: string; apkHosted?: boolean; apkSize?: number; apkSha256?: string } | null>(null);
+  const [versionBusy, setVersionBusy] = useState(false);
   const [syncItems, setSyncItems] = useState<Conversation[]>([]);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [globalSync, setGlobalSync] = useState<any>(null);
@@ -1189,11 +1202,57 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     }
   }, [accounts]);
 
+  async function loadVersion() {
+    try {
+      const info = await get<{ version: string }>('/version');
+      setVersionInfo(info as any);
+    } catch {
+      /* keep previous info */
+    }
+  }
+
   useEffect(() => {
-    get<{ version: string; apkUrl: string }>('/version')
-      .then(setVersionInfo)
-      .catch(() => {});
+    void loadVersion();
   }, []);
+
+  /** In-app online update: native downloads from our own server and opens the installer. */
+  async function startUpdate() {
+    const url = versionInfo?.apkUrl;
+    if (!url) {
+      onToast('err', '暂无可用安装包，请先确认服务器上已有 APK');
+      return;
+    }
+    const base = getApiBase() || window.location.origin;
+    const absolute = /^https?:\/\//i.test(url) ? url : `${base.replace(/\/+$/, '')}${url.startsWith('/') ? '' : '/'}${url}`;
+    setVersionBusy(true);
+    try {
+      const { Capacitor } = await import('@capacitor/core');
+      if (Capacitor.isNativePlatform()) {
+        const plugin = (Capacitor as any).Plugins?.AppUpdate;
+        if (plugin?.downloadAndInstall) {
+          try {
+            await plugin.downloadAndInstall({ url: absolute });
+            onToast('ok', '已开始下载新版本，完成后会自动弹出安装');
+            return;
+          } catch (e: any) {
+            const msg = String(e?.message ?? e ?? '');
+            if (/NEED_INSTALL|未知应用|安装未知/i.test(msg)) {
+              onToast('err', '请在系统设置中允许「安装未知应用」，返回后再点一次更新');
+              return;
+            }
+            onToast('err', msg || '启动下载失败');
+            return;
+          }
+        }
+      }
+      // Desktop/mobile browser: open the APK URL (served by this server when hosted).
+      window.open(absolute, '_blank', 'noopener,noreferrer');
+    } catch {
+      window.open(absolute, '_blank', 'noopener,noreferrer');
+    } finally {
+      setVersionBusy(false);
+    }
+  }
 
   useEffect(() => {
     setAsrForm({ configId: settings.asrConfigId ?? '', model: settings.asrModel || 'whisper-1' });
@@ -2425,33 +2484,50 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                 <div className="card-title"><strong>手机版</strong></div>
                 <span className="badge-soft">v{APP_VERSION}</span>
               </div>
-              <div className="kv"><span>服务器版本</span><code>{versionInfo?.version ?? '…'}</code></div>
-              {versionInfo && versionInfo.version !== APP_VERSION && (
+              <div className="kv">
+                <span>服务器版本</span>
+                <code>
+                  {versionInfo ? `v${versionInfo.version}${versionInfo.versionCode ? ` (${versionInfo.versionCode})` : ''}` : '…'}
+                </code>
+              </div>
+              {versionInfo && versionNewer(versionInfo.version, APP_VERSION) && (
                 <div className="notice">
-                  服务器已更新到 v{versionInfo.version}。下载并安装即可覆盖升级，无需卸载；聊天数据都在服务器，不会丢失。
+                  发现新版本 v{versionInfo.version}{versionInfo.apkSize ? `（${(versionInfo.apkSize / 1024 / 1024).toFixed(1)} MB）` : ''}。{versionInfo.apkHosted ? '安装包直接保存在本服务器，点击即可在线下载安装，不再需要访问 GitHub。' : '点击即可下载安装。'}覆盖升级无需卸载；聊天数据都在服务器，不会丢失。
                 </div>
               )}
-              <a
+              {versionInfo && versionInfo.version === APP_VERSION && (
+                <p className="field-hint">已是最新版本。</p>
+              )}
+              {versionInfo && versionInfo.version !== APP_VERSION && !versionNewer(versionInfo.version, APP_VERSION) && (
+                <p className="field-hint">当前 App 版本比服务器新（可能是测试包），无需更新。</p>
+              )}
+              <button
                 className="btn btn-primary btn-block"
-                href={versionInfo?.apkUrl ?? 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk'}
-                target="_blank"
-                rel="noreferrer"
+                disabled={versionBusy || !versionInfo?.apkUrl}
+                onClick={() => void startUpdate()}
               >
-                下载最新手机版 APK
-              </a>
-              <input
-                className="input"
-                readOnly
-                value={versionInfo?.apkUrl ?? 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk'}
-              />
+                {versionBusy
+                  ? '准备下载…'
+                  : versionInfo && versionNewer(versionInfo.version, APP_VERSION)
+                    ? `在线更新到 v${versionInfo.version}`
+                    : '下载最新手机版 APK'}
+              </button>
+              <input className="input" readOnly value={versionInfo?.apkUrl ?? ''} />
               <button
                 className="btn btn-ghost btn-block"
-                onClick={() => copyText(versionInfo?.apkUrl ?? 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk')}
+                onClick={() => copyText(versionInfo?.apkUrl ?? '')}
+                disabled={!versionInfo?.apkUrl}
               >
                 复制下载链接
               </button>
+              <button className="btn btn-ghost btn-block" onClick={() => void loadVersion()}>
+                检查更新
+              </button>
               <p className="field-hint">
-                Android 安装时会提示「更新」，确认即可覆盖安装。PWA 用户重新打开页面即是最新版本。
+                安装来源：{versionInfo?.apkHosted ? '本服务器（/api/mobile/app.apk）' : '外部地址（服务器上未找到 APK 时回退）'}。
+                {versionInfo?.apkSha256 ? ` SHA-256：${versionInfo.apkSha256}` : ''}
+                <br />
+                首次在线更新时 Android 可能要求允许本应用「安装未知应用」，按提示开启后回来再点一次即可。安装时会提示「更新」，确认即可覆盖安装；PWA 用户重新打开页面即是最新版本。
               </p>
             </div>
             <p className="muted center">WA 客服台 v{APP_VERSION} · 自建部署</p>
