@@ -368,6 +368,10 @@ const server = createServer(async (req, res) => {
       }
     }
     else if (/^\/messages\/[^/]+\/receipts$/.test(endpoint) && req.method === 'GET') {
+      if (state.holdReceipts) {
+        state.holdReceipts.started.resolve();
+        await state.holdReceipts.release.promise;
+      }
       result = {
         messageId: endpoint.split('/')[2],
         status: 'delivered',
@@ -3203,6 +3207,22 @@ test('a numeric group subject is shown, not replaced by 群组', async (t) => {
   const page = await pageFor(t);
   const names = await page.$$eval('.conv .conv-name-text', (els) => els.map((el) => el.textContent || ''));
   assert.ok(names.some((name) => name.includes('222')), JSON.stringify(names));
+});
+
+test('the receipt sheet opens instantly while the gateway read is still running', async (t) => {
+  const page = await pageFor(t);
+  scenario.messages['chat-a'].push({ ...message('chat-a', 'Slow receipt', 'receipt-slow'), direction: 'out', status: 'delivered' });
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdReceipts = hold;
+  t.after(() => hold.release.resolve());
+  await openChat(page, 'A');
+  await page.hover('[data-mid="receipt-slow"]');
+  await page.click('[data-mid="receipt-slow"] .msg-act[title="更多操作"]');
+  await clickText(page, '.menu-list button', '送达 / 已读详情');
+  await hold.started.promise;
+  assert.match(await page.$eval('.sheet', (el) => el.textContent || ''), /正在向网关读取回执/);
+  hold.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.sheet')?.textContent?.includes('逐成员回执'));
 });
 
 test('an unbound staff member binds its own WhatsApp from the settings page', async (t) => {

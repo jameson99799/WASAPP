@@ -89,6 +89,12 @@ async function patchJson(account, path, body, timeoutMs = 30_000) {
 }
 /** Transient HTTP statuses OpenWA documents as retryable. */
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+/**
+ * Sessions whose engine answered 501 for the receipts endpoint (Baileys does:
+ * per-recipient receipts only arrive live via message.receipt). The answer is
+ * cached so every click does not pay another gateway round-trip.
+ */
+const receiptsUnsupportedUntil = new Map();
 // All sessions on a gateway share its read allowance (interval + 429 cooldown).
 // Two lanes keep that allowance identical for every read while removing one
 // failure mode: a long history sync queues hundreds of pages, and anything the
@@ -1026,10 +1032,14 @@ export const openWaProvider = {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             return null;
+        if (Date.now() < (receiptsUnsupportedUntil.get(sessionId) ?? 0))
+            return null;
         try {
             return await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}/receipts`, 20_000, 1, 'fast');
         }
-        catch {
+        catch (e) {
+            if (/501/.test(String(e?.message ?? e)))
+                receiptsUnsupportedUntil.set(sessionId, Date.now() + 10 * 60_000);
             return null;
         }
     },

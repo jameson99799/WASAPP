@@ -242,7 +242,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   const [memberSearchOpen, setMemberSearchOpen] = useState(false);
   const [groupAddOpen, setGroupAddOpen] = useState(false);
-  const [receiptView, setReceiptView] = useState<{ messageId: string; status: string; receipts: any; members: { participant: string; status: string; updatedAt: number }[] } | null>(null);
+  const [receiptView, setReceiptView] = useState<{ messageId: string; status: string; receipts: any; members: { participant: string; status: string; updatedAt: number }[]; loading: boolean } | null>(null);
   const [reactionsView, setReactionsView] = useState<any[] | null>(null);
   const [voteMsg, setVoteMsg] = useState<Message | null>(null);
   const [voteOptions, setVoteOptions] = useState('');
@@ -986,15 +986,24 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }
 
   async function loadReceipts(message: Message) {
+    // Open the sheet immediately: the gateway read can take a second or two
+    // (shared read pacing), and the old code showed nothing until it answered.
+    setReceiptView({ messageId: message.id, status: message.status, receipts: null, members: [], loading: true });
     try {
       const data = await get<{ status: string; receipts: any; members?: any[] }>(`/messages/${message.id}/receipts`);
-      setReceiptView({
-        messageId: message.id,
-        status: data.status,
-        receipts: data.receipts,
-        members: Array.isArray(data.members) ? data.members : [],
-      });
+      setReceiptView((view) =>
+        view && view.messageId === message.id
+          ? {
+              ...view,
+              status: data.status,
+              receipts: data.receipts,
+              members: Array.isArray(data.members) ? data.members : [],
+              loading: false,
+            }
+          : view,
+      );
     } catch (e: any) {
+      setReceiptView((view) => (view && view.messageId === message.id ? { ...view, loading: false } : view));
       onToast('err', e.message);
     }
   }
@@ -3864,7 +3873,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                       : '已发送'}
               </strong>
             </div>
-            {receiptRows.length ? (
+            {receiptView.loading ? (
+              <p className="muted">正在向网关读取回执…</p>
+            ) : receiptRows.length ? (
               <>
                 <h4 className="tpl-cat">逐成员回执</h4>
                 {receiptRows.map((r) => (
