@@ -426,6 +426,12 @@ const server = createServer(async (req, res) => {
     else if (/^\/conversations\/[^/]+\/detect-language$/.test(endpoint) && req.method === 'POST') {
       const id = endpoint.split('/')[2];
       (state.langDetectCalls ??= []).push({ id, force: Boolean(input?.force) });
+      if (state.holdLangDetect) {
+        const hold = state.holdLangDetect;
+        hold.started.resolve();
+        await hold.release.promise;
+        if (res.destroyed || res.writableEnded) return;
+      }
       const baseConv = fixtureConversations(state).find((c) => c.id === id);
       const language = state.detectedLanguage || null;
       result = { language, contact: baseConv ? { ...baseConv.contact, ...(language ? { language } : {}) } : null };
@@ -705,12 +711,40 @@ const server = createServer(async (req, res) => {
         result = { error: '消息不存在' };
       }
     }
+    else if (/^\/conversations\/[^/]+\/translate-messages$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      state.batchTranslateCalls = (state.batchTranslateCalls ?? 0) + 1;
+      if (state.holdBatchTranslate) {
+        const hold = state.holdBatchTranslate;
+        hold.started.resolve();
+        await hold.release.promise;
+      }
+      if (res.destroyed || res.writableEnded) return;
+      const rows = state.messages[id] ?? [];
+      result = { total: rows.length, translated: rows.length, failed: 0 };
+    }
     else if (endpoint.endsWith('/translate')) {
       const rawId = endpoint.split('/')[2];
       const id = rawId.startsWith('bk-') ? rawId.slice(3) : rawId;
       const m = Object.values(state.messages).flat().find((m) => m.id === id);
       state.translateRequests ??= [];
       state.translateRequests.push({ id: rawId, ...input });
+      if (m && input.stream && (state.messageStreamHold || state.streamMessageTranslation)) {
+        const key = ['audio', 'voice', 'ptt'].includes(m.type) ? 'transcriptTranslation' : 'translation';
+        m[key] = `New translation ${state.translateRequests.length}`;
+        const updated = { ...m, id: rawId, conversationId: rawId.startsWith('bk-') ? `bk-${m.conversationId}` : m.conversationId };
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+        res.write(`data: ${JSON.stringify({ partial: state.messageStreamPartial ?? '流式半成品' })}\n\n`);
+        const hold = state.messageStreamHold;
+        if (hold) {
+          hold.started.resolve();
+          await hold.release.promise;
+        }
+        if (res.destroyed || res.writableEnded) return;
+        res.write(`data: ${JSON.stringify({ done: true, message: updated })}\n\n`);
+        res.end();
+        return;
+      }
       if (m) {
         const key = ['audio', 'voice', 'ptt'].includes(m.type) ? 'transcriptTranslation' : 'translation';
         m[key] = `New translation ${state.translateRequests.length}`;
@@ -1021,6 +1055,53 @@ test('overlapping successful refreshes apply the newer snapshot while preserving
   assert.match(await page.$eval('.messages', (el) => el.textContent), /Live during both reads/);
 });
 
+test('a single message translation shows streamed partial text before the final row commits', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const hold = { started: deferred(), release: deferred() };
+  scenario.messageStreamHold = hold;
+  t.after(() => { hold.release.resolve(); scenario.messageStreamHold = null; });
+  await page.click('[data-mid="chat-a-message"] .msg-trans');
+  await hold.started.promise;
+  await page.waitForFunction(
+    () => document.querySelector('[data-mid="chat-a-message"] .bubble-trans')?.textContent.includes('流式半成品'),
+    { timeout: 2000 },
+  );
+  assert.equal(scenario.translateRequests.at(-1).stream, true);
+  assert.match(await page.$eval('[data-mid="chat-a-message"] .msg-trans', (el) => el.textContent), /…/);
+  assert.match(await page.$eval('[data-mid="chat-a-message"] .bubble-trans', (el) => el.textContent), /译文/);
+  hold.release.resolve();
+  await page.waitForFunction(
+    () => document.querySelector('[data-mid="chat-a-message"] .bubble-trans')?.textContent.includes('New translation 1'),
+    { timeout: 2000 },
+  );
+  await page.waitForFunction(() => !document.querySelector('[data-mid="chat-a-message"] .msg-trans')?.textContent.includes('…'));
+});
+
+test('翻译本会话 reveals each translated message before the batch response arrives', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdBatchTranslate = hold;
+  t.after(() => { hold.release.resolve(); scenario.holdBatchTranslate = null; });
+  await page.click('[title="翻译本会话"]');
+  await hold.started.promise;
+  const row = scenario.messages['chat-a'].find((m) => m.id === 'chat-a-message');
+  row.translation = '逐条到达的译文';
+  row.translatedLang = 'zh';
+  for (const socket of ws.clients) {
+    socket.send(JSON.stringify({ type: 'message.updated', conversationId: 'chat-a', message: { ...row } }));
+  }
+  await page.waitForFunction(
+    () => document.querySelector('[data-mid="chat-a-message"] .bubble-trans')?.textContent.includes('逐条到达的译文'),
+    { timeout: 2000 },
+  );
+  assert.doesNotMatch(await page.$eval('.toast', (el) => el.textContent), /翻译完成/);
+  hold.release.resolve();
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('翻译完成'), { timeout: 3000 });
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /1 条/);
+});
+
 test('text and voice retranslations request noCache and update the visible translated field', async (t) => {
   const page = await pageFor(t);
   scenario.messages['chat-a'].push({ ...message('chat-a', '[语音]', 'voice'), type: 'ptt', transcript: 'Confirm the order' });
@@ -1205,6 +1286,32 @@ test('choosing 跟随对方 detects the customer language and translates into it
   await page.click('.composer-input .btn-translate, .composer-input .icon-btn.accent');
   const request = await translation;
   assert.equal(JSON.parse(request.postData() || '{}').target, 'pt', 'the draft translates into the detected customer language');
+});
+test('draft 跟随对方 streams the default language while parallel detection restarts into a newly detected one with cache reuse', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['contact', 'en', 'zh', 'pt'] } });
+  scenario.detectedLanguage = null;
+  await openChat(page, 'A');
+  await page.select('.lang-select', 'contact');
+  await page.waitForFunction(() => document.querySelector('.lang-select')?.value === 'contact');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('未能识别'));
+  scenario.detectedLanguage = 'pt';
+  scenario.streamReplies = { en: 'English first draft', pt: 'Portuguese final draft' };
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdLangDetect = hold;
+  t.after(() => { hold.release.resolve(); scenario.holdLangDetect = null; });
+  await page.type('.composer-input textarea', 'Hello parallel detection');
+  await page.click('button[aria-label="翻译草稿"]');
+  await hold.started.promise;
+  // The first stream must not wait for the language check.
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('English first draft'), { timeout: 4000 });
+  assert.equal(scenario.translateStreamRequests.at(-1).target, 'en');
+  assert.deepEqual(scenario.langDetectCalls.at(-1), { id: 'chat-a', force: false });
+  hold.release.resolve();
+  scenario.holdLangDetect = null;
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Portuguese final draft'), { timeout: 4000 });
+  const last = scenario.translateStreamRequests.at(-1);
+  assert.equal(last.target, 'pt');
+  assert.equal(last.noCache, false, 'restarted translation into the detected language reuses its cache');
 });
 test('sending a message updates the conversation list preview immediately, without relying on WS echoes', async (t) => {
   const page = await pageFor(t);

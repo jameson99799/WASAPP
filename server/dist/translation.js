@@ -217,15 +217,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Global ceiling on in-flight AI requests.
  *
- * Batch transcription/translation (8 at a time per conversation) plus the
- * auto-translate of every inbound message could otherwise fire dozens of
- * parallel requests at the same provider and answer 429 in bursts. The queue is
- * shared by translation, streaming and speech-to-text so the limit is real.
+ * Batch transcription/translation plus the auto-translate of every inbound
+ * message used to be capped at 4 shared slots while the browser extension ran
+ * its translation queue at 10, so multi-message work took 2-3 waves. The
+ * default now matches the extension's concurrency; operators can still lower
+ * it with AI_CONCURRENCY for stricter providers. Interactive work keeps its
+ * priority and the overflow permit below, so a single click never queues
+ * behind a full background batch.
  */
-const configuredConcurrency = Number(process.env.AI_CONCURRENCY ?? 4);
+const configuredConcurrency = Number(process.env.AI_CONCURRENCY ?? 10);
 const AI_MAX_CONCURRENCY = Number.isFinite(configuredConcurrency) && configuredConcurrency > 0
     ? Math.max(1, Math.floor(configuredConcurrency))
-    : 4;
+    : 10;
 let aiActive = 0;
 const aiWaiting = [];
 // Interactive requests may use one permit above the ceiling while every in-flight

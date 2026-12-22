@@ -1322,3 +1322,42 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK 0.9.119 / code 167，minSdk 26 / targetSdk 34，证书 SHA-256 保持 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；大小 5,610,274 字节，SHA-256 `3E1C662DED352A5BD4868D8B6B98F1FF1E22C270C8190BDBF874C54003B3B222`；APK 内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`。
 - 未连接真实服务器/真机；同源放行与切换行为由本地隔离 fixture 验证，部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测流式翻译与切换语言。
 
+---
+
+## 十七、0.9.120 翻译速度对齐浏览器插件
+
+### 17.1 现象与根因
+
+- 反馈：同一模型、同一网络下，wa-crm 的翻译速度明显不如同目录的浏览器插件 `WhatsApp话术助手自己开发`（插件单条译文约 1–4 秒就开始显示，整会话翻译逐条冒出来）。
+- 对照确认：两边使用同一个中转 `http://43.159.129.164:7865/v1` 与同一个模型 `gemini-2.5-flash:free【POIXE】`、temperature 0.2；单请求耗时相近且波动大（约 1.4–6 秒），中转对 `stream:true` 也整包返回（ttfb≈total），请求体/提示词差异在噪声内，**不是模型或提示词导致变慢**。
+- 根因 1（主，并发上限）：服务端 `AI_CONCURRENCY` 默认 4，全局共享；插件 `TranslationQueue` 并发 10，手动点击 `highPriority` 插队。同中转并发实测：插件式 payload 10 并发 8 条约 4.5 秒，服务端旧上限 4 并发 8 条约 9.3 秒；批量翻译时所有手动点击/草稿还要在队列里等。
+- 根因 2（批量整批等待）：`translateConversationMessages` 旧实现 8 workers，整批结束才广播 `messages.translated`，前端 `translateAll` 等 POST 全部返回才刷新并展开译文；批量期间页面没有逐条进度。
+- 根因 3（单条非流式）：「译」只调非流式 JSON，要等整条 AI 返回并保存后才显示，没有流式占位。
+- 根因 4（草稿阻塞检测）：草稿选「跟随对方」且联系人语言为空或旧默认 `en` 时，`doTranslate` 先阻塞 `await detect-language` 再发流式翻译，多等一轮 AI；入站自动语言识别与自动翻译也在占用后台槽位。
+- 插件对照：语言判断是本地脚本启发式（`detectLanguage` 看字符/重音），不调 AI；最近 10 条自动翻译从最新开始后台并发；手动点击优先；SSE 增量显示。
+
+### 17.2 改造
+
+- 服务端 `translation.ts`：`AI_CONCURRENCY` 默认 4→10（fallback 也 10，`AI_CONCURRENCY` 环境变量仍可覆盖）；保留 `withAiSlot` 的 interactive 优先队列与单交互溢出槽语义，后台请求不超过上限、交互请求不排在满批后台之后；其余限流/超时/分块/缓存/竞态保护全部保留。
+- 服务端 `service.ts`：`translateConversationMessages` workers 8→10，每条消息保存成功立即 `broadcast({ type: 'message.updated', conversationId, message: messageDto(updated) })`，保留整批结束的 `messages.translated`；`translateMessage` 新增 `opts.onPartial`，传入时走 `streamTranslateText({ text, target, noCache }, onPartial)`，未传时行为与旧版一致。
+- 服务端 `routes.ts`：抽出 `streamOrigin`/`startEventStream`/`eventStreamSender`/`endEventStream`，供 `/api/translate/stream` 与 `POST /api/messages/:id/translate` 共用；`/api/messages/:id/translate` 默认仍返回 JSON，仅当 `body.stream === true` 或 `Accept` 含 `text/event-stream` 时写 SSE：`partial` 帧、`done: { done: true, message }`、错误帧 `{ error, code }`；Origin 校验与 403 在触碰 AI 之前，跨站不触达上游；归档账号 `preHandler` 仍放行该派生接口。
+- 前端 `Chat.tsx`：新增 `partialTranslations`（仅按消息 id 字符串传入 `MessageRow`，不污染消息缓存/不触发整列表重渲染）；`translateOne` 用 `fetch` 请求 `/messages/:id/translate` 带 `{ noCache, stream: true }` 与 `Accept: text/event-stream`，SSE 增量写 `partialTranslations`，完成用 `done.message`（缺则用 `done.text` 兜底）调 `onMessageUpdated` 并清 partial，失败清 partial 回滚旧译文并 toast，保持 `translating` 期间按钮显示 `…`；响应为 JSON 时直接当 `Message` 处理（兼容旧服务与现有 fixture）；`translateAll` 点击时立刻把当前消息 ids 乐观加入 `shownTranslations`，随服务端逐条 `message.updated` 逐条显示，结束后仍在 `onRefreshMessages` 后补加 ids 并 toast 汇总；`showVoiceTranslation` 与按钮的「重译」只在 `shownTranslations.has(id)` 且已有译文（`translation` / `transcriptTranslation`）时成立，强制 `noCache:true`。
+- 前端 `Chat.tsx` 草稿：`doTranslate` 去掉对 `detect-language` 的阻塞 `await`，语言检测与首轮流式翻译（用当前目标语言 `contact.language || 'en'`）并行发起；检测返回后仍校验会话、原文、请求序号、`draftLang === 'contact'`，若语言不同则更新联系人并 `doTranslate({ target: detected.language, restart: true, noCache: false })` 复用新语言缓存；选「跟随对方」下拉的 `force:true`、interactive 优先、陈旧响应校验规则不变。
+- 前端 `MessageList.tsx`：`Props`/`RowProps` 增加 `partial`；展示译文时优先 `shownTranslations.has(id)` 下的 partial；语音/文本「重译」标签与 force 参数按「已显示且已有译文」判断，避免批量乐观展开未译消息显示「重译」；只读备份仍只显示原文、点「译」后才显示，切换会话/重进清空。
+
+### 17.3 以后必须遵守的规则
+
+1. `AI_CONCURRENCY` 默认 10 与插件并发一致；不要把交互式手动翻译降回后台优先级，也不要为提速绕过 `withAiSlot`、去掉转写/翻译共享上限或让后台超过上限。
+2. 新增任何消息级流式接口都必须与 `/api/translate/stream` 共用同一套 Origin 校验（放行 `Host` / `X-Forwarded-Host` 首项同源，保留白名单与外站 403），校验在写响应头/发起 AI 请求之前；SSE 被 hijack 后的错误只能走 `data:` 错误帧并 `end`。
+3. `/api/messages/:id/translate` 默认 JSON 兼容不能破坏；只有显式 `stream:true` 或 `Accept: text/event-stream` 才走 SSE。
+4. 前端流式翻译的 partial 只能存在 Chat 本地状态，不能写进消息缓存或替换持久化译文；完成/失败/切会话必须清理 partial；失败不能清掉旧译文。
+5. 批量翻译不能只在整批结束时刷新：每条消息保存后立即广播 `message.updated`，前端乐观展开并逐条填充；结束仍刷新列表并提示汇总。
+6. 语言下拉「跟随对方」的乐观更新、清旧预览、abort 旧请求、PATCH 失败回滚、`force:true`、陈旧校验与检测到不同语言后 `noCache:false` 重译全部保持；并行检测不得绕过这些校验。
+7. 「重译」必须只在已显示且有已有译文时出现并强制绕缓存；批量乐观展开但尚无译文的消息仍显示「译」。
+
+### 17.4 验证
+
+- 服务端 301/301（新增消息 SSE 路由同源/代理 Origin 200、外站 403 不触达 AI、默认 JSON 兼容用例）、翻译 38/38（新增批量逐条 `message.updated`、`translateMessage onPartial` 流式增量与保存、默认并发 10 上限子进程用例）、浏览器回归 160/160（新增单条流式 partial 先显示与完成替换、翻译本会话在 POST 未返回时逐条 `message.updated` 已显示且 toast 未提前出现、草稿「跟随对方」并行检测不阻塞首轮流式且检测到不同语言后以 `noCache:false` 重译用例）、冒烟 ALL PASS。
+- APK 0.9.120 / code 168，minSdk 26 / targetSdk 34，证书 SHA-256 保持 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；大小 5,611,322 字节，SHA-256 `21C0787CD26BAA8ABD5F3B38522F012B9DA46A85D7D46C5671C7B07906FD41F2`；APK 内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`（另有 `cordova.js`/`cordova_plugins.js` 占位，共 20 个 public 文件）。
+- 未连接真实服务器/真机；并发/流式由本地隔离 fixture 与本地中转测速验证，部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测；若线上服务器环境变量曾显式设置 `AI_CONCURRENCY=4`，需改为 `10` 或删除该变量后重启 `wasapp-api`。
+

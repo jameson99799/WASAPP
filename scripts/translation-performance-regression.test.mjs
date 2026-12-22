@@ -2,9 +2,12 @@
 // All data is temporary and every AI request is intercepted in this process.
 import assert from 'node:assert/strict';
 import { test, after, afterEach } from 'node:test';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { register } from '../server/node_modules/tsx/dist/esm/api/index.mjs';
 
 const tempRoot = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Temp', 'opencode');
@@ -677,5 +680,99 @@ test('interactive language detection uses the overflow permit instead of waiting
   } finally {
     gates.forEach((gate) => gate.resolve());
     await Promise.all(held);
+  }
+});
+
+test('conversation translation broadcasts each finished message as soon as it lands', async () => {
+  const f = fixture(['Batch push 1', 'Batch push 2', 'Batch push 3']);
+  const events = [];
+  const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+  addClient(client);
+  let result;
+  try {
+    result = await service.translateConversationMessages(f.conv.id);
+  } finally {
+    client.readyState = 3;
+  }
+  assert.equal(result.translated, 3);
+  const updates = events.filter((event) => event.type === 'message.updated' && event.conversationId === f.conv.id);
+  assert.equal(updates.length, 3, 'one message.updated per finished message, not only one batch event');
+  assert.deepEqual(new Set(updates.map((event) => event.message.id)), new Set([`${f.id}-0`, `${f.id}-1`, `${f.id}-2`]));
+  assert.ok(updates.every((event) => Boolean(event.message.translation)));
+  assert.ok(events.some((event) => event.type === 'messages.translated' && event.translated === 3));
+});
+
+test('single message translation streams partials and returns the saved translated row', async () => {
+  const release = deferred();
+  const encoder = new TextEncoder();
+  respond = async () => new Response(new ReadableStream({
+    async start(controller) {
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '流式' } }] })}\n\n`));
+      await release.promise;
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '消息译文' } }] })}\n\n`));
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const f = fixture(['Stream message translation']);
+  const events = [];
+  const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+  addClient(client);
+  const partials = [];
+  const pending = service.translateMessage(f.messageId, { onPartial: (partial) => partials.push(partial) });
+  try {
+    await until(() => partials.length > 0);
+    assert.equal(partials[0], '流式');
+    assert.equal(
+      db.prepare('SELECT translation FROM messages WHERE id = ?').get(f.messageId).translation,
+      null,
+      'the row is not saved before the stream completes',
+    );
+    release.resolve();
+    const saved = await pending;
+    assert.equal(saved.translation, '流式消息译文');
+    assert.equal(partials.at(-1), '流式消息译文');
+  } finally {
+    release.resolve();
+    client.readyState = 3;
+  }
+  assert.ok(events.some((event) => event.type === 'message.updated' && event.message.id === f.messageId && event.message.translation === '流式消息译文'));
+});
+
+test('the default AI concurrency matches the browser extension limit of ten', async () => {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const tsxApi = pathToFileURL(path.resolve(scriptDir, '../server/node_modules/tsx/dist/esm/api/index.mjs')).href;
+  const translationSrc = pathToFileURL(path.resolve(scriptDir, '../server/src/translation.ts')).href;
+  const childData = mkdtempSync(path.join(tempRoot, 'wa-translation-default-'));
+  const env = { ...process.env, DATA_DIR: childData, SEED_DEMO: '0' };
+  delete env.AI_CONCURRENCY;
+  const script = `
+    import { register } from ${JSON.stringify(tsxApi)};
+    register();
+    const t = await import(${JSON.stringify(translationSrc)});
+    let started = 0;
+    const gates = [];
+    const hold = () => new Promise((resolve) => gates.push(resolve));
+    const flush = async () => { await new Promise((resolve) => setImmediate(resolve)); await new Promise((resolve) => setImmediate(resolve)); };
+    const jobs = Array.from({ length: 10 }, () => t.withAiSlot(async () => { started += 1; await hold(); }));
+    await flush();
+    const atTen = started;
+    const eleventh = t.withAiSlot(async () => { started += 1; });
+    await flush();
+    const whileFull = started;
+    for (const release of gates) release();
+    await Promise.all([...jobs, eleventh]);
+    console.log(JSON.stringify({ atTen, whileFull, after: started }));
+  `;
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
+      env,
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    const result = JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+    assert.deepEqual(result, { atTen: 10, whileFull: 10, after: 11 });
+  } finally {
+    rmSync(childData, { recursive: true, force: true });
   }
 });

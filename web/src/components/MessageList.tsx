@@ -168,6 +168,8 @@ interface Props {
   onSaveContact: (name: string, phone: string) => void;
   /** Translations are visible only for messages asked to translate this visit. */
   shownTranslations: Set<string>;
+  /** In-progress streaming translation text keyed by message id. */
+  partialTranslations?: Record<string, string>;
   /** "译" on a voice bubble reveals its transcript translation. */
   onVoiceTranslate: (message: Message) => void;
   /** First message that was unread when the chat was opened (WhatsApp divider). */
@@ -216,6 +218,8 @@ interface RowProps {
   onStartChat: Props['onStartChat'];
   onSaveContact: Props['onSaveContact'];
   shownTranslations: Set<string>;
+  /** Streaming translation text for this bubble while its request is running. */
+  partial?: string;
   onVoiceTranslate: Props['onVoiceTranslate'];
   onJumpToMessage: Props['onJumpToMessage'];
   readOnly: boolean;
@@ -252,6 +256,7 @@ const MessageRow = memo(function MessageRow({
   onStartChat,
   onSaveContact,
   shownTranslations,
+  partial,
   onVoiceTranslate,
   onJumpToMessage,
   readOnly,
@@ -292,6 +297,10 @@ const MessageRow = memo(function MessageRow({
   }
   const reactionChips = Array.from(reactionMap.entries()).map(([emoji, count]) => ({ emoji, count }));
   const hasReaction = reactionChips.length > 0;
+  const audioBubble = isAudioType(m.type);
+  const visiblePartial = shownTranslations.has(m.id) ? partial : undefined;
+  const hasTranslation = audioBubble ? Boolean(m.transcriptTranslation) : Boolean(m.translation);
+  const shownTranslation = visiblePartial ?? (audioBubble ? m.transcriptTranslation : m.translation);
 
   return (
     <>
@@ -350,9 +359,9 @@ const MessageRow = memo(function MessageRow({
               {m.transcript ? (
                 <>
                   <div className="voice-transcript">{m.transcript}</div>
-                  {shownTranslations.has(m.id) && m.transcriptTranslation && (
+                  {shownTranslations.has(m.id) && shownTranslation && (
                     <>
-                      {!readOnly && (
+                      {!readOnly && !visiblePartial && (
                         <button
                           className="trans-divider"
                           title="点击重新翻译（忽略缓存）"
@@ -362,7 +371,7 @@ const MessageRow = memo(function MessageRow({
                       )}
                       <div className="bubble-trans">
                         <span className="trans-tag">译文</span>
-                        <span>{m.transcriptTranslation}</span>
+                        <span>{shownTranslation}</span>
                       </div>
                     </>
                   )}
@@ -376,7 +385,7 @@ const MessageRow = memo(function MessageRow({
               )}
             </div>
           )}
-          {!readOnly && shownTranslations.has(m.id) && m.translation && m.direction === 'in' && !isAudioType(m.type) && (
+          {!readOnly && shownTranslations.has(m.id) && m.translation && m.direction === 'in' && !audioBubble && !visiblePartial && (
             <button
               className="trans-divider"
               title="点击重新翻译（忽略缓存）"
@@ -384,10 +393,10 @@ const MessageRow = memo(function MessageRow({
               onClick={() => onTranslate(m.id, true)}
             />
           )}
-          {shownTranslations.has(m.id) && m.translation && !isAudioType(m.type) && (
+          {shownTranslations.has(m.id) && shownTranslation && !audioBubble && (
             <div className="bubble-trans">
               <span className="trans-tag">{m.direction === 'out' ? '原文' : '译文'}</span>
-              <span><WhatsAppText text={m.translation} /></span>
+              <span><WhatsAppText text={shownTranslation} /></span>
             </div>
           )}
           {hasReaction && (
@@ -408,20 +417,20 @@ const MessageRow = memo(function MessageRow({
             {(!readOnly || !isAudioType(m.type) || Boolean(m.transcript)) && (isAudioType(m.type) ? (
               <button
                 className="msg-trans"
-                title={shownTranslations.has(m.id) ? '重新翻译语音（忽略缓存）' : '翻译语音'}
+                title={shownTranslations.has(m.id) && hasTranslation ? '重新翻译语音（忽略缓存）' : '翻译语音'}
                 disabled={translating || transcribing}
                 onClick={() => onVoiceTranslate(m)}
               >
-                {translating || transcribing ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
+                {translating || transcribing ? '…' : shownTranslations.has(m.id) && hasTranslation ? '重译' : '译'}
               </button>
             ) : (
               <button
                 className="msg-trans"
-                title={shownTranslations.has(m.id) ? '重新翻译（忽略缓存）' : '翻译这条消息'}
+                title={shownTranslations.has(m.id) && hasTranslation ? '重新翻译（忽略缓存）' : '翻译这条消息'}
                 disabled={translating}
-                onClick={() => onTranslate(m.id, shownTranslations.has(m.id))}
+                onClick={() => onTranslate(m.id, shownTranslations.has(m.id) && hasTranslation)}
               >
-                {translating ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
+                {translating ? '…' : shownTranslations.has(m.id) && hasTranslation ? '重译' : '译'}
               </button>
             ))}
             {m.starred && <span className="msg-star">★</span>}
@@ -480,6 +489,7 @@ function MessageListImpl({
   onStartChat,
   onSaveContact,
   shownTranslations,
+  partialTranslations,
   onVoiceTranslate,
   unreadAnchorId,
   highlightId,
@@ -535,6 +545,7 @@ function MessageListImpl({
             onStartChat={onStartChat}
             onSaveContact={onSaveContact}
             shownTranslations={shownTranslations}
+            partial={partialTranslations?.[m.id]}
             onVoiceTranslate={onVoiceTranslate}
             onJumpToMessage={onJumpToMessage}
             readOnly={readOnly}

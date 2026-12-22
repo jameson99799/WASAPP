@@ -236,3 +236,62 @@ test('translate stream allows the same-origin website Origin and rejects cross-s
   assert.equal(evil.json().error, 'origin not allowed');
   assert.equal(calls.length, 2, 'cross-site request must not reach the AI provider');
 });
+
+test('single message translation streams over SSE with the same Origin checks and keeps JSON by default', async (t) => {
+  const account = service.createAccount({ name: 'Message stream origin', provider: 'mock' });
+  const conv = service.ensureConversation(account.id, '15550004444@c.us', 'Message stream customer');
+  const addMessage = (id, text) => db.prepare(
+    'INSERT INTO messages (id,conversation_id,account_id,wa_message_id,direction,type,text,created_at) VALUES (?,?,?,?,?,?,?,?)',
+  ).run(id, conv.id, account.id, `wa-${id}`, 'in', 'text', text, Date.now());
+  addMessage('stream-msg-evil', 'Cross site message stream');
+  addMessage('stream-msg-same', 'Hello message stream');
+  addMessage('stream-msg-proxy', 'Behind proxy message stream');
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(String(url));
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '流式消息译文' } }] });
+  });
+  // A cross-site page must not be able to use the hijacked SSE writer.
+  const evil = await app.inject({
+    method: 'POST',
+    url: '/api/messages/stream-msg-evil/translate',
+    headers: { ...admin, host: 'wa.example.test', origin: 'https://evil.example', accept: 'text/event-stream' },
+    payload: { stream: true },
+  });
+  assert.equal(evil.statusCode, 403);
+  assert.equal(evil.json().error, 'origin not allowed');
+  assert.equal(calls.length, 0);
+  // Same-origin website requests stream partial/done/message frames.
+  const same = await app.inject({
+    method: 'POST',
+    url: '/api/messages/stream-msg-same/translate',
+    headers: { ...admin, host: 'wa.example.test', origin: 'https://wa.example.test', accept: 'text/event-stream' },
+    payload: { stream: true },
+  });
+  assert.equal(same.statusCode, 200, same.body);
+  assert.match(String(same.headers['content-type']), /text\/event-stream/);
+  assert.match(same.body, /"partial":"流式消息译文"/);
+  assert.match(same.body, /"done":true/);
+  assert.match(same.body, /"message":\{.*"id":"stream-msg-same".*"translation":"流式消息译文"/);
+  assert.equal(db.prepare('SELECT translation FROM messages WHERE id = ?').get('stream-msg-same').translation, '流式消息译文');
+  // Behind a reverse proxy, the forwarded host is accepted too.
+  const proxied = await app.inject({
+    method: 'POST',
+    url: '/api/messages/stream-msg-proxy/translate',
+    headers: { ...admin, host: '127.0.0.1:8787', 'x-forwarded-host': 'wa.example.test', origin: 'https://wa.example.test' },
+    payload: { stream: true },
+  });
+  assert.equal(proxied.statusCode, 200, proxied.body);
+  assert.match(proxied.body, /"done":true/);
+  // Callers that do not ask for a stream still receive the plain JSON message.
+  const plain = await app.inject({
+    method: 'POST',
+    url: '/api/messages/stream-msg-same/translate',
+    headers: { ...admin },
+    payload: {},
+  });
+  assert.equal(plain.statusCode, 200, plain.body);
+  assert.match(String(plain.headers['content-type']), /application\/json/);
+  assert.equal(plain.json().translation, '流式消息译文');
+  assert.equal(calls.length, 2, 'the plain reread is served from the translation cache');
+});

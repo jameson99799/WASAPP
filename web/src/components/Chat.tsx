@@ -81,6 +81,7 @@ const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|avi|3gp)$/i;
 const AUDIO_EXT = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|flac|webm)$/i;
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
 const MAX_PENDING_FILES = 30;
+const VOICE_TYPES = new Set(['audio', 'voice', 'ptt']);
 
 function attachmentKind(file: File): PendingAttachment['kind'] {
   const type = String(file.type || '').toLowerCase();
@@ -140,6 +141,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
    * translate during this visit — one message each, not the whole chat.
    */
   const [shownTranslations, setShownTranslations] = useState<Set<string>>(new Set());
+  // Streaming single-message translations fill the bubble as tokens arrive
+  // (like the browser extension) before the final message row is committed.
+  const [partialTranslations, setPartialTranslations] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<'translate' | 'send' | null>(null);
   const [action, setAction] = useState<'sync' | 'translateAll' | null>(null);
   const [translating, setTranslating] = useState<string[]>([]);
@@ -358,6 +362,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const activeConvIdRef = useRef(conversation.id);
   const textRef = useRef(text);
   textRef.current = text;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   // Latest conversation/target for async translation handlers: an optimistic
   // draft-language switch must make an older in-flight result stale at once.
   const conversationRef = useRef(conversation);
@@ -515,6 +521,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // Translations are visit-scoped: coming back to a chat must show the
     // originals again until the operator asks to translate a message.
     setShownTranslations(new Set());
+    setPartialTranslations({});
     // A viewer left open from the previous chat would otherwise keep showing
     // that chat's media on top of the new conversation.
     setMediaView(null);
@@ -1405,34 +1412,33 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const setPreviewSafe = (value: string) => {
       if (stillHere()) setPreview(value);
     };
-    // "跟随对方": confirm the contact's language before translating when the
-    // stored value may still be the legacy default 'en'.
+    // "跟随对方" with a legacy/default contact language: run the language
+    // check in parallel with the first translation instead of blocking the
+    // stream on an extra AI round trip. When it resolves to another language,
+    // restart into that language (noCache: false reuses a cached result).
     if (!opts.target && (conversationRef.current.draftLang || '') === 'contact' && !conversationRef.current.isGroup && (!conversationRef.current.contact.language || conversationRef.current.contact.language === 'en')) {
-      try {
-        const current = conversationRef.current;
-        const detected = await post<{ language?: string | null; contact?: any }>(
-          `/conversations/${current.id}/detect-language`,
-          {},
-        );
-        if (!stillHere()) {
-          if (seq === translateSeqRef.current) setBusy(null);
-          return;
-        }
-        if (detected?.contact) {
-          conversationRef.current = { ...current, contact: detected.contact };
-          await onConversationUpdated(conversationRef.current);
-        }
-        if (detected?.language) {
-          target = detected.language;
-          targetRef.current = target;
-        }
-      } catch {
-        /* keep the stored/default target */
-      }
-      if (!stillHere()) {
-        if (seq === translateSeqRef.current) setBusy(null);
-        return;
-      }
+      const current = conversationRef.current;
+      void post<{ language?: string | null; contact?: any }>(
+        `/conversations/${current.id}/detect-language`,
+        {},
+      )
+        .then(async (detected) => {
+          if (activeConvIdRef.current !== convId || translateSeqRef.current !== seq) return;
+          const live = conversationRef.current;
+          if (live.id !== convId || (live.draftLang || '') !== 'contact') return;
+          if (detected?.contact) {
+            const merged = { ...live, contact: { ...live.contact, ...detected.contact } };
+            conversationRef.current = merged;
+            await onConversationUpdated(merged).catch(() => {});
+          }
+          const nextTarget = detected?.language;
+          if (!nextTarget || nextTarget === targetRef.current) return;
+          if (activeConvIdRef.current !== convId || textRef.current !== sourceText) return;
+          if (translateSeqRef.current !== seq) return;
+          if ((conversationRef.current.draftLang || '') !== 'contact') return;
+          void doTranslate({ target: nextTarget, restart: true, noCache: false });
+        })
+        .catch(() => {});
     }
     const fallback = async () => {
       const result = await post<{ text: string }>('/translate', {
@@ -2649,6 +2655,14 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     if (action) return;
     setAction('translateAll');
     onToast('ok', '正在翻译本会话…');
+    // Reveal before the batch ends: the server broadcasts each finished
+    // message as message.updated (newest-first), so bubbles fill in while the
+    // remaining requests are still running instead of after the whole batch.
+    setShownTranslations((prev) => {
+      const next = new Set(prev);
+      for (const m of messages) next.add(m.id);
+      return next;
+    });
     try {
       const r = await post<{ total: number; translated: number; failed: number }>(
         `/conversations/${conversation.id}/translate-messages`,
@@ -2677,13 +2691,91 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     });
   }
 
+  function clearPartialTranslation(messageId: string) {
+    setPartialTranslations((prev) => {
+      if (!(messageId in prev)) return prev;
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  }
+
   async function translateOne(messageId: string, force = false) {
     if (translating.includes(messageId)) return;
-    const previous = messages.find((m) => m.id === messageId);
+    const previous = messagesRef.current.find((m) => m.id === messageId) ?? messages.find((m) => m.id === messageId);
     revealTranslation(messageId);
     setTranslating((prev) => [...prev, messageId]);
+    const convId = conversationRef.current.id;
+    const voice = Boolean(previous && VOICE_TYPES.has(previous.type));
+    let updated: Message | null = null;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 90_000);
     try {
-      const updated = await post<Message>(`/messages/${messageId}/translate`, { noCache: force });
+      // Stream the translation on the same endpoint: the server saves and
+      // broadcasts the final row, while SSE partials fill the bubble first.
+      // Older servers (or JSON-only proxies) simply answer with the message.
+      const res = await fetch(`${getApiBase()}/api/messages/${encodeURIComponent(messageId)}/translate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${getToken()}`,
+        },
+        body: JSON.stringify({ noCache: force, stream: true }),
+        signal: controller.signal,
+      });
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        throw new Error((payload as any)?.error ?? `翻译失败（${res.status}）`);
+      }
+      if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalText = '';
+        let finalMessage: Message | null = null;
+        let completed = false;
+        let streamError = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            try {
+              const payload = JSON.parse(trimmed.slice(5).trim());
+              if (typeof payload.partial === 'string' && activeConvIdRef.current === convId) {
+                const partial = String(payload.partial);
+                setPartialTranslations((prev) => (prev[messageId] === partial ? prev : { ...prev, [messageId]: partial }));
+              }
+              if (payload.done) {
+                completed = true;
+                if (typeof payload.text === 'string') finalText = payload.text;
+                if (payload.message && typeof payload.message === 'object') finalMessage = payload.message as Message;
+              }
+              if (payload.error) streamError = String(payload.error);
+            } catch {
+              /* ignore keepalive */
+            }
+          }
+        }
+        if (streamError) throw new Error(streamError);
+        if (!completed) throw new Error('译文未完成，请重试');
+        if (finalMessage) {
+          updated = finalMessage;
+        } else if (finalText && previous) {
+          updated = voice
+            ? { ...previous, transcriptTranslation: finalText }
+            : { ...previous, translation: finalText };
+        }
+      } else {
+        updated = (await res.json()) as Message;
+      }
+      if (!updated) throw new Error('翻译失败');
       onMessageUpdated(updated);
       if (force) {
         const oldText = previous?.transcript ? previous.transcriptTranslation : previous?.translation;
@@ -2691,8 +2783,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         onToast('ok', oldText === newText ? '已重新请求翻译，结果与上次相同' : '已重新翻译');
       }
     } catch (e: any) {
-      onToast('err', e.message);
+      onToast('err', e?.name === 'AbortError' ? '翻译超时，请重试' : (e?.message ?? '翻译失败'));
     } finally {
+      window.clearTimeout(timer);
+      clearPartialTranslation(messageId);
       setTranslating((prev) => prev.filter((id) => id !== messageId));
     }
   }
@@ -2715,7 +2809,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         setTranscribing((prev) => prev.filter((id) => id !== m.id));
       }
     }
-    await translateOne(m.id, shownTranslations.has(m.id));
+    await translateOne(m.id, shownTranslations.has(m.id) && Boolean(current.transcriptTranslation));
   }
 
   async function openContact() {
@@ -3085,6 +3179,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           onStartChat={handleStartChat}
           onSaveContact={handleSaveContact}
           shownTranslations={shownTranslations}
+          partialTranslations={partialTranslations}
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
           onJumpToMessage={handleJumpToMessage}

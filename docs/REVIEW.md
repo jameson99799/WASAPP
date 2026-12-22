@@ -318,7 +318,7 @@ OpenWA 要求 `name` 唯一且仅 `[a-zA-Z0-9-]`，重名返回 `409`。
 | WS 无鉴权前移：坏 token 先 `open` 再 `close` → 客户端重连风暴 | 鉴权移到 `preValidation`，直接 401 拒绝升级 |
 | WebSocket token 走 URL，进日志 | 一次性 ticket（60s、用后即焚），旧 `?token=` 兼容 |
 | 孤儿 contact 行让 `conversationDto` / `sendMessage` 500 | 加空值保护，返回 null / 明确错误 |
-| AI 无并发上限（8 路 × 多会话 → 429 风暴） | 全局信号量 4（`AI_CONCURRENCY` 可调），覆盖翻译/流式/转写 |
+| AI 无并发上限（8 路 × 多会话 → 429 风暴） | 全局信号量默认 10（`AI_CONCURRENCY` 可调，对齐浏览器插件并发），覆盖翻译/流式/转写 |
 | 媒体占位符 `[图片]` 被送去翻译 | `isTranslatable()` 过滤；批量翻译只取 `type='text'` |
 | `searchMessages` 用 `LIKE '%x%'` 全表扫 | 新增 FTS5 `trigram` 索引（中文片段可搜）+ LIKE 兜底，存量数据自动 `rebuild` |
 | `listMessages` 在 GET 里写库 | 修补写入改为 `setImmediate` 后台执行 |

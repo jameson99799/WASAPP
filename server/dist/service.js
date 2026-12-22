@@ -1,6 +1,6 @@
 import { getDb, hasFts, uid } from './db.js';
 import { providerFor } from './providers/index.js';
-import { detectLanguageByAi, detectLanguageByScript, normalizeLanguageCode, transcribeAudio, translateText } from './translation.js';
+import { detectLanguageByAi, detectLanguageByScript, normalizeLanguageCode, streamTranslateText, transcribeAudio, translateText } from './translation.js';
 import { broadcast, setConversationAccountResolver } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
@@ -7518,11 +7518,12 @@ export async function translateConversationMessages(conversationId, limit = 200)
     let translated = 0;
     let failed = 0;
     let firstError = null;
-    // Keep eight workers in newest-first order. Refill each free worker instead
-    // of waiting for the slowest member of every group of eight. The shared AI
-    // limiter still caps actual requests and gives drafts/single clicks priority.
+    // Keep ten workers in newest-first order (matching the browser extension's
+    // queue limit). Refill each free worker instead of waiting for the slowest
+    // member of a wave. The shared AI limiter still caps actual
+    // requests and gives drafts/single clicks priority.
     let next = 0;
-    await Promise.all(Array.from({ length: Math.min(8, rows.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(10, rows.length) }, async () => {
         while (next < rows.length) {
             const m = rows[next++];
             // The batch query is a snapshot. An edit can happen while an earlier
@@ -7542,8 +7543,15 @@ export async function translateConversationMessages(conversationId, limit = 200)
               AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = ?
                 AND COALESCE(NULLIF(c.target_lang, ''), ?) = ?)`)
                         .run(r.text, r.target, m.id, m.text, conversationId, getSetting('default_lang', 'zh'), target);
-                    if (saved.changes)
+                    if (saved.changes) {
                         translated += 1;
+                        // Push each finished message as it lands: "翻译本会话" translates
+                        // newest-first, and the open chat must not stay blank until every
+                        // remaining message (up to 200) has been processed.
+                        const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(m.id);
+                        if (updated)
+                            broadcast({ type: 'message.updated', conversationId, message: messageDto(updated) });
+                    }
                 }
             }
             catch (e) {
@@ -7561,7 +7569,9 @@ export async function translateConversationMessages(conversationId, limit = 200)
     broadcast({ type: 'messages.translated', conversationId, translated, failed });
     return { total: rows.length, translated, failed };
 }
-/** Translates one message on demand. */
+/** Translates one message on demand. With `onPartial`, consumes the upstream
+ * stream so the bubble can show the translation as it arrives (like the
+ * browser extension) instead of waiting for the whole reply. */
 export async function translateMessage(messageId, opts = {}) {
     const db = getDb();
     const m = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
@@ -7577,7 +7587,9 @@ export async function translateMessage(messageId, opts = {}) {
         throw new Error('这条消息没有可翻译的文字');
     const request = beginMessageTranslation(m.id, JSON.stringify([m.type, text, target]), opts);
     try {
-        const r = await translateText({ text, target, noCache: Boolean(opts.noCache) });
+        const r = opts.onPartial
+            ? await streamTranslateText({ text, target, noCache: Boolean(opts.noCache) }, opts.onPartial)
+            : await translateText({ text, target, noCache: Boolean(opts.noCache) });
         if (messageTranslationRequests.get(m.id) === request) {
             db.prepare(voice
                 ? 'UPDATE messages SET transcript_translation = ?, translated_lang = ? WHERE id = ? AND transcript = ? AND type = ?'

@@ -1599,13 +1599,85 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  // Browsers send Origin on same-origin POST requests too (https://<site>):
+  // only an allow-list made the production web app fail with 403 and lose
+  // SSE streaming, falling back to the slower non-streaming endpoint. Same host
+  // (including the first X-Forwarded-Host behind nginx), loopback and explicit
+  // CORS origins are allowed; cross-site origins are rejected.
+  const streamOrigin = (req: any): { origin: string; allowed: boolean } => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const extraCorsOrigins = String(process.env.CORS_ORIGINS ?? '').split(',').map((v) => v.trim()).filter(Boolean);
+    const requestHost = String(req.headers.host ?? '').trim().toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim().toLowerCase();
+    let originHost = '';
+    try {
+      originHost = origin ? new URL(origin).host.toLowerCase() : '';
+    } catch {
+      originHost = '';
+    }
+    const allowed =
+      !origin ||
+      extraCorsOrigins.includes(origin) ||
+      /^(capacitor|ionic):\/\/localhost$/i.test(origin) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+      (Boolean(originHost) && (originHost === requestHost || originHost === forwardedHost));
+    return { origin, allowed };
+  };
+  const startEventStream = (reply: any, origin: string) => {
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Content-Type-Options': 'nosniff',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
+      'Access-Control-Allow-Headers': 'content-type, authorization',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      Vary: 'Origin',
+    });
+  };
+  const eventStreamSender = (reply: any) => (payload: unknown) => {
+    try {
+      reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      /* client closed */
+    }
+  };
+  const endEventStream = (reply: any) => {
+    try {
+      reply.raw.end();
+    } catch {
+      /* client closed */
+    }
+  };
+
   app.post('/api/messages/:id/translate', async (req, reply) => {
     const accountId = messageAccountId(String((req.params as any).id));
     if (!scopedConversation(reply, accountId ? { account_id: accountId } : null, staffAccountId(req))) return reply;
+    const body = (req.body ?? {}) as any;
+    const wantsStream = Boolean(body.stream) || String(req.headers.accept ?? '').includes('text/event-stream');
+    if (!wantsStream) {
+      try {
+        return await translateMessage((req.params as any).id, { noCache: Boolean(body.noCache) });
+      } catch (e) {
+        return fail(reply, e);
+      }
+    }
+    const access = streamOrigin(req);
+    if (!access.allowed) return reply.code(403).send({ error: 'origin not allowed' });
+    startEventStream(reply, access.origin);
+    const send = eventStreamSender(reply);
     try {
-      return await translateMessage((req.params as any).id, { noCache: Boolean((req.body as any)?.noCache) });
-    } catch (e) {
-      return fail(reply, e);
+      const message = await translateMessage((req.params as any).id, {
+        noCache: Boolean(body.noCache),
+        onPartial: (partial) => send({ partial }),
+      });
+      send({ done: true, message });
+    } catch (e: any) {
+      send({ error: e?.message ?? '翻译失败', code: e?.code });
+    } finally {
+      endEventStream(reply);
     }
   });
 
@@ -1677,45 +1749,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!body.text?.trim() || !body.target) {
       return reply.code(400).send({ error: '缺少原文或目标语言' });
     }
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    // Same-origin browser requests carry Origin on POST too (https://<site>):
-    // only an allow-list made the production web app fail with 403 and lose
-    // SSE streaming, falling back to the slower non-streaming endpoint.
-    const extraCorsOrigins = String(process.env.CORS_ORIGINS ?? '').split(',').map((v) => v.trim()).filter(Boolean);
-    const requestHost = String(req.headers.host ?? '').trim().toLowerCase();
-    const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim().toLowerCase();
-    let originHost = '';
-    try {
-      originHost = origin ? new URL(origin).host.toLowerCase() : '';
-    } catch {
-      originHost = '';
-    }
-    const originAllowed =
-      !origin ||
-      extraCorsOrigins.includes(origin) ||
-      /^(capacitor|ionic):\/\/localhost$/i.test(origin) ||
-      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
-      (Boolean(originHost) && (originHost === requestHost || originHost === forwardedHost));
-    if (!originAllowed) return reply.code(403).send({ error: 'origin not allowed' });
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      'X-Content-Type-Options': 'nosniff',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
-      'Access-Control-Allow-Headers': 'content-type, authorization',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      Vary: 'Origin',
-    });
-    const send = (payload: unknown) => {
-      try {
-        reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
-      } catch {
-        /* client closed */
-      }
-    };
+    const access = streamOrigin(req);
+    if (!access.allowed) return reply.code(403).send({ error: 'origin not allowed' });
+    startEventStream(reply, access.origin);
+    const send = eventStreamSender(reply);
     try {
       const result = await streamTranslateText(
         {
@@ -1730,7 +1767,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     } catch (e: any) {
       send({ error: e?.message ?? '翻译失败', code: e?.code });
     } finally {
-      reply.raw.end();
+      endEventStream(reply);
     }
   });
 
@@ -4257,8 +4294,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
     return {
-      version: '0.9.119',
-      versionCode: 167,
+      version: '0.9.120',
+      versionCode: 168,
       apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
       apkHosted: Boolean(file),
       ...(apkSize ? { apkSize, apkSha256 } : {}),
