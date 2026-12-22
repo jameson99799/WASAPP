@@ -7,6 +7,9 @@ export interface AccountRow {
   config_json: string;
   status: string;
   created_at: number;
+  archived?: number;
+  archived_at?: number | null;
+  backup_meta?: string | null;
 }
 
 export interface ContactRow {

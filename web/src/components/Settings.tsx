@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { del, get, getApiBase, patch, post, put } from '../api';
-import { mediaTicketQuery } from '../mediaTicket';
-import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
+import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';
+import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
 import {
   Avatar, Field, IconBook, IconBot, IconContact, IconCopy, IconEdit, IconGlobe, IconLogout, IconPlus, IconQr,
-  IconRefresh, IconTerminal, IconTrash, IconZap, Sheet,
+  IconRefresh, IconTerminal, IconTrash, IconZap, Sheet, Switch,
 } from './ui';
 interface Props {
   accounts: Account[];
@@ -17,6 +17,8 @@ interface Props {
   role: 'admin' | 'staff';
   activeAccount: string;
   onAccountChange: (id: string) => void;
+  /** Opens an archived/manual backup as a read-only workspace account. */
+  onOpenBackup?: (id: string) => void;
   /** Staff self-binding: the app must pin its workspace to the new account. */
   onStaffBound?: (accountId: string) => void;
   onClose: () => void;
@@ -567,16 +569,69 @@ function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 
 type StaffRow = { id: string; label: string; loginKey: string; accountId: string | null; accountName: string; createdAt: number };
 
 
-interface ArchiveRow { id: string; name: string; provider: string; archivedAt: number | null; conversations: number; messages: number }
-interface ArchivedConversation { id: string; contact: { name?: string; waId?: string; avatar?: string | null }; isGroup?: boolean; lastMessage?: { text?: string; translation?: string | null } | null }
+type BackupOptionKey = 'text' | 'image' | 'video' | 'audio' | 'file';
+type BackupOptionsState = Record<BackupOptionKey, boolean>;
+interface ArchiveRow {
+  id: string;
+  name: string;
+  provider: string;
+  archivedAt: number | null;
+  backupAt?: number | null;
+  kind?: 'manual' | 'auto' | string;
+  sourceName?: string;
+  options?: Partial<BackupOptionsState>;
+  counts?: { conversations?: number; messages?: number; mediaFiles?: number; mediaBytes?: number; missingMedia?: number; skippedByOption?: number };
+  conversations: number;
+  messages: number;
+}
 
-function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', text: string) => void; onRefresh: () => Promise<void> }) {
+const BACKUP_OPTION_DEFS: { key: BackupOptionKey; label: string; desc: string }[] = [
+  { key: 'text', label: '聊天记录', desc: '文字消息、引用、位置、投票与联系人卡片' },
+  { key: 'image', label: '图片', desc: '照片、贴纸和已生成的缩略图' },
+  { key: 'video', label: '视频', desc: '视频原始文件' },
+  { key: 'audio', label: '语音', desc: '语音消息和音频文件' },
+  { key: 'file', label: '文件', desc: 'PDF、表格、压缩包等文档' },
+];
+const ALL_BACKUP_OPTIONS: BackupOptionsState = { text: true, image: true, video: true, audio: true, file: true };
+
+function backupTimeParts(ts: number | null | undefined): { date: string; time: string } {
+  if (!ts) return { date: '—', time: '—' };
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return {
+    date: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`,
+    time: `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`,
+  };
+}
+
+function formatBackupBytes(bytes: number | undefined): string {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function backupOptionsOf(row: ArchiveRow): BackupOptionsState {
+  return { ...ALL_BACKUP_OPTIONS, ...(row.options ?? {}) };
+}
+
+function BackupManager({
+  accounts, activeAccount, onOpenBackup, onToast, onRefresh,
+}: {
+  accounts: Account[];
+  activeAccount: string;
+  onOpenBackup?: (id: string) => void;
+  onToast: (kind: 'ok' | 'err', text: string) => void;
+  onRefresh: () => Promise<void>;
+}) {
   const [rows, setRows] = useState<ArchiveRow[]>([]);
-  const [openId, setOpenId] = useState('');
-  const [convs, setConvs] = useState<ArchivedConversation[]>([]);
-  const [openConv, setOpenConv] = useState('');
-  const [msgs, setMsgs] = useState<{ id: string; direction: string; text: string; translation: string | null; type: string }[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [busyId, setBusyId] = useState('');
+  const [createOpen, setCreateOpen] = useState(false);
+  const [sourceId, setSourceId] = useState('');
+  const [options, setOptions] = useState<BackupOptionsState>({ ...ALL_BACKUP_OPTIONS });
+  const [creating, setCreating] = useState(false);
 
   const load = async () => {
     try {
@@ -587,8 +642,70 @@ function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', t
   };
   useEffect(() => { void load(); }, []);
 
+  function openCreate() {
+    const preferred = accounts.find((a) => a.id === activeAccount) ?? accounts.find((a) => a.provider === 'openwa') ?? accounts[0];
+    setSourceId(preferred?.id ?? '');
+    setOptions({ ...ALL_BACKUP_OPTIONS });
+    setCreateOpen(true);
+  }
+
+  async function createBackup() {
+    if (!sourceId || creating) return;
+    if (!BACKUP_OPTION_DEFS.some((opt) => options[opt.key])) {
+      onToast('err', '请至少选择一项要备份的内容');
+      return;
+    }
+    setCreating(true);
+    try {
+      const row = await post<ArchiveRow>(`/accounts/${encodeURIComponent(sourceId)}/backup`, { options });
+      setCreateOpen(false);
+      const missing = Number(row?.counts?.missingMedia) || 0;
+      onToast('ok', `已创建备份「${row?.name ?? ''}」${missing > 0 ? `（${missing} 个媒体当时未缓存，未包含）` : ''}`);
+      await load();
+      await onRefresh();
+    } catch (e: any) {
+      onToast('err', e.message ?? '创建备份失败');
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function restore(row: ArchiveRow) {
+    const nextName = accounts.some((a) => a.name === (row.sourceName || row.name.replace(/备份$/, '')))
+      ? `${row.sourceName || row.name.replace(/备份$/, '')}（恢复）`
+      : (row.sourceName || row.name.replace(/备份$/, ''));
+    if (!window.confirm(`把备份「${row.name}」恢复为工作区账号「${nextName}」？\n\n恢复后它会以未连接状态加入账号列表，重新点「连接」扫码登录即可继续使用；这条备份会从备份列表移出。`)) return;
+    setBusyId(row.id);
+    try {
+      const res = await post<{ ok: boolean; account?: { name?: string } }>(`/accounts/${row.id}/restore`);
+      onToast('ok', `已恢复账号「${res?.account?.name ?? nextName}」，请到工作区点「连接」重新扫码登录`);
+      await load();
+      await onRefresh();
+    } catch (e: any) {
+      onToast('err', e.message ?? '恢复失败');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function purge(row: ArchiveRow) {
+    const missingHint = Number(row.counts?.missingMedia) > 0 ? `（其中 ${row.counts?.missingMedia} 个媒体当时未缓存）` : '';
+    if (!window.confirm(`删除备份「${row.name}」？\n\n将永久删除该备份的 ${row.conversations} 个会话、${row.messages} 条消息、已保存的图片/视频/语音/文件${missingHint}，无法恢复；原账号不受影响。`)) return;
+    setBusyId(row.id);
+    try {
+      await del(`/archive/${row.id}`);
+      onToast('ok', '备份已删除');
+      await load();
+      await onRefresh();
+    } catch (e: any) {
+      onToast('err', e.message ?? '删除备份失败');
+    } finally {
+      setBusyId('');
+    }
+  }
+
   async function downloadBackup() {
-    setBusy(true);
+    setExportBusy(true);
     try {
       const data = await get<any>('/export');
       const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
@@ -600,136 +717,160 @@ function BackupManager({ onToast, onRefresh }: { onToast: (kind: 'ok' | 'err', t
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
-      onToast('ok', '备份已开始下载');
+      onToast('ok', '完整 JSON 备份已开始下载');
     } catch (e: any) {
       onToast('err', e.message ?? '导出失败');
     } finally {
-      setBusy(false);
+      setExportBusy(false);
     }
   }
 
-  async function toggleConvs(id: string) {
-    if (openId === id) { setOpenId(''); setConvs([]); return; }
-    try {
-      setConvs(await get<ArchivedConversation[]>(`/archive/${id}/conversations`));
-      setOpenId(id);
-      setOpenConv('');
-      setMsgs([]);
-    } catch (e: any) {
-      onToast('err', e.message ?? '读取归档会话失败');
-    }
-  }
-
-  async function toggleMsgs(convId: string) {
-    if (openConv === convId) { setOpenConv(''); setMsgs([]); return; }
-    try {
-      setMsgs(await get(`/conversations/${convId}/messages?limit=100`));
-      setOpenConv(convId);
-    } catch (e: any) {
-      onToast('err', e.message ?? '读取聊天记录失败');
-    }
-  }
-
-  async function restore(row: ArchiveRow) {
-    setBusy(true);
-    try {
-      await post(`/accounts/${row.id}/restore`);
-      onToast('ok', '已恢复账号，去「连接」重新扫码登录即可继续使用');
-      await load();
-      await onRefresh();
-    } catch (e: any) {
-      onToast('err', e.message ?? '恢复失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function purge(row: ArchiveRow) {
-    if (!window.confirm(`彻底清除「${row.name}」的备份？将永久删除 ${row.conversations} 个会话、${row.messages} 条消息和已缓存的文件，无法恢复。`)) return;
-    setBusy(true);
-    try {
-      await del(`/archive/${row.id}`);
-      onToast('ok', '备份已彻底清除');
-      await load();
-    } catch (e: any) {
-      onToast('err', e.message ?? '清除失败');
-    } finally {
-      setBusy(false);
-    }
-  }
+  const enabledCount = BACKUP_OPTION_DEFS.filter((opt) => options[opt.key]).length;
 
   return (
     <>
       <div className="section-head">
-        <h4>已归档账号备份</h4>
+        <h4>账号备份</h4>
+        <button className="btn-mini btn-primary" disabled={accounts.length === 0} onClick={openCreate}>
+          <IconPlus size={14} /> 手动备份
+        </button>
       </div>
+      <div className="settings-card backup-intro-card">
+        <p className="field-hint">
+          手动备份会把所选账号的聊天记录和媒体复制一份保存在服务器本地。备份会以「账号名备份」出现在工作区账号栏的最右侧，
+          点开即可只读查看全部对话、图片、视频、语音和文件；也可以恢复为账号或随时删除。删除账号时也会自动留下一份归档备份。
+        </p>
+        {accounts.length === 0 && <p className="field-hint">还没有可备份的 WhatsApp 账号，请先在「账号」页添加并扫码登录。</p>}
+      </div>
+
+      {rows.length === 0 && (
+        <div className="settings-card">
+          <p className="field-hint">还没有备份。点右上角「手动备份」选择账号和要备份的内容即可创建第一份本地备份。</p>
+        </div>
+      )}
+
+      <div className="backup-list">
+        {rows.map((row) => {
+          const when = backupTimeParts(row.backupAt ?? row.archivedAt);
+          const opts = backupOptionsOf(row);
+          const counts = row.counts ?? {};
+          const isManual = row.kind !== 'auto';
+          const rowBusy = busyId === row.id;
+          return (
+            <div key={row.id} className="settings-card backup-card">
+              <div className="card-head">
+                <div className="card-title backup-title">
+                  <strong>{row.name}</strong>
+                  <span className={`badge-soft ${isManual ? 'ok' : ''}`}>{isManual ? '手动备份' : '删除账号时自动备份'}</span>
+                </div>
+                <div className="card-actions backup-actions">
+                  <button className="btn-mini btn-primary" disabled={!onOpenBackup} onClick={() => onOpenBackup?.(row.id)}>
+                    打开备份
+                  </button>
+                  <button className="btn-mini" disabled={rowBusy} onClick={() => void restore(row)}>
+                    恢复为账号
+                  </button>
+                  <button className="btn-mini danger" disabled={rowBusy} onClick={() => void purge(row)}>
+                    删除备份
+                  </button>
+                </div>
+              </div>
+              <div className="backup-meta">
+                <span>来源账号：<strong>{row.sourceName || row.name}</strong></span>
+                <span>备份日期：<strong>{when.date}</strong></span>
+                <span>备份时间：<strong>{when.time}</strong></span>
+              </div>
+              <div className="backup-counts">
+                <span className="badge-soft">{row.conversations} 个会话</span>
+                <span className="badge-soft">{row.messages} 条消息</span>
+                {isManual && (
+                  <span className="badge-soft">
+                    {Number(counts.mediaFiles) || 0} 个媒体文件 · {formatBackupBytes(counts.mediaBytes)}
+                  </span>
+                )}
+              </div>
+              <div className="backup-options" aria-label="本次备份内容">
+                {BACKUP_OPTION_DEFS.map((opt) => (
+                  <span key={opt.key} className={`backup-opt ${opts[opt.key] ? 'on' : 'off'}`}>
+                    {opts[opt.key] ? '✓ ' : '— '}{opt.label}
+                  </span>
+                ))}
+              </div>
+              {Number(counts.missingMedia) > 0 && (
+                <p className="field-hint backup-warning">
+                  有 {counts.missingMedia} 个媒体在备份时尚未缓存到服务器，未包含在这份备份中。
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
       <div className="settings-card">
         <div className="card-head">
-          <div className="card-title"><strong>完整数据备份（JSON）</strong></div>
+          <div className="card-title"><strong>导出完整数据（JSON）</strong></div>
           <div className="card-actions">
-            <button className="btn-mini" disabled={busy} onClick={() => void downloadBackup()}>
-              {busy ? '导出中…' : '下载备份文件'}
+            <button className="btn-mini" disabled={exportBusy} onClick={() => void downloadBackup()}>
+              {exportBusy ? '导出中…' : '下载 JSON'}
             </button>
           </div>
         </div>
         <p className="field-hint">
-          导出账号、联系人、会话、消息、话术、AI 配置与设置（文件里含访问密钥，请勿外传）。
-          这是手动存档；下方的「已归档账号」是删除账号时自动留下的可恢复备份。
+          导出账号、联系人、会话、消息、话术、AI 配置与设置（文件里含访问密钥，请勿外传）。此文件不含图片/视频等媒体字节，仅作为高级整库存档。
         </p>
       </div>
-      <p className="field-hint">
-        删除账号只是归档：全部聊天记录和已缓存文件都保留在这里，随时查看；员工删除的只是自己的访问入口，不影响这里的备份。
-        点「恢复」可以让账号回到工作区（重新扫码登录）。「清除备份」才是彻底删除。
-      </p>
-      {rows.length === 0 && (
-        <div className="settings-card">
-          <p className="field-hint">
-            这里目前没有归档账号。去「账号」页对某个 WhatsApp 点删除，它就会被归档到这里（会话、消息和已缓存文件都会保留），
-            之后可以在这里查看记录、恢复账号或彻底清除。
-          </p>
-        </div>
-      )}
-      {rows.map((row) => (
-        <div key={row.id} className="settings-card">
-          <div className="card-head">
-            <div className="card-title">
-              <strong>{row.name}</strong>
-              <span className="badge-soft">{row.conversations} 会话 · {row.messages} 条消息</span>
-            </div>
-            <div className="card-actions">
-              <button className="btn-mini" onClick={() => void toggleConvs(row.id)}>{openId === row.id ? '收起记录' : '查看记录'}</button>
-              <button className="btn-mini" disabled={busy} onClick={() => void restore(row)}>恢复账号</button>
-              <button className="btn-mini danger" disabled={busy} onClick={() => void purge(row)}>清除备份</button>
-            </div>
-          </div>
-          {openId === row.id && (
-            <div className="backup-conv-list">
-              {convs.length === 0 && <p className="muted">没有会话</p>}
-              {convs.map((c) => (
-                <div key={c.id} className="backup-conv">
-                  <button className="btn-mini" onClick={() => void toggleMsgs(c.id)}>{openConv === c.id ? '收起' : '聊天记录'}</button>
-                  <span className="backup-conv-name">{c.contact?.name || c.contact?.waId || c.id}{c.isGroup ? '（群）' : ''}</span>
-                  <span className="muted small">{(c.lastMessage?.translation || c.lastMessage?.text || '').slice(0, 40)}</span>
-                  {openConv === c.id && (
-                    <div className="backup-msgs">
-                      {msgs.map((m) => (
-                        <div key={m.id} className="backup-msg">
-                          <span className="badge-soft">{m.direction === 'out' ? '我' : '客户'}</span>
-                          <span>{m.type === 'revoked' ? '[已撤回]' : (m.translation || m.text || `[${m.type}]`)}</span>
-                          {m.type !== 'text' && m.type !== 'revoked' && (
-                            <a href={`${getApiBase()}/api/messages/${m.id}/media${mediaTicketQuery('?')}`} target="_blank" rel="noreferrer" className="muted small">查看文件</a>
-                          )}
-                        </div>
-                      ))}
-                      {msgs.length === 0 && <p className="muted">没有消息</p>}
-                    </div>
-                  )}
-                </div>
+
+      <Sheet open={createOpen} title="新建手动备份" onClose={() => { if (!creating) setCreateOpen(false); }}>
+        <div className="form backup-create-form">
+          <Field label="要备份的账号">
+            <select className="input" value={sourceId} onChange={(e) => setSourceId(e.target.value)} aria-label="要备份的账号">
+              {accounts.length === 0 && <option value="">没有可用账号</option>}
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>{a.name}</option>
               ))}
+            </select>
+          </Field>
+          <div className="backup-options-head">
+            <div>
+              <strong>本次要备份的内容</strong>
+              <p className="field-hint">默认全部开启；关闭的内容不会写入本次备份。</p>
             </div>
-          )}
+            <button
+              type="button"
+              className="btn-mini"
+              onClick={() => setOptions(enabledCount === BACKUP_OPTION_DEFS.length ? { text: false, image: false, video: false, audio: false, file: false } : { ...ALL_BACKUP_OPTIONS })}
+            >
+              {enabledCount === BACKUP_OPTION_DEFS.length ? '全部关闭' : '全部开启'}
+            </button>
+          </div>
+          <div className="backup-option-list">
+            {BACKUP_OPTION_DEFS.map((opt) => (
+              <div key={opt.key} className="backup-option-row">
+                <span className="backup-option-text">
+                  <strong>{opt.label}</strong>
+                  <small>{opt.desc}</small>
+                </span>
+                <Switch
+                  checked={options[opt.key]}
+                  onChange={(next) => setOptions((prev) => ({ ...prev, [opt.key]: next }))}
+                  ariaLabel={`备份${opt.label}`}
+                />
+              </div>
+            ))}
+          </div>
+          <p className="field-hint">
+            备份保存在服务器本地，不会上传到第三方。创建后在「设置 → 备份」点「打开备份」，或直接点工作区账号栏最右侧的「账号名备份」进入只读查看。
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary btn-block"
+            disabled={creating || !sourceId || enabledCount === 0}
+            onClick={() => void createBackup()}
+          >
+            {creating ? '正在备份…' : `开始备份（已选 ${enabledCount} 项）`}
+          </button>
         </div>
-      ))}
+      </Sheet>
     </>
   );
 }
@@ -846,9 +987,28 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   );
 }
 
-export function Settings({ accounts, aiConfigs, settings, templates, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings: serverSettings, templates, role, activeAccount, onAccountChange, onOpenBackup, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
   const [tab, setTab] = useState<'ai' | 'accounts' | 'templates' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
+  // Optimistic preference overrides: a switch flips on the tap frame, then the
+  // PUT runs in the background. A slow GET /settings must never make the UI
+  // look frozen for a second after every click.
+  const [prefOverrides, setPrefOverrides] = useState<Partial<SettingsInfo>>({});
+  const settings = useMemo<SettingsInfo>(() => ({ ...serverSettings, ...prefOverrides }), [serverSettings, prefOverrides]);
+  useEffect(() => {
+    setPrefOverrides((prev) => {
+      const keys = Object.keys(prev) as (keyof SettingsInfo)[];
+      const next: Partial<SettingsInfo> = { ...prev };
+      let changed = false;
+      for (const key of keys) {
+        if (Object.is(serverSettings[key], prev[key])) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [serverSettings]);
 
   // AI configs
   const [aiEditing, setAiEditing] = useState<AiConfig | 'new' | null>(null);
@@ -1202,29 +1362,33 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     }
   }, [accounts]);
 
-  async function loadVersion() {
+  async function fetchVersion(): Promise<{ version: string; versionCode?: number; apkUrl: string; apkHosted?: boolean; apkSize?: number; apkSha256?: string } | null> {
     try {
-      const info = await get<{ version: string }>('/version');
-      setVersionInfo(info as any);
+      const info = await get<{ version: string; versionCode?: number; apkUrl: string; apkHosted?: boolean; apkSize?: number; apkSha256?: string }>('/version');
+      setVersionInfo(info);
+      return info;
     } catch {
-      /* keep previous info */
+      return null;
     }
+  }
+
+  async function loadVersion() {
+    await fetchVersion();
   }
 
   useEffect(() => {
     void loadVersion();
   }, []);
 
-  /** In-app online update: native downloads from our own server and opens the installer. */
-  async function startUpdate() {
-    const url = versionInfo?.apkUrl;
+  /** Downloads + opens the installer only after a newer semantic version was confirmed. */
+  async function downloadVersion(info: { version: string; apkUrl: string }) {
+    const url = info.apkUrl;
     if (!url) {
-      onToast('err', '暂无可用安装包，请先确认服务器上已有 APK');
+      onToast('err', '服务器上还没有可用的手机安装包，请先确认已上传 APK');
       return;
     }
     const base = getApiBase() || window.location.origin;
     const absolute = /^https?:\/\//i.test(url) ? url : `${base.replace(/\/+$/, '')}${url.startsWith('/') ? '' : '/'}${url}`;
-    setVersionBusy(true);
     try {
       const { Capacitor } = await import('@capacitor/core');
       if (Capacitor.isNativePlatform()) {
@@ -1249,6 +1413,33 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
       window.open(absolute, '_blank', 'noopener,noreferrer');
     } catch {
       window.open(absolute, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  /**
+   * Update button: check the server version first. Already latest (or newer
+   * than the server) → only a toast, never a re-download. A strictly newer
+   * server version starts the download immediately.
+   */
+  async function checkAndUpdate() {
+    if (versionBusy) return;
+    setVersionBusy(true);
+    try {
+      const info = (await fetchVersion()) ?? versionInfo;
+      if (!info) {
+        onToast('err', '检查更新失败，请检查网络后重试');
+        return;
+      }
+      if (!versionNewer(info.version, APP_VERSION)) {
+        if (versionNewer(APP_VERSION, info.version)) {
+          onToast('ok', `当前 App v${APP_VERSION} 已比服务器版本 v${info.version} 新，无需更新`);
+        } else {
+          onToast('ok', `已是最新版本 v${APP_VERSION}，无需重新下载`);
+        }
+        return;
+      }
+      onToast('ok', `检测到新版本 v${info.version}，开始下载更新…`);
+      await downloadVersion(info);
     } finally {
       setVersionBusy(false);
     }
@@ -1774,18 +1965,12 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     }
   }
 
-  async function syncHistory(acc: Account) {    if (!window.confirm('从 OpenWA 同步最近聊天和历史消息？数据多时可能需要几十秒。')) return;
-    onToast('ok', '正在同步历史…');
+  async function syncHistory(acc: Account) {
+    if (!window.confirm(`在后台同步「${acc.name}」的聊天列表、历史消息和已完成会话的增量消息？\n\n同步会遵守 OpenWA 限流，数据多时需要一些时间；进度可在「设置 → 同步」查看。`)) return;
     try {
-      const r = await post<{ conversations: number; messages: number; failed?: number }>(`/accounts/${acc.id}/sync-history`, {
-        chatLimit: settings.chatSyncLimit || 500,
-        messagesPerChat: 30,
-      });
-      await onRefresh();
-      onToast(
-        r.failed ? 'err' : 'ok',
-        `同步完成：${r.conversations} 个会话 / ${r.messages} 条消息${r.failed ? `，${r.failed} 个会话被限流跳过` : ''}`,
-      );
+      const job = await post<any>('/sync-all', { accountId: acc.id });
+      setGlobalSync(job ?? { running: true, accountId: acc.id, accountName: acc.name, total: 0, completed: 0, failed: 0, messages: 0 });
+      onToast('ok', `已开始后台同步「${acc.name}」，可在「设置 → 同步」查看进度`);
     } catch (e: any) {
       onToast('err', e.message);
     }
@@ -1836,13 +2021,27 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     }
   }
 
+  const prefsSaveChain = useRef<Promise<void>>(Promise.resolve());
   async function updatePrefs(patchBody: Partial<SettingsInfo>) {
-    try {
-      await put('/settings', patchBody);
-      await onRefresh();
-    } catch (e: any) {
-      onToast('err', e.message);
-    }
+    setPrefOverrides((prev) => ({ ...prev, ...patchBody }));
+    const entries = Object.entries(patchBody) as [keyof SettingsInfo, any][];
+    const task = prefsSaveChain.current.then(async () => {
+      try {
+        await put('/settings', patchBody);
+        await onRefresh();
+      } catch (e: any) {
+        setPrefOverrides((prev) => {
+          const next: Partial<SettingsInfo> = { ...prev };
+          for (const [key, value] of entries) {
+            if (Object.is(next[key], value)) delete next[key];
+          }
+          return next;
+        });
+        onToast('err', e.message);
+      }
+    });
+    prefsSaveChain.current = task.catch(() => {});
+    await task.catch(() => {});
   }
 
   const providerLabel = useMemo(
@@ -2175,9 +2374,14 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
               {syncJobHere && (
                 <p className="field-hint">正在同步：{globalSync.currentName ?? '准备中…'}</p>
               )}
+              {!globalSync?.running && Number(globalSync?.failed) > 0 && (
+                <p className="form-error">
+                  上次同步有 {globalSync.failed} 个会话失败{globalSync.lastError ? `：${String(globalSync.lastError).slice(0, 120)}` : ''}
+                </p>
+              )}
               <div className="sync-actions">
                 <button className="btn-mini" disabled={Boolean(globalSync?.running) || !syncAccountId} onClick={startGlobalSync}>
-                  同步未完成
+                  同步全部会话
                 </button>
                 <button className="btn-mini" disabled={Boolean(globalSync?.running) || !syncAccountId} onClick={resetAndResync}>
                   重置并重同步
@@ -2197,7 +2401,7 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                   onChange={(e) => updatePrefs({ chatSyncLimit: Number(e.target.value) || 500 })}
                 />
               </div>
-              <p className="field-hint">同步、重置和合并只作用于上面选中的账号。WhatsApp 有几百个对话时把数量调到 1000，然后点「重置并重同步」。已完成的会话会自动跳过；新会话收到消息后自动同步。</p>
+              <p className="field-hint">同步、重置和合并只作用于上面选中的账号。WhatsApp 有几百个对话时把数量调到 1000，然后点「重置并重同步」。未完成的会话会分页拉取全部历史；已完成的会话只拉取最新一页增量消息并刷新头像资料，不再重复遍历全部历史。失败数量会在这里显示。</p>
             </div>
 
             <div className="section-head">
@@ -2261,15 +2465,11 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                 </select>
               </div>
               <div className="kv"><span>收到消息自动翻译</span>
-                <button
-                  className={`switch ${settings.autoTranslateInbound ? 'on' : ''}`}
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.autoTranslateInbound}
-                  onClick={() => updatePrefs({ autoTranslateInbound: !settings.autoTranslateInbound })}
-                >
-                  <span />
-                </button>
+                <Switch
+                  checked={settings.autoTranslateInbound}
+                  onChange={(next) => void updatePrefs({ autoTranslateInbound: next })}
+                  ariaLabel="收到消息自动翻译"
+                />
               </div>
               <div className="kv"><span>翻译快捷键</span>
                 <select
@@ -2398,37 +2598,25 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                 <div className="card-title"><strong>媒体自动显示</strong></div>
               </div>
               <div className="kv"><span>自动显示图片</span>
-                <button
-                  className={`switch ${settings.autoLoadImages ? 'on' : ''}`}
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.autoLoadImages}
-                  onClick={() => updatePrefs({ autoLoadImages: !settings.autoLoadImages })}
-                >
-                  <span />
-                </button>
+                <Switch
+                  checked={settings.autoLoadImages}
+                  onChange={(next) => void updatePrefs({ autoLoadImages: next })}
+                  ariaLabel="自动显示图片"
+                />
               </div>
               <div className="kv"><span>自动显示视频</span>
-                <button
-                  className={`switch ${settings.autoLoadVideos ? 'on' : ''}`}
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.autoLoadVideos}
-                  onClick={() => updatePrefs({ autoLoadVideos: !settings.autoLoadVideos })}
-                >
-                  <span />
-                </button>
+                <Switch
+                  checked={settings.autoLoadVideos}
+                  onChange={(next) => void updatePrefs({ autoLoadVideos: next })}
+                  ariaLabel="自动显示视频"
+                />
               </div>
               <div className="kv"><span>自动加载语音</span>
-                <button
-                  className={`switch ${settings.autoLoadAudio ? 'on' : ''}`}
-                  type="button"
-                  role="switch"
-                  aria-checked={settings.autoLoadAudio}
-                  onClick={() => updatePrefs({ autoLoadAudio: !settings.autoLoadAudio })}
-                >
-                  <span />
-                </button>
+                <Switch
+                  checked={settings.autoLoadAudio}
+                  onChange={(next) => void updatePrefs({ autoLoadAudio: next })}
+                  ariaLabel="自动加载语音"
+                />
               </div>
               <p className="field-hint">
                 打开后聊天里直接显示图片/视频/语音播放器，和 WhatsApp 一样，不用每次点击。
@@ -2492,37 +2680,42 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
               </div>
               {versionInfo && versionNewer(versionInfo.version, APP_VERSION) && (
                 <div className="notice">
-                  发现新版本 v{versionInfo.version}{versionInfo.apkSize ? `（${(versionInfo.apkSize / 1024 / 1024).toFixed(1)} MB）` : ''}。{versionInfo.apkHosted ? '安装包直接保存在本服务器，点击即可在线下载安装，不再需要访问 GitHub。' : '点击即可下载安装。'}覆盖升级无需卸载；聊天数据都在服务器，不会丢失。
+                  发现新版本 v{versionInfo.version}{versionInfo.apkSize ? `（${(versionInfo.apkSize / 1024 / 1024).toFixed(1)} MB）` : ''}。点击下方按钮会先确认版本，然后直接开始下载安装；{versionInfo.apkHosted ? '安装包保存在本服务器，不再依赖 GitHub。' : '安装包来自服务器配置的下载地址。'}覆盖升级无需卸载，聊天数据都在服务器，不会丢失。
                 </div>
               )}
               {versionInfo && versionInfo.version === APP_VERSION && (
-                <p className="field-hint">已是最新版本。</p>
+                <p className="field-hint">已是最新版本 v{APP_VERSION}，无需重新下载。</p>
               )}
               {versionInfo && versionInfo.version !== APP_VERSION && !versionNewer(versionInfo.version, APP_VERSION) && (
                 <p className="field-hint">当前 App 版本比服务器新（可能是测试包），无需更新。</p>
               )}
               <button
                 className="btn btn-primary btn-block"
-                disabled={versionBusy || !versionInfo?.apkUrl}
-                onClick={() => void startUpdate()}
+                disabled={versionBusy}
+                onClick={() => void checkAndUpdate()}
               >
                 {versionBusy
-                  ? '准备下载…'
+                  ? '正在检查版本…'
                   : versionInfo && versionNewer(versionInfo.version, APP_VERSION)
-                    ? `在线更新到 v${versionInfo.version}`
-                    : '下载最新手机版 APK'}
+                    ? `立即更新到 v${versionInfo.version}`
+                    : '检查更新'}
               </button>
-              <input className="input" readOnly value={versionInfo?.apkUrl ?? ''} />
-              <button
-                className="btn btn-ghost btn-block"
-                onClick={() => copyText(versionInfo?.apkUrl ?? '')}
-                disabled={!versionInfo?.apkUrl}
-              >
-                复制下载链接
-              </button>
-              <button className="btn btn-ghost btn-block" onClick={() => void loadVersion()}>
-                检查更新
-              </button>
+              <p className="field-hint">
+                点击「检查更新」会先向服务器确认版本：已是最新版本时不会重新下载；检测到更高版本时才自动开始下载。最新版用户不需要再点下载。
+              </p>
+              <div className="version-url-row">
+                <input className="input" readOnly value={versionInfo?.apkUrl ?? ''} aria-label="APK 下载地址" />
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="复制下载链接"
+                  aria-label="复制下载链接"
+                  onClick={() => copyText(versionInfo?.apkUrl ?? '')}
+                  disabled={!versionInfo?.apkUrl}
+                >
+                  <IconCopy size={16} />
+                </button>
+              </div>
               <p className="field-hint">
                 安装来源：{versionInfo?.apkHosted ? '本服务器（/api/mobile/app.apk）' : '外部地址（服务器上未找到 APK 时回退）'}。
                 {versionInfo?.apkSha256 ? ` SHA-256：${versionInfo.apkSha256}` : ''}
@@ -2546,7 +2739,15 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
           />
         )}
 
-        {tab === 'backup' && <BackupManager onToast={onToast} onRefresh={onRefresh} />}
+        {tab === 'backup' && (
+          <BackupManager
+            accounts={accounts}
+            activeAccount={activeAccount}
+            onOpenBackup={onOpenBackup}
+            onToast={onToast}
+            onRefresh={onRefresh}
+          />
+        )}
       </div>
 
       {/* AI 配置表单 */}
@@ -2599,10 +2800,14 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
           <Field label="温度">
             <input className="input" type="number" step="0.1" min="0" max="2" value={aiForm.temperature} onChange={(e) => setAiForm({ ...aiForm, temperature: Number(e.target.value) })} />
           </Field>
-          <label className="check">
-            <input type="checkbox" checked={aiForm.isDefault} onChange={(e) => setAiForm({ ...aiForm, isDefault: e.target.checked })} />
-            设为默认翻译引擎
-          </label>
+          <div className="switch-row">
+            <span>设为默认翻译引擎</span>
+            <Switch
+              checked={aiForm.isDefault}
+              onChange={(next) => setAiForm({ ...aiForm, isDefault: next })}
+              ariaLabel="设为默认翻译引擎"
+            />
+          </div>
           <button className="btn btn-primary btn-block" onClick={saveAi}>保存</button>
         </div>
       </Sheet>
@@ -2837,22 +3042,22 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                 <div className="diag-title">网关会话配置</div>
                 {diag.sessionConfig ? (
                   <>
-                    <label className="check">
-                      <input
-                        type="checkbox"
+                    <div className="switch-row">
+                      <span>自动拒接来电</span>
+                      <Switch
                         checked={diagConfig.autoRejectCalls}
-                        onChange={(e) => setDiagConfig({ ...diagConfig, autoRejectCalls: e.target.checked })}
+                        onChange={(next) => setDiagConfig({ ...diagConfig, autoRejectCalls: next })}
+                        ariaLabel="自动拒接来电"
                       />
-                      自动拒接来电
-                    </label>
-                    <label className="check">
-                      <input
-                        type="checkbox"
+                    </div>
+                    <div className="switch-row">
+                      <span>生成链接预览</span>
+                      <Switch
                         checked={diagConfig.linkPreview}
-                        onChange={(e) => setDiagConfig({ ...diagConfig, linkPreview: e.target.checked })}
+                        onChange={(next) => setDiagConfig({ ...diagConfig, linkPreview: next })}
+                        ariaLabel="生成链接预览"
                       />
-                      生成链接预览
-                    </label>
+                    </div>
                     <Field label="最大重连次数" hint="0–100；留空表示保持网关当前值。">
                       <input
                         className="input"

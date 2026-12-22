@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, createReadStream, s
 import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions, revokeSessionToken, revokeAllAdminSessions } from './auth.js';
-import { accountDiagnostics, updateAccountSessionConfig, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, listAuditLog, recordAudit, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, upsertMessageReceipt, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { accountDiagnostics, updateAccountSessionConfig, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, createManualBackup, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, listAuditLog, recordAudit, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, upsertMessageReceipt, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
@@ -16,6 +16,8 @@ const ERROR_STATUS = {
     AI_CONFIG_INCOMPLETE: 409,
     NOT_FOUND: 404,
     EMPTY_TEXT: 400,
+    BAD_REQUEST: 400,
+    ACCOUNT_ARCHIVED: 403,
     GATEWAY_RATE_LIMITED: 429,
     GATEWAY_UNSUPPORTED: 501,
 };
@@ -75,6 +77,78 @@ function aiDto(row) {
     };
 }
 export async function registerRoutes(app) {
+    // Archived accounts double as read-only backups (manual snapshots and
+    // deleted-account archives). Block every mutation that targets one; reads
+    // stay available to the admin, and explicit backup management endpoints
+    // (restore, backup creation, archive purge) keep working.
+    app.addHook('preHandler', async (req, reply) => {
+        const method = String(req.method || '').toUpperCase();
+        if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS')
+            return;
+        const path = String(req.raw?.url ?? '').split('?')[0];
+        if (!path.startsWith('/api/'))
+            return;
+        try {
+            if (isStaff(req))
+                return;
+        }
+        catch {
+            /* auth guard handles unauthenticated requests */
+        }
+        const db = getDb();
+        const isArchived = (id) => {
+            const value = String(id ?? '').trim();
+            if (!value)
+                return false;
+            try {
+                const row = db.prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(value);
+                return Number(row?.a) === 1;
+            }
+            catch {
+                return false;
+            }
+        };
+        const denyArchived = () => reply.code(403).send({ error: '备份为只读，不能修改其中的内容', code: 'ACCOUNT_ARCHIVED' });
+        const accountMatch = /^\/api\/accounts\/([^/]+)(?:\/(.*))?$/.exec(path);
+        if (accountMatch) {
+            const id = decodeURIComponent(accountMatch[1]);
+            const rest = accountMatch[2] ?? '';
+            if (method === 'POST' && rest === 'restore')
+                return;
+            if (isArchived(id))
+                return denyArchived();
+            return;
+        }
+        const convMatch = /^\/api\/conversations\/([^/]+)(?:\/|$)/.exec(path);
+        if (convMatch) {
+            const id = decodeURIComponent(convMatch[1]);
+            const row = db.prepare('SELECT account_id FROM conversations WHERE id = ?').get(id);
+            if (row?.account_id && isArchived(row.account_id))
+                return denyArchived();
+            return;
+        }
+        const msgMatch = /^\/api\/messages\/([^/]+)(?:\/|$)/.exec(path);
+        if (msgMatch && msgMatch[1] !== 'bulk') {
+            const id = decodeURIComponent(msgMatch[1]);
+            const row = db.prepare('SELECT account_id FROM messages WHERE id = ?').get(id);
+            if (row?.account_id && isArchived(row.account_id))
+                return denyArchived();
+            return;
+        }
+        const contactMatch = /^\/api\/contacts\/([^/]+)$/.exec(path);
+        if (contactMatch && contactMatch[1] !== 'sync') {
+            const id = decodeURIComponent(contactMatch[1]);
+            const row = db.prepare('SELECT account_id FROM contacts WHERE id = ?').get(id);
+            if (row?.account_id && isArchived(row.account_id))
+                return denyArchived();
+            return;
+        }
+        // Anything else that names an archived account in the body or query.
+        const bodyAccount = req.body?.accountId;
+        const queryAccount = req.query?.accountId;
+        if (isArchived(bodyAccount) || isArchived(queryAccount))
+            return denyArchived();
+    });
     // ---------- auth ----------
     // Brute-force guard for the access key: 5 failures per IP → 15-minute lockout.
     const loginFails = new Map();
@@ -600,9 +674,33 @@ export async function registerRoutes(app) {
         if (isStaff(req))
             return denyStaff(reply);
         try {
-            restoreAccount(String(req.params.id));
-            recordAudit('account.restore', { actor: '管理员', role: 'admin', accountId: String(req.params.id), target: String(req.params.id) });
-            return { ok: true };
+            const id = String(req.params.id);
+            restoreAccount(id);
+            recordAudit('account.restore', { actor: '管理员', role: 'admin', accountId: id, target: id });
+            const account = accountRow(id);
+            return { ok: true, account: account ? { id: account.id, name: account.name } : null };
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // Manual backup: copies the selected content types of one active account into
+    // an immutable, server-local snapshot account. Admin only.
+    app.post('/api/accounts/:id/backup', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        try {
+            const id = String(req.params.id);
+            const body = (req.body ?? {});
+            const backup = createManualBackup(id, body.options ?? body);
+            recordAudit('account.backup', {
+                actor: '管理员',
+                role: 'admin',
+                accountId: id,
+                target: backup?.id ?? null,
+                detail: { name: backup?.name, options: backup?.options, counts: backup?.counts },
+            });
+            return backup;
         }
         catch (e) {
             return fail(reply, e);
@@ -707,7 +805,10 @@ export async function registerRoutes(app) {
                 return reply.code(403).send({ error: '员工账号只能查看自己绑定的 WhatsApp 账号' });
             return listConversations(own);
         }
-        return listConversations(requested || undefined);
+        const account = requested
+            ? getDb().prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(requested)
+            : undefined;
+        return listConversations(requested || undefined, { includeArchived: Number(account?.a) === 1 });
     });
     // Lightweight HTTP fallback for realtime delivery. A phone on a direct
     // cross-border link can lose its WebSocket for tens of seconds without a
@@ -782,7 +883,12 @@ export async function registerRoutes(app) {
             return reply;
         if (!q || !String(q).trim())
             return [];
-        return searchMessages(String(q), scoped || undefined);
+        // An archived account opened from the backup list is searched inside that
+        // snapshot only; active accounts keep the old "hide archived" behavior.
+        const account = scoped
+            ? getDb().prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(scoped)
+            : undefined;
+        return searchMessages(String(q), scoped || undefined, { includeArchived: Number(account?.a) === 1 });
     });
     app.get('/api/conversations/:id', async (req, reply) => {
         const own = staffAccountId(req);
@@ -4096,8 +4202,8 @@ export async function registerRoutes(app) {
         }
         const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
         return {
-            version: '0.9.113',
-            versionCode: 161,
+            version: '0.9.114',
+            versionCode: 162,
             apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
             apkHosted: Boolean(file),
             ...(apkSize ? { apkSize, apkSha256 } : {}),

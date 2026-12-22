@@ -44,11 +44,13 @@ function ContactCard({
   accountId,
   onStart,
   onSave,
+  readOnly,
 }: {
   text: string;
   accountId: string;
   onStart: (name: string, phone: string) => void;
   onSave: (name: string, phone: string) => void;
+  readOnly?: boolean;
 }) {
   const { name, phone } = parseContactCard(text);
   const digits = phone.replace(/\D/g, '');
@@ -91,10 +93,12 @@ function ContactCard({
           <span>{phone || '无号码'}</span>
         </span>
       </div>
-      <div className="contact-card-actions">
-        <button disabled={!phone} onClick={() => onStart(name, phone)}>发消息</button>
-        <button disabled={!phone} onClick={() => onSave(name, phone)}>保存联系人</button>
-      </div>
+      {!readOnly && (
+        <div className="contact-card-actions">
+          <button disabled={!phone} onClick={() => onStart(name, phone)}>发消息</button>
+          <button disabled={!phone} onClick={() => onSave(name, phone)}>保存联系人</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -172,6 +176,8 @@ interface Props {
   highlightId?: string | null;
   /** Clicking a quoted block jumps to the referenced message (by waMessageId). */
   onJumpToMessage: (waMessageId: string) => void;
+  /** Backup snapshot: keep media/translation display, hide reply/react/edit actions. */
+  readOnly?: boolean;
 }
 
 const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -212,6 +218,7 @@ interface RowProps {
   shownTranslations: Set<string>;
   onVoiceTranslate: Props['onVoiceTranslate'];
   onJumpToMessage: Props['onJumpToMessage'];
+  readOnly: boolean;
 }
 
 /**
@@ -247,6 +254,7 @@ const MessageRow = memo(function MessageRow({
   shownTranslations,
   onVoiceTranslate,
   onJumpToMessage,
+  readOnly,
 }: RowProps) {
   const newDay = !previous || new Date(previous.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
 
@@ -331,7 +339,7 @@ const MessageRow = memo(function MessageRow({
             <MediaInline message={m} auto={auto} order={order} onOpen={() => onOpenMedia(m)} />
           )}
           {m.type === 'contact' ? (
-            <ContactCard text={m.text} accountId={accountId} onStart={onStartChat} onSave={onSaveContact} />
+            <ContactCard text={m.text} accountId={accountId} onStart={onStartChat} onSave={onSaveContact} readOnly={readOnly} />
           ) : (
             showText && (
               <div className="bubble-text"><WhatsAppText text={formatMentions(m.text, participants, senderPhones)} /></div>
@@ -344,12 +352,14 @@ const MessageRow = memo(function MessageRow({
                   <div className="voice-transcript">{m.transcript}</div>
                   {shownTranslations.has(m.id) && m.transcriptTranslation && (
                     <>
-                      <button
-                        className="trans-divider"
-                        title="点击重新翻译（忽略缓存）"
-                        disabled={translating}
-                        onClick={() => onTranslate(m.id, true)}
-                      />
+                      {!readOnly && (
+                        <button
+                          className="trans-divider"
+                          title="点击重新翻译（忽略缓存）"
+                          disabled={translating}
+                          onClick={() => onTranslate(m.id, true)}
+                        />
+                      )}
                       <div className="bubble-trans">
                         <span className="trans-tag">译文</span>
                         <span>{m.transcriptTranslation}</span>
@@ -357,6 +367,8 @@ const MessageRow = memo(function MessageRow({
                     </>
                   )}
                 </>
+              ) : readOnly ? (
+                <div className="voice-transcript muted">（备份中没有语音转写）</div>
               ) : (
                 <button className="media-btn" disabled={transcribing} onClick={() => onTranscribe(m)}>
                   {transcribing ? '转写中…' : '语音转文字'}
@@ -364,7 +376,7 @@ const MessageRow = memo(function MessageRow({
               )}
             </div>
           )}
-          {shownTranslations.has(m.id) && m.translation && m.direction === 'in' && !isAudioType(m.type) && (
+          {!readOnly && shownTranslations.has(m.id) && m.translation && m.direction === 'in' && !isAudioType(m.type) && (
             <button
               className="trans-divider"
               title="点击重新翻译（忽略缓存）"
@@ -390,7 +402,7 @@ const MessageRow = memo(function MessageRow({
           )}
           <div className="bubble-meta">
             {/* Voice bubbles: "译" transcribes (when needed) and translates. */}
-            {isAudioType(m.type) ? (
+            {!readOnly && (isAudioType(m.type) ? (
               <button
                 className="msg-trans"
                 title={shownTranslations.has(m.id) ? '重新翻译语音（忽略缓存）' : '翻译语音'}
@@ -408,9 +420,9 @@ const MessageRow = memo(function MessageRow({
               >
                 {translating ? '…' : shownTranslations.has(m.id) ? '重译' : '译'}
               </button>
-            )}
+            ))}
             {m.starred && <span className="msg-star">★</span>}
-            {m.waMessageId && (
+            {m.waMessageId && !readOnly && (
               <>
                 <button className="msg-act" title="回复" onClick={() => onReply(m)}>
                   ↩
@@ -425,7 +437,7 @@ const MessageRow = memo(function MessageRow({
               <Ticks status={m.status} onClick={m.waMessageId ? () => onTicks(m) : undefined} />
             )}
           </div>
-          {reacting && (
+          {reacting && !readOnly && (
             <div className="react-row">
               {EMOJIS.map((emoji) => (
                 <button key={emoji} onClick={() => onReact(m.id, emoji)}>{emoji}</button>
@@ -469,6 +481,7 @@ function MessageListImpl({
   unreadAnchorId,
   highlightId,
   onJumpToMessage,
+  readOnly = false,
 }: Props) {
   return (
     <>
@@ -521,6 +534,7 @@ function MessageListImpl({
             shownTranslations={shownTranslations}
             onVoiceTranslate={onVoiceTranslate}
             onJumpToMessage={onJumpToMessage}
+            readOnly={readOnly}
             />
           </Fragment>
         );

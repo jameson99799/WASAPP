@@ -19,7 +19,7 @@ import { MessageList } from './MessageList';
 import { useStableCallback } from '../useStableCallback';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconLink, IconMic, IconPaperclip, IconPin, IconPlus, IconRefresh, IconSearch, IconSend, IconSpark, IconTrash, IconX,
-  Sheet, timeOf,
+  Sheet, Switch, timeOf,
 } from './ui';
 
 interface Props {
@@ -50,6 +50,8 @@ interface Props {
   onIncomingFilesConsumed?: () => void;
   /** Android hardware back: register a handler that returns true when it consumed the event. */
   registerBack?: (handler: () => boolean) => () => void;
+  /** Backup snapshot view: read + media playback only, no sending or mutations. */
+  readOnly?: boolean;
 }
 
 interface SyncJobInfo {
@@ -130,7 +132,7 @@ function clipboardFiles(data: DataTransfer | null): File[] {
   return files;
 }
 
-export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, incomingFiles, onIncomingFilesConsumed, registerBack }: Props) {
+export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, incomingFiles, onIncomingFilesConsumed, registerBack, readOnly = false }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   /**
@@ -224,7 +226,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // "跟随对方" (or auto) for such a contact, ask the server once to infer the
     // language from the customer's past messages. The server caches the result
     // for 24h and never touches manually chosen languages.
-    if (conversation.isGroup) return;
+    if (readOnly || conversation.isGroup) return;
     const configured = conversation.draftLang || '';
     if (configured !== 'contact' && configured !== 'auto') return;
     if (conversation.contact.language && conversation.contact.language !== 'en') return;
@@ -242,7 +244,23 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // Only when the chat is opened: switching the dropdown to 跟随对方 is
     // handled by changeDraftLang (which also asks for a forced re-check).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversation.id]);
+  }, [conversation.id, readOnly]);
+
+  // Backup snapshots are read-only: show translations that were saved in the
+  // snapshot immediately, without calling any translate endpoint.
+  useEffect(() => {
+    if (!readOnly) return;
+    const ids = messages
+      .filter((m) => Boolean(m.translation || m.transcriptTranslation))
+      .map((m) => m.id);
+    if (ids.length === 0) return;
+    setShownTranslations((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of ids) if (!next.has(id)) { next.add(id); changed = true; }
+      return changed ? next : prev;
+    });
+  }, [readOnly, messages]);
 
 
   const [memberSearchOpen, setMemberSearchOpen] = useState(false);
@@ -592,6 +610,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }, [registerBack]);
 
   useEffect(() => {
+    if (readOnly) return undefined;
     let cancelled = false;
     let timer: number | null = null;
     // OpenWA ties a presence subscription to the live socket: it is dropped on
@@ -625,7 +644,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       if (timer) window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [conversation.id]);
+  }, [conversation.id, readOnly]);
 
   useEffect(() => {
     if (!details?.isGroup) return;
@@ -645,17 +664,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }, [contactOpen, conversation.id]);
 
     useEffect(() => {
-    if (!contactOpen) return;
+    if (readOnly || !contactOpen) return;
     get<any[]>(`/labels?accountId=${encodeURIComponent(conversation.accountId)}`)
       .then(setLabels)
       .catch(() => setLabels([]));
     get<any[]>(`/conversations/${conversation.id}/labels`)
       .then(setChatLabels)
       .catch(() => setChatLabels([]));
-  }, [contactOpen, conversation.id, conversation.accountId]);
+  }, [contactOpen, conversation.id, conversation.accountId, readOnly]);
 
   useEffect(() => {
-    if (!conversation.isGroup) return;
+    if (readOnly || !conversation.isGroup) return;
     let cancelled = false;
     let timer: number | null = null;
     let force = detailsRetry > 0;
@@ -702,7 +721,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       if (timer) window.clearTimeout(timer);
       window.removeEventListener('wa-ws', onDetails);
     };
-  }, [conversation.id, conversation.isGroup, detailsRetry]);
+  }, [conversation.id, conversation.isGroup, detailsRetry, readOnly]);
 
   // Live per-member receipts while the 送达 / 已读详情 sheet is open: the server
   // broadcasts message.receipt for group members (message.ack only moves the
@@ -733,6 +752,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }, []);
 
   useEffect(() => {
+    if (readOnly) return undefined;
     const convId = conversation.id;
     const send = (state: 'typing' | 'paused') =>
       void post(`/conversations/${convId}/typing`, { state }).catch(() => {});
@@ -761,7 +781,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       window.clearTimeout(timer);
       window.clearInterval(heartbeat);
     };
-  }, [text, conversation.id]);
+  }, [text, conversation.id, readOnly]);
 
   // Leaving the chat (or the app) must end the typing indicator immediately,
   // otherwise the contact sees "typing…" until the server-side timeout.
@@ -1183,6 +1203,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }
 
   async function applyFlag(input: { muted?: boolean; archived?: boolean; unread?: boolean }) {
+    if (readOnly) return;
     setHeaderMenu(false);
     // Optimistic: the switch must flip instantly, then the server confirms.
     const previous = conversation;
@@ -1204,6 +1225,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }
 
   useEffect(() => {
+    if (readOnly) return undefined;
     let cancelled = false;
     let timer: number | null = null;
     const tick = async () => {
@@ -1231,7 +1253,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       if (timer) window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversation.id, syncJob?.status]);
+  }, [conversation.id, syncJob?.status, readOnly]);
 
   const prevSync = useRef<string | null>(null);
   useEffect(() => {
@@ -2243,6 +2265,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   // Capture on window so child elements cannot swallow the event, and accept
   // Firefox ("application/x-moz-file") plus proprietary Windows drag types.
   useEffect(() => {
+    if (readOnly) return undefined;
     // Accept drops anywhere in the app shell (chat, list background, rail),
     // except over a conversation row which targets that conversation itself.
     const insideApp = (target: EventTarget | null) =>
@@ -2299,17 +2322,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       window.removeEventListener('dragend', onDragEnd, true);
       window.removeEventListener('blur', onDragEnd);
     };
-  }, [addPendingFiles, onToast]);
+  }, [addPendingFiles, onToast, readOnly]);
 
   // Files dropped on this conversation's row in the list are queued after it opens.
   const incomingTicketRef = useRef(0);
   useEffect(() => {
-    if (!incomingFiles || incomingFiles.files.length === 0) return;
+    if (readOnly || !incomingFiles || incomingFiles.files.length === 0) return;
     if (incomingFiles.ticket <= incomingTicketRef.current) return;
     incomingTicketRef.current = incomingFiles.ticket;
     addPendingFiles(incomingFiles.files, 'media');
     onIncomingFilesConsumed?.();
-  }, [incomingFiles, addPendingFiles, onIncomingFilesConsumed]);
+  }, [incomingFiles, addPendingFiles, onIncomingFilesConsumed, readOnly]);
 
   async function rawPostMedia(path: string, form: FormData) {
     const res = await fetch(`${getApiBase()}/api${path}`, {
@@ -2781,7 +2804,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         <button className="icon-btn only-mobile" onClick={onBack} aria-label="返回">
           <IconBack />
         </button>
-        <button className="chat-identity" onClick={openContact} title="查看联系人信息">
+        <button
+          className="chat-identity"
+          onClick={() => { if (!readOnly) openContact(); }}
+          title={readOnly ? '备份只读' : '查看联系人信息'}
+          aria-disabled={readOnly || undefined}
+        >
           <Avatar name={contactTitle(conversation.contact, conversation.isGroup)} size={40} src={conversation.contact.avatar} />
           <div className="chat-title">
             <strong>
@@ -2809,37 +2837,50 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           </div>
         </button>
         <div className="wa-actions">
-          {/* 草稿翻译语言下拉框（原先是只读的 EN 徽章，手机上没法改语言）。
-              与输入框里的语言选择共用同一份 draftLang 设置。 */}
-          <select
-            className="pill-lang pill-lang-select"
-            title="草稿翻译语言（右上角下拉可切换）"
-            aria-label="草稿翻译语言"
-            value={currentDraft}
-            onChange={(e) => void changeDraftLang(e.target.value)}
-          >
-            <option value="">自动</option>
-            {draftChoices.map((code) => (
-              <option key={code} value={code}>
-                {code === 'contact' ? '跟随对方' : langZh(code)}
-              </option>
-            ))}
-            {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
-          </select>
-          <button className="icon-btn sync-btn" title="同步全部历史消息" aria-label="同步历史" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
-            {syncJob?.status === 'running' ? <span className="spinner" /> : <IconRefresh />}
-          </button>
-          <button className="icon-btn accent" title="翻译本会话" aria-label="翻译整段会话" disabled={action !== null} onClick={translateAll}>
-            <IconSpark />
-          </button>
-          <button className={`icon-btn pin-toggle ${conversation.pinned ? 'on' : ''}`} aria-label="置顶" onClick={onPinToggle} title="置顶">
-            <IconPin />
-          </button>
-          <button className="icon-btn" title="更多" aria-label="更多操作" onClick={() => setHeaderMenu(true)}>
-            ⋮
-          </button>
+          {readOnly ? (
+            <span className="backup-readonly-pill">只读备份</span>
+          ) : (
+            <>
+              {/* 草稿翻译语言下拉框（原先是只读的 EN 徽章，手机上没法改语言）。
+                  与输入框里的语言选择共用同一份 draftLang 设置。 */}
+              <select
+                className="pill-lang pill-lang-select"
+                title="草稿翻译语言（右上角下拉可切换）"
+                aria-label="草稿翻译语言"
+                value={currentDraft}
+                onChange={(e) => void changeDraftLang(e.target.value)}
+              >
+                <option value="">自动</option>
+                {draftChoices.map((code) => (
+                  <option key={code} value={code}>
+                    {code === 'contact' ? '跟随对方' : langZh(code)}
+                  </option>
+                ))}
+                {missingDraft && <option value={currentDraft}>{langZh(currentDraft)}</option>}
+              </select>
+              <button className="icon-btn sync-btn" title="同步全部历史消息" aria-label="同步历史" disabled={action !== null || syncJob?.status === 'running'} onClick={syncHistory}>
+                {syncJob?.status === 'running' ? <span className="spinner" /> : <IconRefresh />}
+              </button>
+              <button className="icon-btn accent" title="翻译本会话" aria-label="翻译整段会话" disabled={action !== null} onClick={translateAll}>
+                <IconSpark />
+              </button>
+              <button className={`icon-btn pin-toggle ${conversation.pinned ? 'on' : ''}`} aria-label="置顶" onClick={onPinToggle} title="置顶">
+                <IconPin />
+              </button>
+              <button className="icon-btn" title="更多" aria-label="更多操作" onClick={() => setHeaderMenu(true)}>
+                ⋮
+              </button>
+            </>
+          )}
         </div>
       </header>
+
+      {readOnly && (
+        <div className="backup-chat-banner" role="status">
+          <span>备份只读</span>
+          这里显示的是服务器本地保存的备份内容，不能发送或修改消息；图片、视频、语音和文件仍可正常查看与保存。
+        </div>
+      )}
 
       {pinnedMessages.length > 0 && !pinnedHidden && (
         <button className="pin-banner" onClick={() => jumpToMessage(pinnedMessages[0].id)} title="跳转到这条消息">
@@ -2959,6 +3000,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           unreadAnchorId={unreadAnchorId}
           highlightId={highlightId}
           onJumpToMessage={handleJumpToMessage}
+          readOnly={readOnly}
         />
         {showJump && (
           <button
@@ -2974,6 +3016,15 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         </div>
       </div>
 
+      {readOnly ? (
+        <footer className="composer backup-readonly-footer">
+          <span className="backup-footer-icon" aria-hidden="true">🔒</span>
+          <div>
+            <strong>备份只读</strong>
+            <p>聊天记录、图片、视频、语音和文件保存在服务器本地，可随时查看或保存；发送与修改已停用。</p>
+          </div>
+        </footer>
+      ) : (
       <footer className="composer">
         {replyTo && (
           <div className="preview-bar reply-bar">
@@ -3199,6 +3250,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         )}
         <EmojiPicker open={emojiOpen} onPick={insertEmoji} onClose={() => setEmojiOpen(false)} />
       </footer>
+      )}
 
       <Sheet open={tplOpen} title="话术模板" onClose={() => setTplOpen(false)} tall>
         <div className="tpl-sheet">
@@ -3566,12 +3618,11 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           <div className="wa-row wa-info-row">
             <span className="wa-info-icon" aria-hidden="true">🔔</span>
             <span className="wa-info-main"><strong>静音通知</strong></span>
-            <button
-              className={`switch ${conversation.muted ? 'on' : ''}`}
-              onClick={() => applyFlag({ muted: !conversation.muted })}
-            >
-              <span />
-            </button>
+            <Switch
+              checked={Boolean(conversation.muted)}
+              ariaLabel="静音通知"
+              onChange={(next) => applyFlag({ muted: next })}
+            />
           </div>
           <div className="wa-row wa-info-row">
             <span className="wa-info-icon" aria-hidden="true">⏳</span>
@@ -3739,22 +3790,22 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                 <button className="btn btn-ghost btn-block" onClick={loadGroupAdmin}>群设置 / 进群申请</button>
                 {groupSettings && (
                   <div className="form">
-                    <label className="switch-row">
+                    <div className="switch-row">
                       <span>仅管理员可发言</span>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={groupSettings.isAnnounce}
-                        onChange={(e) => saveGroupSettings({ ...groupSettings, isAnnounce: e.target.checked })}
+                        ariaLabel="仅管理员可发言"
+                        onChange={(next) => saveGroupSettings({ ...groupSettings, isAnnounce: next })}
                       />
-                    </label>
-                    <label className="switch-row">
+                    </div>
+                    <div className="switch-row">
                       <span>仅管理员可修改群信息</span>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={groupSettings.isLocked}
-                        onChange={(e) => saveGroupSettings({ ...groupSettings, isLocked: e.target.checked })}
+                        ariaLabel="仅管理员可修改群信息"
+                        onChange={(next) => saveGroupSettings({ ...groupSettings, isLocked: next })}
                       />
-                    </label>
+                    </div>
                   </div>
                 )}
                 {joinRequests.length > 0 && (

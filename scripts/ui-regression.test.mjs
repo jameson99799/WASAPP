@@ -3,10 +3,13 @@
 import assert from 'node:assert/strict';
 import { test, before, after } from 'node:test';
 import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+
+const APP_VERSION = /APP_VERSION = '([^']+)'/.exec(readFileSync(new URL('../web/src/version.ts', import.meta.url), 'utf8'))?.[1] ?? '0.0.0';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require(process.env.PUPPETEER_MODULE || 'puppeteer-core');
@@ -90,6 +93,32 @@ const server = createServer(async (req, res) => {
         config: { baseUrl: 'http://gateway.default/api', sessionId: '', hasApiKey: true, hasAccessToken: false, hasWebhookSecret: false } });
     }
     else if (endpoint === '/accounts') result = state.staff === 'unbound' ? [] : state.staff ? state.accounts.filter((a) => a.id === 'account-a') : state.accounts;
+    else if (/^\/accounts\/[^/]+\/backup$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      const acc = state.accounts.find((a) => a.id === id);
+      const options = { text: true, image: true, video: true, audio: true, file: true, ...(input.options ?? {}) };
+      const seq = (state.backupSeq = (state.backupSeq ?? 0) + 1);
+      const row = { id: `acc-backup-${seq}`, name: `${acc?.name ?? id}备份`, provider: 'openwa',
+        archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: acc?.name ?? id, options,
+        counts: { conversations: 2, messages: 2, mediaFiles: 1, mediaBytes: 2048, missingMedia: 1, skippedByOption: 0 },
+        conversations: 2, messages: 2 };
+      (state.archiveRows ??= []).push(row);
+      (state.backupRequests ??= []).push({ id, input });
+      result = row;
+    }
+    else if (/^\/accounts\/[^/]+\/restore$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      state.archiveRows = (state.archiveRows ?? []).filter((row) => row.id !== id);
+      (state.restoreRequests ??= []).push(id);
+      result = { ok: true, account: { id, name: 'account-a' } };
+    }
+    else if (endpoint === '/archive' && req.method === 'GET') result = state.archiveRows ?? [];
+    else if (/^\/archive\/[^/]+$/.test(endpoint) && req.method === 'DELETE') {
+      const id = endpoint.split('/')[2];
+      state.archiveRows = (state.archiveRows ?? []).filter((row) => row.id !== id);
+      (state.archiveDeletes ??= []).push(id);
+      result = { ok: true };
+    }
     else if (/^\/accounts\/[^/]+$/.test(endpoint) && req.method === 'PATCH') {
       state.accountPatch = { id: endpoint.split('/')[2], input };
       result = state.accounts.find((a) => a.id === state.accountPatch.id);
@@ -146,10 +175,21 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/calls/link') {
       result = { link: `https://call.whatsapp.com/${input.type === 'video' ? 'video' : 'voice'}/fixture-call-link` };
     }
-    else if (endpoint === '/conversations') result = fixtureConversations(state)
-      .filter((c) => !state.deleted.has(c.id))
-      .filter((c) => !url.searchParams.get('accountId') || c.accountId === url.searchParams.get('accountId'))
-      .map((c) => {
+    else if (endpoint === '/conversations') {
+      const requestedAccount = url.searchParams.get('accountId');
+      const backupRow = (state.archiveRows ?? []).find((row) => row.id === requestedAccount);
+      result = (backupRow
+        ? fixtureConversations(state)
+          .filter((c) => !state.deleted.has(c.id))
+          .map((c) => ({
+            ...c, id: `bk-${c.id}`, accountId: backupRow.id,
+            contact: { ...c.contact, id: `bk-${c.contact.id}`, accountId: backupRow.id },
+            lastMessage: { ...c.lastMessage, translation: null },
+          }))
+        : fixtureConversations(state)
+          .filter((c) => !state.deleted.has(c.id))
+          .filter((c) => !requestedAccount || c.accountId === requestedAccount))
+        .map((c) => {
         const msgs = state.messages?.[c.id];
         const latest = msgs && msgs.length ? msgs[msgs.length - 1] : null;
         const preview = latest && Number(latest.createdAt || 0) >= Number(c.lastMessage?.createdAt || 0)
@@ -167,6 +207,7 @@ const server = createServer(async (req, res) => {
       // Same order the real server uses, so a client-side reorder is visible.
       .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
         || Number(b.lastMessageAt || 0) - Number(a.lastMessageAt || 0));
+    }
     else if (endpoint === '/activity') {
       state.activityRequests = (state.activityRequests ?? 0) + 1;
       const items = state.activityItems ?? [];
@@ -219,7 +260,11 @@ const server = createServer(async (req, res) => {
       gatewayBaseUrl: state.staff ? '' : 'http://gateway.default/api', gatewayApiKey: state.staff ? '' : 'owa_k1_default',
       ...state.settings };
     }
-    else if (endpoint === '/version') result = { version: '0.9.38', apkUrl: '' };
+    else if (endpoint === '/version') {
+      (state.versionRequests ??= []).push(true);
+      result = { version: state.serverVersion || APP_VERSION, versionCode: 1,
+        apkUrl: state.apkUrl ?? 'https://fixture.invalid/app.apk', apkHosted: true };
+    }
     else if (endpoint.endsWith('/webhook-url')) result = { url: 'http://fixture.invalid/webhook' };
     else if (endpoint.endsWith('/status') && req.method === 'POST' && endpoint.startsWith('/accounts/')) {
       const id = endpoint.split('/')[2];
@@ -499,7 +544,10 @@ const server = createServer(async (req, res) => {
           state.holdMessages.started.resolve();
           await state.holdMessages.release.promise;
         }
-        const rows = state.messages[id] || [];
+        const sourceRows = state.messages[id] ?? (id.startsWith('bk-') ? state.messages[id.slice(3)] : null) ?? [];
+        const rows = id.startsWith('bk-')
+          ? sourceRows.map((m) => ({ ...m, id: `bk-${m.id}`, conversationId: id }))
+          : sourceRows;
         const after = url.searchParams.get('after');
         if (after === null) {
           result = rows;
@@ -608,6 +656,7 @@ async function pageFor(t, {
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
+    archiveRows: [], serverVersion: null, apkUrl: null,
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
@@ -1704,14 +1753,14 @@ test('failed bulk save keeps the edited text and checkbox during refresh', async
   await openBulk(page);
   await page.$eval('.bulk-content textarea', (el) => { el.focus(); el.select(); });
   await page.keyboard.type('Keep failed edit');
-  await page.click('.bulk-content-check input');
+  await page.click('.bulk-content-check [role="switch"]');
   scenario.failSave = true;
   await clickText(page, '.bulk-content button', '保存');
   await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Fixture save failed'));
   await page.click('.features-head [aria-label="刷新"]');
   await page.waitForNetworkIdle();
   assert.equal(await page.$eval('.bulk-content textarea', (el) => el.value), 'Keep failed edit');
-  assert.equal(await page.$eval('.bulk-content-check input', (el) => el.checked), false);
+  assert.equal(await page.$eval('.bulk-content-check [role="switch"]', (el) => el.getAttribute('aria-checked')), 'false');
 });
 
 test('typing during a bulk save remains unsaved after that save finishes', async (t) => {
@@ -2295,7 +2344,7 @@ test('settings sync is scoped to the selected account', async (t) => {
   assert.equal(await page.$eval('select[aria-label="同步账号"]', (el) => el.value), 'account-a');
   await page.waitForFunction(() => document.querySelectorAll('.sync-item').length === 2);
   const startReq = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/sync-all');
-  await clickText(page, '.sync-actions button', '同步未完成');
+  await clickText(page, '.sync-actions button', '同步全部会话');
   assert.deepEqual(JSON.parse((await startReq).postData()), { accountId: 'account-a' });
   await page.waitForFunction(() => ![...document.querySelectorAll('.sync-actions button')].some((b) => b.disabled));
   const convReq = page.waitForRequest((r) => r.url().includes('/api/conversations?accountId=account-b'));
@@ -3410,4 +3459,227 @@ test('the main send button sends the translated preview instead of the original'
   const body = JSON.parse(String(req.postData() ?? '{}'));
   assert.equal(body.sendText, 'Recovered draft translation', 'main send button must send the translated preview');
   assert.equal(body.text, '原始中文草稿');
+});
+
+// ---------- Online update semantics, local backups, settings UX ----------
+
+test('the update button never downloads when the app is already the latest version', async (t) => {
+  const page = await pageFor(t);
+  scenario.serverVersion = APP_VERSION;
+  scenario.apkUrl = '/api/mobile/app.apk';
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '偏好');
+  await page.waitForFunction((version) => document.querySelector('.settings-page')?.textContent.includes(`已是最新版本 v${version}`), {}, APP_VERSION);
+  await page.evaluate(() => {
+    window.__opened = [];
+    window.open = (url) => { window.__opened.push(String(url)); return null; };
+  });
+  const initialChecks = scenario.versionRequests?.length ?? 0;
+  assert.ok(initialChecks >= 1, 'opening settings checks the server version once');
+  const clickCheck = async () => {
+    await page.waitForFunction(() => {
+      const button = [...document.querySelectorAll('.settings-page button')].find((b) => b.textContent.trim() === '检查更新');
+      return Boolean(button) && !button.disabled;
+    });
+    await page.evaluate(() => {
+      const button = [...document.querySelectorAll('.settings-page button')].find((b) => b.textContent.trim() === '检查更新');
+      if (!button) throw new Error('missing 检查更新 button');
+      button.click();
+    });
+  };
+  await clickCheck();
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('已是最新版本'));
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /无需重新下载/);
+  assert.ok((scenario.versionRequests?.length ?? 0) > initialChecks, 'clicking re-checks the server before deciding');
+  assert.deepEqual(await page.evaluate(() => window.__opened), [], 'the same version must not start a download');
+  assert.equal(scenario.apkRequests ?? 0, 0);
+
+  // A server older than the app also never triggers a download.
+  scenario.serverVersion = '0.0.1';
+  await clickCheck();
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('已比服务器版本'));
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /无需更新/);
+  assert.deepEqual(await page.evaluate(() => window.__opened), []);
+  assert.ok(await page.$('.settings-page'), 'stays on the settings page');
+});
+
+test('the update button starts downloading only after a newer server version is detected', async (t) => {
+  const page = await pageFor(t);
+  scenario.serverVersion = '9.9.9';
+  scenario.apkUrl = '/api/mobile/app.apk';
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '偏好');
+  await page.waitForFunction(() => [...document.querySelectorAll('.settings-page button')].some((b) => b.textContent.includes('立即更新到 v9.9.9')));
+  await page.evaluate(() => {
+    window.__opened = [];
+    window.open = (url) => { window.__opened.push(String(url)); return null; };
+  });
+  assert.equal(scenario.apkRequests ?? 0, 0, 'merely opening the version card must not download anything');
+  const before = scenario.versionRequests?.length ?? 0;
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('.settings-page button')].find((b) => b.textContent.includes('立即更新到'));
+    if (!button) throw new Error('missing update button');
+    button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('检测到新版本 v9.9.9'));
+  assert.ok((scenario.versionRequests?.length ?? 0) > before, 'the update click re-checks the server version first');
+  await page.waitForFunction(() => window.__opened.length === 1);
+  const opened = await page.evaluate(() => window.__opened);
+  assert.match(opened[0], /\/api\/mobile\/app\.apk$/);
+});
+
+test('a preference switch flips on the tap frame without waiting for the slow settings refresh', async (t) => {
+  const page = await pageFor(t, { settings: { autoTranslateInbound: false } });
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '偏好');
+  const sw = await page.$('.settings-page [role="switch"]');
+  assert.ok(sw);
+  assert.equal(await sw.evaluate((el) => el.getAttribute('aria-checked')), 'false');
+  scenario.holdSettings = { started: deferred(), release: deferred() };
+  t.after(() => scenario.holdSettings?.release.resolve());
+  const started = Date.now();
+  await sw.click();
+  await page.waitForFunction(() => document.querySelector('.settings-page [role="switch"]')?.getAttribute('aria-checked') === 'true', { timeout: 500 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 500, `switch must reflect immediately, took ${elapsed}ms`);
+  for (let i = 0; i < 30 && scenario.settings.autoTranslateInbound !== true; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(scenario.settings.autoTranslateInbound, true, 'the PUT still runs in the background');
+  scenario.holdSettings.release.resolve();
+  await page.waitForNetworkIdle();
+  assert.equal(await page.$eval('.settings-page [role="switch"]', (el) => el.getAttribute('aria-checked')), 'true');
+});
+
+test('mobile settings tabs wrap into a 4-column grid and every tab stays inside the viewport', async (t) => {
+  const page = await pageFor(t);
+  await page.setViewport({ width: 360, height: 760, isMobile: true, hasTouch: true });
+  await page.evaluate(() => {
+    const buttons = document.querySelectorAll('.bottom-nav button');
+    (buttons[4] ?? document.querySelector('.rail-btn[title="设置"]'))?.click();
+  });
+  await page.waitForSelector('.settings-page');
+  const grid = await page.$eval('.settings-page > .settings-tabs', (el) => {
+    const cs = getComputedStyle(el);
+    return { display: cs.display, cols: cs.gridTemplateColumns.split(' ').filter(Boolean).length,
+      left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right, vw: window.innerWidth,
+      buttons: [...el.querySelectorAll('button')].length };
+  });
+  assert.equal(grid.display, 'grid');
+  assert.equal(grid.cols, 4);
+  assert.equal(grid.buttons, 7);
+  assert.ok(grid.left >= -1 && grid.right <= grid.vw + 1, JSON.stringify(grid));
+  const labels = await page.$$eval('.settings-page > .settings-tabs button', (els) => els.map((el) => el.textContent.trim()));
+  for (const label of labels) {
+    const clicked = await page.evaluate((text) => {
+      const button = [...document.querySelectorAll('.settings-tabs button')].find((b) => b.textContent.trim() === text);
+      if (button) button.click();
+      return Boolean(button);
+    }, label);
+    assert.equal(clicked, true, `tab ${label} must exist`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const overflow = await page.evaluate(() => {
+      const body = document.querySelector('.settings-body');
+      const tabs = document.querySelector('.settings-tabs');
+      return { sw: body.scrollWidth, cw: body.clientWidth, tsw: tabs.scrollWidth, tcw: tabs.clientWidth,
+        right: document.querySelector('.settings-page').getBoundingClientRect().right, vw: window.innerWidth,
+        bad: [...document.querySelectorAll('.settings-tabs button')].filter((b) => b.getBoundingClientRect().right > window.innerWidth + 1).map((b) => b.textContent) };
+    });
+    assert.ok(overflow.sw <= overflow.cw + 1, `${label}: settings body overflows horizontally ${JSON.stringify(overflow)}`);
+    assert.ok(overflow.tsw <= overflow.tcw + 1, `${label}: tabs overflow horizontally ${JSON.stringify(overflow)}`);
+    assert.deepEqual(overflow.bad, [], `${label}: tab buttons overflow`);
+    assert.ok(overflow.right <= overflow.vw + 1);
+  }
+});
+
+test('manual backup creation respects the selected content switches and opens as a read-only workspace account', async (t) => {
+  const page = await pageFor(t);
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('还没有备份'));
+  await clickText(page, '.section-head button', '手动备份');
+  await page.waitForSelector('.backup-option-row');
+  const initialStates = await page.$$eval('.backup-option-row', (rows) =>
+    rows.map((row) => ({ label: row.textContent.trim().slice(0, 4), checked: row.querySelector('[role="switch"]')?.getAttribute('aria-checked') })));
+  assert.equal(initialStates.length, 5);
+  assert.ok(initialStates.every((row) => row.checked === 'true'), 'every backup option starts enabled by default');
+  await page.evaluate(() => {
+    for (const label of ['视频', '文件']) {
+      const row = [...document.querySelectorAll('.backup-option-row')].find((r) => r.querySelector('strong')?.textContent.trim() === label);
+      if (!row) throw new Error(`missing backup option ${label}`);
+      row.querySelector('[role="switch"]').click();
+    }
+  });
+  const toggled = await page.$$eval('.backup-option-row', (rows) =>
+    rows.map((row) => row.querySelector('[role="switch"]')?.getAttribute('aria-checked')));
+  assert.deepEqual(toggled, ['true', 'true', 'false', 'true', 'false']);
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('.backup-create-form button')].find((b) => b.textContent.includes('开始备份'));
+    if (!button) throw new Error('missing start backup button');
+    button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('已创建备份'));
+  assert.equal(scenario.backupRequests?.length, 1);
+  assert.equal(scenario.backupRequests[0].id, 'account-a');
+  assert.deepEqual(scenario.backupRequests[0].input.options, { text: true, image: true, video: false, audio: true, file: false });
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /1 个媒体当时未缓存/);
+
+  await page.waitForSelector('.backup-card');
+  const card = await page.$eval('.backup-card', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(card, /account-a备份/);
+  assert.match(card, /手动备份/);
+  assert.match(card, /来源账号：account-a/);
+  assert.match(card, /备份日期：\d{4}-\d{2}-\d{2}/);
+  assert.match(card, /备份时间：\d{2}:\d{2}:\d{2}/);
+  assert.match(card, /✓ 聊天记录/);
+  assert.match(card, /✓ 图片/);
+  assert.match(card, /— 视频/);
+  assert.match(card, /✓ 语音/);
+  assert.match(card, /— 文件/);
+  assert.match(card, /有 1 个媒体在备份时尚未缓存到服务器/);
+
+  await clickText(page, '.backup-card button', '打开备份');
+  await page.waitForFunction(() => !document.querySelector('.settings-page'));
+  await page.waitForSelector('.list-wrap .chips button.chip-backup');
+  const chips = await page.$$eval('.list-wrap .chips button', (els) => els.map((el) => ({
+    text: el.textContent.replace(/\s+/g, ' ').trim(), backup: el.classList.contains('chip-backup'), title: el.getAttribute('title'),
+  })));
+  assert.equal(chips.length, 3);
+  assert.equal(chips[2].backup, true, 'the backup chip sits at the far right of the workspace account bar');
+  assert.match(chips[2].text, /🔒/);
+  assert.match(chips[2].text, /account-a备份/);
+  assert.match(chips[2].title, /只读备份/);
+
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
+  await page.waitForSelector('.backup-chat-banner');
+  assert.ok(await page.$('.backup-readonly-pill'));
+  assert.match(await page.$eval('.backup-readonly-pill', (el) => el.textContent), /只读备份/);
+  assert.match(await page.$eval('.backup-chat-banner', (el) => el.textContent), /备份只读/);
+  assert.match(await page.$eval('.backup-chat-banner', (el) => el.textContent), /不能发送或修改消息/);
+  assert.ok(await page.$('.backup-readonly-footer'));
+  assert.equal(await page.$('.composer textarea'), null, 'a backup has no message composer');
+  assert.equal(await page.$('.messages .msg-act'), null, 'read-only backup hides message action buttons');
+  assert.equal(await page.$('.messages .msg-trans'), null, 'read-only backup hides reply/translate actions');
+  assert.equal((scenario.readRequests ?? []).some((entry) => String(entry).includes('bk-chat-a')), false, 'opening a backup must not send a read receipt');
+  assert.equal((scenario.conversationPatches ?? []).length, 0, 'opening a backup must not patch the conversation');
+  assert.ok(await page.$('.messages .bubble-text'), 'the backed-up message text stays readable');
+
+  // Deleting the backup from settings removes it from both lists.
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForSelector('.backup-card');
+  page.once('dialog', async (dialog) => {
+    assert.match(dialog.message(), /删除备份/);
+    await dialog.accept();
+  });
+  await clickText(page, '.backup-card button', '删除备份');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('备份已删除'));
+  assert.deepEqual(scenario.archiveDeletes, ['acc-backup-1']);
+  await page.waitForFunction(() => !document.querySelector('.backup-card'));
+  await page.click('.settings-head [aria-label="返回"]');
+  await page.waitForFunction(() => !document.querySelector('.settings-page'));
+  await page.waitForFunction(() => document.querySelectorAll('.list-wrap .chips button').length === 2);
+  assert.equal(await page.$('.list-wrap .chips button.chip-backup'), null);
 });

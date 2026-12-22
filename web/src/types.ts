@@ -99,6 +99,10 @@ export interface Account {
   provider: 'mock' | 'openwa' | 'cloud' | string;
   status: string;
   config: AccountConfig;
+  /** Archived account shown as a read-only backup snapshots in the workspace. */
+  archived?: boolean;
+  backupAt?: number | null;
+  sourceName?: string;
 }
 
 export interface AiConfig {

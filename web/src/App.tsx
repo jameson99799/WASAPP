@@ -162,6 +162,37 @@ function resolveActiveAccount(list: Account[], current: string): string {
   return (list.find((a) => a.provider === 'openwa') ?? list[0])?.id ?? '';
 }
 
+/** Shape returned by GET /api/archive (archived accounts double as backups). */
+type ArchiveRow = {
+  id: string;
+  name: string;
+  provider?: string;
+  archivedAt?: number | null;
+  backupAt?: number | null;
+  kind?: string;
+  sourceName?: string;
+};
+
+const EMPTY_ACCOUNT_CONFIG: Account['config'] = {
+  baseUrl: '', sessionId: '', phoneNumberId: '', apiVersion: '',
+  hasApiKey: false, hasAccessToken: false, hasWebhookSecret: false,
+};
+
+/** Archived accounts are shown in the workspace chips so a backup opens like a
+ *  normal account; the server enforces read-only for every mutation. */
+function backupToAccount(row: ArchiveRow): Account {
+  return {
+    id: row.id,
+    name: row.name,
+    provider: row.provider || 'openwa',
+    status: 'archived',
+    config: { ...EMPTY_ACCOUNT_CONFIG },
+    archived: true,
+    backupAt: row.backupAt ?? row.archivedAt ?? null,
+    sourceName: row.sourceName ?? row.name,
+  };
+}
+
 const DEFAULT_SETTINGS: SettingsInfo = {
   defaultLang: 'zh', autoTranslateInbound: true, asrConfigId: '', asrModel: 'whisper-1',
   autoLoadImages: false, autoLoadVideos: false, autoLoadAudio: false,
@@ -179,6 +210,9 @@ export default function App() {
     [],
   );
   const [accounts, setAccounts] = useState<Account[]>(bootSnapshot?.accounts ?? []);
+  /** Read-only backup snapshots, appended to the workspace chips (admin only). */
+  const [archivedAccounts, setArchivedAccounts] = useState<Account[]>([]);
+  const archivedAccountsRef = useRef<Account[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>(bootSnapshot?.conversations ?? []);
   const [activeAccount, setActiveAccount] = useState(() => localStorage.getItem(ACTIVE_ACCOUNT_KEY) ?? '');
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
@@ -193,6 +227,18 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [role, setRole] = useState<LoginRole>(() => currentLoginRole());
+
+  useEffect(() => {
+    archivedAccountsRef.current = archivedAccounts;
+  }, [archivedAccounts]);
+  const archivedIds = useMemo(() => new Set(archivedAccounts.map((a) => a.id)), [archivedAccounts]);
+  /** Viewing a backup snapshot: chats and media stay readable, writes are off. */
+  const readOnlyWorkspace = Boolean(activeAccount && archivedIds.has(activeAccount));
+  const workspaceAccounts = useMemo(() => [...accounts, ...archivedAccounts], [accounts, archivedAccounts]);
+  const isArchivedWorkspace = useCallback(
+    (id?: string | null) => Boolean(id && archivedAccountsRef.current.some((a) => a.id === id)),
+    [],
+  );
 
   /**
    * Staff self-binding: after the staff member creates their WhatsApp account,
@@ -699,12 +745,14 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       // Settings (or another tab/fullscreen overlay) may have covered the chat
       // while the timer was pending: do not mark the customer as read unseen.
       if (!isChatVisibleForRead(conversationId)) return;
+      // Backup snapshots are read-only; never write a read watermark into one.
+      if (isArchivedWorkspace(activeRef.current?.accountId)) return;
       // Reading this chat clears its desktop notification, even if the toast
       // was never clicked (it used to linger and look like a repeat alert).
       dismissConversationNotifications(conversationId);
       void post(`/conversations/${conversationId}/read`).catch(() => {});
     }, 1200);
-  }, [dismissConversationNotifications, isChatVisibleForRead]);
+  }, [dismissConversationNotifications, isChatVisibleForRead, isArchivedWorkspace]);
 
   async function refreshConversationMessages(id: string) {
     if (deletedConversationIds.current.has(id)) return;
@@ -806,11 +854,17 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       get<ChatTemplate[]>('/templates').then((v) => { if (current()) setTemplates(v); }),
       get<SettingsInfo>('/settings').then((v) => { if (current()) setSettings(v); }),
     ]);
-    const accs = await get<Account[]>('/accounts');
+    const [accs, archiveRows] = await Promise.all([
+      get<Account[]>('/accounts'),
+      get<ArchiveRow[]>('/archive').catch(() => [] as ArchiveRow[]),
+    ]);
     if (!current()) return;
+    const backups = (Array.isArray(archiveRows) ? archiveRows : []).map(backupToAccount);
+    setArchivedAccounts(backups);
+    archivedAccountsRef.current = backups;
     setAccounts(accs);
     accountsRef.current = accs;
-    const next = resolveActiveAccount(accs, accountRef.current);
+    const next = resolveActiveAccount([...accs, ...backups], accountRef.current);
     if (next !== accountRef.current) {
       accountRef.current = next;
       setActiveAccount(next);
@@ -1593,7 +1647,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     setMessageLoad({ id: conv.id, loading: true, error: '' });
     // The unread badge must clear the moment the chat opens, not after the
     // message page downloads (that used to be several seconds on a phone link).
-    if (conv.unread > 0) {
+    if (conv.unread > 0 && !isArchivedWorkspace(conv.accountId)) {
       applyConversationUpdate({ ...conv, unread: 0 });
       void post(`/conversations/${conv.id}/read`).catch(() => {});
     }
@@ -1787,6 +1841,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   async function syncAll() {
     if (syncing) return;
     const accountId = accountRef.current;
+    if (isArchivedWorkspace(accountId)) {
+      showToast('err', '备份只读，不能同步');
+      return;
+    }
     const account = accountsRef.current.find((a) => a.id === accountId);
     if (!accountId || account?.provider !== 'openwa') {
       showToast('err', '请先选择要同步的 WhatsApp 账号');
@@ -1995,6 +2053,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     messagesRef.current = [];
     messageRequests.current.clear();
     deletedConversationIds.current.clear();
+    setArchivedAccounts([]);
+    archivedAccountsRef.current = [];
     setAccounts([]);
     setConversations([]);
     setActiveAccount('');
@@ -2186,7 +2246,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           {tab === 'chats' ? (
             <ConversationList
               conversations={filtered}
-              accounts={accounts}
+              accounts={workspaceAccounts}
               activeAccount={activeAccount}
               activeId={activeConv?.id ?? null}
               query={query}
@@ -2199,7 +2259,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               onSimulate={simulate}
               onSyncAll={syncAll}
               syncing={syncing}
-              canSimulate={canSimulate}
+              canSimulate={canSimulate && !readOnlyWorkspace}
+              readOnly={readOnlyWorkspace}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
@@ -2225,7 +2286,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           ) : (
             <ConversationList
               conversations={conversations}
-              accounts={accounts}
+              accounts={workspaceAccounts}
               activeAccount={activeAccount}
               activeId={activeConv?.id ?? null}
               query={query}
@@ -2238,7 +2299,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               onSimulate={simulate}
               onSyncAll={syncAll}
               syncing={syncing}
-              canSimulate={canSimulate}
+              canSimulate={canSimulate && !readOnlyWorkspace}
+              readOnly={readOnlyWorkspace}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
@@ -2303,6 +2365,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               incomingFiles={incomingFiles && incomingFiles.convId === activeConv.id ? { files: incomingFiles.files, ticket: incomingFiles.ticket } : null}
               onIncomingFilesConsumed={() => setIncomingFiles((cur) => (cur && cur.convId === activeConv.id ? null : cur))}
               registerBack={registerBack}
+              readOnly={readOnlyWorkspace}
             />
           ) : (
             <div className="empty-chat">
@@ -2352,6 +2415,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           role={role}
           activeAccount={activeAccount}
           onAccountChange={selectAccount}
+          onOpenBackup={(id) => {
+            setSettingsOpen(false);
+            selectAccount(id);
+          }}
           onStaffBound={bindStaffAccount}
           onClose={() => setSettingsOpen(false)}
           onRefresh={refreshAll}

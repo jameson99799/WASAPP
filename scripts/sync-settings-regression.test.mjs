@@ -44,7 +44,12 @@ const gateway = createServer(async (req, res) => {
   if (endpoint === 'chats') result = state.chats ?? [{ id: jid, name: 'History customer', timestamp: 1700000000 }];
   else if (endpoint === 'messages') {
     if (state.holdMessages) { state.holdMessages.started.resolve(); await state.holdMessages.release.promise; }
-    result = { messages: url.searchParams.get('after') ? [] : (state.messages ?? [{ id: 'row-one', waMessageId: `message-${parts[3]}`, body: 'Historical text', timestamp: 1700000000 }]), total: state.messages?.length ?? 1 };
+    if (state.failMessages) {
+      status = Number(state.failMessages) || 500;
+      result = { message: 'fixture message read failure' };
+    } else {
+      result = { messages: url.searchParams.get('after') ? [] : (state.messages ?? [{ id: 'row-one', waMessageId: `message-${parts[3]}`, body: 'Historical text', timestamp: 1700000000 }]), total: state.messages?.length ?? 1 };
+    }
   } else if (endpoint === 'channels') { status = state.channelStatus ?? 501; result = status === 200 ? [{ id: '123@newsletter', name: 'News' }] : { message: 'Not supported by this engine' }; }
   else if (endpoint === 'status') result = { statuses: state.statuses ?? [] };
   else if (endpoint === 'contacts') result = [];
@@ -452,4 +457,90 @@ test('reset and directory writes require a single account', async () => {
   while (service.getGlobalSyncJob()?.running && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+});
+
+test('concurrent account history syncs share a single gateway pass', async () => {
+  const hold = { started: deferred(), release: deferred() };
+  const { account, state } = fixture({ holdMessages: hold });
+  const first = service.syncAccountHistory(account.id);
+  await hold.started.promise;
+  const second = service.syncAccountHistory(account.id);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(state.calls.filter((c) => c.endpoint === 'chats').length, 1, 'a second request must reuse the running sync');
+  assert.equal(state.calls.filter((c) => c.endpoint === 'messages').length, 1);
+  hold.release.resolve();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1, r2);
+  assert.deepEqual(r1, { conversations: 1, messages: 1, failed: 0 });
+  assert.equal(service.listConversations(account.id)[0].unread, 0);
+  state.holdMessages = null;
+  await service.syncAccountHistory(account.id);
+  assert.equal(state.calls.filter((c) => c.endpoint === 'messages').length, 2, 'the dedupe entry is released after completion');
+});
+
+test('account history sync stays quiet and keeps the saved contact name', async () => {
+  const { account, state } = fixture({
+    chats: [{ id: jid, name: 'Gateway Name', timestamp: 1700000000, unreadCount: 9 }],
+    messages: [{ id: 'q-1', waMessageId: 'quiet-1', body: 'Quiet history', timestamp: 1700000000 }],
+  });
+  const conv = service.ensureConversation(account.id, jid, 'Saved Name');
+  db.prepare('UPDATE contacts SET is_my_contact = 1 WHERE id = ?').run(conv.contact_id);
+  db.prepare('UPDATE conversations SET unread = 4 WHERE id = ?').run(conv.id);
+  const res = await service.syncAccountHistory(account.id);
+  assert.equal(res.failed, 0);
+  const after = service.listConversations(account.id)[0];
+  assert.equal(after.unread, 4, 'history sync must keep the local unread count and ignore gateway unreadCount');
+  assert.equal(after.contact.name, 'Saved Name', 'saved contact names must not be overwritten by history sync');
+  assert.equal(service.listMessages(conv.id).length, 1);
+  assert.ok(state.calls.some((c) => c.endpoint === 'messages'));
+
+  const fresh = fixture({
+    chats: [{ id: jid, name: 'Fresh chat', timestamp: 1700000000, unreadCount: 12 }],
+    messages: [{ id: 'f-1', waMessageId: 'fresh-1', body: 'First import', timestamp: 1700000000 }],
+  });
+  await service.syncAccountHistory(fresh.account.id);
+  const imported = service.listConversations(fresh.account.id)[0];
+  assert.equal(imported.unread, 0, 'a first history import must not mark every chat unread');
+});
+
+test('global sync catches up a completed conversation with one recent page and stays quiet', async () => {
+  const { account, state } = fixture({
+    messages: [{ id: 'new-1', waMessageId: 'recent-1', body: 'Recent only', timestamp: 1700000500 }],
+  });
+  const conv = service.ensureConversation(account.id, jid, 'Done chat');
+  db.prepare("UPDATE conversations SET sync_status = 'complete', sync_total = 500, sync_fetched = 500, last_synced_at = ? WHERE id = ?").run(Date.now() - 60000, conv.id);
+  const job = service.startGlobalSync(account.id);
+  const deadline = Date.now() + 5000;
+  while (service.getGlobalSyncJob(account.id)?.running && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const done = service.getGlobalSyncJob(account.id);
+  assert.equal(done.running, false);
+  assert.equal(done.failed, 0);
+  assert.equal(done.messages, 1);
+  assert.equal(service.listMessages(conv.id).some((m) => m.waMessageId === 'recent-1'), true);
+  assert.equal(service.listConversations(account.id)[0].unread, 0);
+  const pageReads = state.calls.filter((c) => c.endpoint === 'messages');
+  assert.equal(pageReads.length, 1, 'a completed conversation reads only its newest page');
+  assert.equal(new URLSearchParams(pageReads[0].query).get('limit'), '100');
+  assert.equal(new URLSearchParams(pageReads[0].query).get('after'), null);
+});
+
+test('global sync counts failed chats, keeps running state accurate and never touches other accounts', async () => {
+  const a = fixture({ chats: [], failMessages: 400 });
+  const b = fixture({ chats: [] });
+  service.ensureConversation(a.account.id, jid, 'Failing chat');
+  service.ensureConversation(b.account.id, '15550008099@c.us', 'Other account');
+  const res = await app.inject({ method: 'POST', url: '/api/sync-all', payload: { accountId: a.account.id } });
+  assert.equal(res.statusCode, 200, res.body);
+  const deadline = Date.now() + 5000;
+  while (service.getGlobalSyncJob(a.account.id)?.running && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const job = service.getGlobalSyncJob(a.account.id);
+  assert.equal(job.running, false, 'finally must reset running even when every chat fails');
+  assert.equal(job.failed, 1);
+  assert.match(String(job.lastError ?? ''), /400|messages|读取|同步/);
+  assert.equal(job.completed, 1);
+  assert.equal(b.state.calls.length, 0, 'another account is never synced or probed');
 });

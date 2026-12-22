@@ -4,7 +4,7 @@ import { del, get, getApiBase, getToken, post, put } from '../api';
 import { mediaTicketQuery } from '../mediaTicket';
 import type { Account, Conversation } from '../types';
 import { formatPhone } from '../contact';
-import { Avatar, Field, Sheet } from './ui';
+import { Avatar, Field, Sheet, Switch } from './ui';
 import { emojiCatalog } from './EmojiPicker';
 import { copyToClipboard } from '../clipboard';
 
@@ -1700,17 +1700,17 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 {bulkContents.map((c) => (
                   <div key={c.id} className={`settings-card bulk-content ${c.enabled === false ? 'off' : ''}`}>
                     <div className="card-head">
-                      <label className="bulk-content-check">
-                        <input
-                          type="checkbox"
+                      <div className="bulk-content-check">
+                        <Switch
                           checked={c.enabled !== false}
-                          onChange={(e) => {
+                          ariaLabel={c.enabled !== false ? '停用这条群发内容' : '启用这条群发内容'}
+                          onChange={(next) => {
                             markBulkDirty(c.id);
-                            setBulkContents((prev) => prev.map((x) => (x.id === c.id ? { ...x, enabled: e.target.checked } : x)));
+                            setBulkContents((prev) => prev.map((x) => (x.id === c.id ? { ...x, enabled: next } : x)));
                           }}
                         />
                         <span className="badge-soft">{c.enabled !== false ? '启用' : '停用'}</span>
-                      </label>
+                      </div>
                       {c.media_name && <span className="badge-soft">🧷 {c.media_name}</span>}
                       <div className="card-actions">
                         <button className="btn-mini" disabled={bulkBusy} onClick={() => void saveBulkContent(c)}>
@@ -1947,14 +1947,14 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 <div className="settings-card">
                   <div className="card-head">
                     <div className="card-title"><strong>自定义号码（可选）</strong></div>
-                    <label className="bulk-content-check">
-                      <input
-                        type="checkbox"
+                    <div className="bulk-content-check">
+                      <Switch
                         checked={bulkCustomEnabled}
-                        onChange={(e) => setBulkCustomEnabled(e.target.checked)}
+                        ariaLabel={bulkCustomEnabled ? '停用自定义号码' : '启用自定义号码'}
+                        onChange={(next) => setBulkCustomEnabled(next)}
                       />
                       <span className="badge-soft">{bulkCustomEnabled ? '启用' : '未启用'}</span>
-                    </label>
+                    </div>
                   </div>
                   <textarea
                     className="input textarea bulk-custom-numbers"
@@ -2161,16 +2161,11 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 </div>
                 <div className="kv">
                   <span>对好友显示在线</span>
-                  <button
-                    type="button"
-                    className={`switch ${presenceOn ? 'on' : ''}`}
-                    role="switch"
-                    aria-checked={presenceOn}
-                    aria-label="对好友显示在线"
-                    onClick={() => void togglePresence()}
-                  >
-                    <span />
-                  </button>
+                  <Switch
+                    checked={presenceOn}
+                    ariaLabel="对好友显示在线"
+                    onChange={() => void togglePresence()}
+                  />
                 </div>
                 <p className="field-hint">关闭后账号在 WhatsApp 上显示为离线，但仍可正常收发消息。</p>
                 <div className="feature-action-row">

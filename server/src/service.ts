@@ -6,7 +6,7 @@ import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSender, lookupStoredSenders } from './openwa-media.js';
 import { parseMessageContent, parseQuotedMessage } from './message-content.js';
 import { normalizeVoiceForWhatsApp } from './voice-normalize.js';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, readdirSync, statSync, utimesSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, readdirSync, statSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { previewReady, writeImagePreview } from './media-preview.js';
@@ -142,7 +142,7 @@ export function archiveAccount(id: string) {
   if (!row) throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
   if (Number((row as any).archived) === 1) return;
   resetAccountStatusHistory(id);
-  db.prepare('UPDATE accounts SET archived = 1, archived_at = ?, status = ? WHERE id = ?').run(Date.now(), 'archived', id);
+  db.prepare('UPDATE accounts SET archived = 1, archived_at = ?, status = ?, backup_meta = NULL WHERE id = ?').run(Date.now(), 'archived', id);
   // An archived account must not keep a live WhatsApp device or receive
   // webhooks; ingest() also guards on the archived flag.
   void logoutAccount(id, true);
@@ -151,25 +151,341 @@ export function archiveAccount(id: string) {
   getDb().prepare("UPDATE staff_users SET account_id = '' WHERE account_id = ?").run(id);
 }
 
+export type BackupOptions = {
+  /** Text / chat history (non-media messages and rich cards). */
+  text: boolean;
+  image: boolean;
+  video: boolean;
+  audio: boolean;
+  file: boolean;
+};
+
+interface ManualBackupMeta {
+  kind: 'manual';
+  createdAt: number;
+  sourceAccountId: string;
+  sourceName: string;
+  options: BackupOptions;
+  counts: {
+    conversations: number;
+    messages: number;
+    mediaFiles: number;
+    mediaBytes: number;
+    missingMedia: number;
+    skippedByOption: number;
+  };
+}
+
+function normalizeBackupOptions(input: any): BackupOptions {
+  const raw = input && typeof input === 'object' ? input : {};
+  return {
+    text: raw.text !== false,
+    image: raw.image !== false,
+    video: raw.video !== false,
+    audio: raw.audio !== false,
+    file: raw.file !== false,
+  };
+}
+
+function parseBackupMeta(raw: string | null | undefined): ManualBackupMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.kind !== 'manual') return null;
+    return {
+      kind: 'manual',
+      createdAt: Number(parsed.createdAt) || Date.now(),
+      sourceAccountId: String(parsed.sourceAccountId ?? ''),
+      sourceName: String(parsed.sourceName ?? ''),
+      options: normalizeBackupOptions(parsed.options),
+      counts: {
+        conversations: Number(parsed.counts?.conversations) || 0,
+        messages: Number(parsed.counts?.messages) || 0,
+        mediaFiles: Number(parsed.counts?.mediaFiles) || 0,
+        mediaBytes: Number(parsed.counts?.mediaBytes) || 0,
+        missingMedia: Number(parsed.counts?.missingMedia) || 0,
+        skippedByOption: Number(parsed.counts?.skippedByOption) || 0,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function backupMediaKey(messageId: string): string {
+  return String(messageId).replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+function backupCategoryForMessage(type: string, filename: string | null | undefined, mimetype: string | null | undefined): keyof BackupOptions {
+  const t = normalizedMediaType(type, filename, mimetype);
+  if (t === 'image' || t === 'sticker' || t === 'gif') return 'image';
+  if (t === 'video') return 'video';
+  if (isAudioType(t)) return 'audio';
+  if (t === 'document' || t === 'file' || MEDIA_TYPES.has(t)) return 'file';
+  return 'text';
+}
+
+/** Inserts a row copying every column except the explicitly overridden keys. */
+function insertCopiedRow(db: ReturnType<typeof getDb>, table: string, row: Record<string, any>, overrides: Record<string, any>): void {
+  const columns = (db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]).map((c) => c.name);
+  const keys = columns.filter((name) => !(name in overrides) && row[name] !== undefined);
+  for (const name of Object.keys(overrides)) if (!keys.includes(name)) keys.push(name);
+  const sql = `INSERT INTO ${table} (${keys.map((k) => `"${k}"`).join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`;
+  db.prepare(sql).run(...keys.map((key) => (key in overrides ? overrides[key] : row[key] ?? null)));
+}
+
+/**
+ * Manual backup: copies one active account's selected content into a new
+ * archived account snapshot. The copy is self-contained (rows get fresh ids
+ * and cached media bytes are duplicated), so later changes or deletion of the
+ * source account never mutate the backup. The snapshot account is read-only
+ * until restored as an active account.
+ */
+export function createManualBackup(accountId: string, rawOptions?: any) {
+  const db = getDb();
+  const source = accountRow(accountId);
+  if (!source) throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
+  if (Number(source.archived) === 1) {
+    throw Object.assign(new Error('备份账号为只读，不能再作为来源备份'), { code: 'ACCOUNT_ARCHIVED' });
+  }
+  const options = normalizeBackupOptions(rawOptions);
+  if (!options.text && !options.image && !options.video && !options.audio && !options.file) {
+    throw Object.assign(new Error('请至少选择一项要备份的内容'), { code: 'BAD_REQUEST' });
+  }
+  const now = Date.now();
+  const sourceName = String(source.name || '').trim() || '账号';
+  const backupName = `${sourceName.slice(0, 97)}备份`;
+  const newAccountId = uid('acc');
+  const counts = {
+    conversations: 0,
+    messages: 0,
+    mediaFiles: 0,
+    mediaBytes: 0,
+    missingMedia: 0,
+    skippedByOption: 0,
+  };
+
+  let sourceConfig: Record<string, any> = {};
+  try {
+    sourceConfig = JSON.parse(source.config_json || '{}');
+  } catch {
+    sourceConfig = {};
+  }
+  const snapshotConfig = source.provider === 'openwa'
+    ? { baseUrl: sourceConfig.baseUrl ?? '', apiKey: sourceConfig.apiKey ?? '', sessionId: '' }
+    : { ...sourceConfig, sessionId: '' };
+
+  const cacheDir = path.join(config.dataDir, 'media-cache');
+  const previewDir = path.join(config.dataDir, 'media-preview');
+
+  const conversations = db
+    .prepare('SELECT * FROM conversations WHERE account_id = ? ORDER BY last_message_at DESC')
+    .all(accountId) as unknown as Record<string, any>[];
+  const messagesStmt = db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC');
+  const receiptsStmt = db.prepare('SELECT * FROM message_receipts WHERE message_id = ?');
+
+  db.exec('BEGIN');
+  try {
+    const contactMap = new Map<string, string>();
+    const labelMap = new Map<string, string>();
+    for (const label of db.prepare('SELECT * FROM local_labels WHERE account_id = ?').all(accountId) as unknown as Record<string, any>[]) {
+      const nextId = uid('ll');
+      labelMap.set(String(label.id), nextId);
+      insertCopiedRow(db, 'local_labels', label, { id: nextId, account_id: newAccountId });
+    }
+
+    for (const conv of conversations) {
+      const allMessages = messagesStmt.all(conv.id) as unknown as Record<string, any>[];
+      const kept: Record<string, any>[] = [];
+      for (const message of allMessages) {
+        const category = backupCategoryForMessage(String(message.type ?? 'text'), message.filename, message.mimetype);
+        if (!options[category]) {
+          counts.skippedByOption += 1;
+          continue;
+        }
+        kept.push(message);
+      }
+      if (kept.length === 0) continue;
+
+      const oldContactId = String(conv.contact_id);
+      let newContactId = contactMap.get(oldContactId);
+      if (!newContactId) {
+        const contact = db.prepare('SELECT * FROM contacts WHERE id = ?').get(oldContactId) as unknown as Record<string, any> | undefined;
+        if (!contact) continue;
+        newContactId = uid('ct');
+        contactMap.set(oldContactId, newContactId);
+        insertCopiedRow(db, 'contacts', contact, { id: newContactId, account_id: newAccountId });
+      }
+
+      const newConvId = uid('conv');
+      const lastKeptAt = kept.reduce((max, m) => Math.max(max, Number(m.created_at) || 0), 0);
+      insertCopiedRow(db, 'conversations', conv, {
+        id: newConvId,
+        account_id: newAccountId,
+        contact_id: newContactId,
+        unread: 0,
+        read_rowid: 0,
+        sync_status: null,
+        sync_total: 0,
+        sync_fetched: 0,
+        last_synced_at: null,
+        last_message_at: lastKeptAt || Number(conv.last_message_at) || 0,
+      });
+      counts.conversations += 1;
+
+      for (const [oldLabelId, labelId] of labelMap) {
+        if (db.prepare('SELECT 1 FROM conversation_local_labels WHERE conversation_id = ? AND label_id = ?').get(conv.id, oldLabelId)) {
+          db.prepare('INSERT OR IGNORE INTO conversation_local_labels (conversation_id, label_id, created_at) VALUES (?,?,?)')
+            .run(newConvId, labelId, now);
+        }
+      }
+
+      for (const message of kept) {
+        const oldMessageId = String(message.id);
+        const newMessageId = uid('m');
+        insertCopiedRow(db, 'messages', message, {
+          id: newMessageId,
+          conversation_id: newConvId,
+          account_id: newAccountId,
+        });
+        counts.messages += 1;
+
+        for (const receipt of receiptsStmt.all(oldMessageId) as unknown as Record<string, any>[]) {
+          insertCopiedRow(db, 'message_receipts', receipt, { message_id: newMessageId });
+        }
+
+        const category = backupCategoryForMessage(String(message.type ?? 'text'), message.filename, message.mimetype);
+        if (category === 'text') continue;
+        const sourceKey = backupMediaKey(oldMessageId);
+        const destKey = backupMediaKey(newMessageId);
+        const sourceBin = path.join(cacheDir, `${sourceKey}.bin`);
+        const sourceMeta = path.join(cacheDir, `${sourceKey}.json`);
+        const sourcePreview = path.join(previewDir, `${sourceKey}.jpg`);
+        let copied = false;
+        if (existsSync(sourceBin)) {
+          try {
+            if (!existsSync(cacheDir)) mkdirSync(cacheDir, { recursive: true });
+            const bytes = readFileSync(sourceBin);
+            const destBin = path.join(cacheDir, `${destKey}.bin`);
+            writeFileSync(destBin, bytes);
+            let metaText: string;
+            if (existsSync(sourceMeta)) metaText = readFileSync(sourceMeta, 'utf8');
+            else metaText = JSON.stringify({ contentType: message.mimetype || 'application/octet-stream', at: now });
+            writeFileSync(path.join(cacheDir, `${destKey}.json`), metaText);
+            counts.mediaFiles += 1;
+            counts.mediaBytes += bytes.length;
+            copied = true;
+            if (existsSync(sourcePreview)) {
+              if (!existsSync(previewDir)) mkdirSync(previewDir, { recursive: true });
+              const preview = readFileSync(sourcePreview);
+              writeFileSync(path.join(previewDir, `${destKey}.jpg`), preview);
+              counts.mediaBytes += preview.length;
+            }
+          } catch {
+            copied = false;
+          }
+        }
+        if (!copied) counts.missingMedia += 1;
+      }
+    }
+
+    const meta: ManualBackupMeta = {
+      kind: 'manual',
+      createdAt: now,
+      sourceAccountId: accountId,
+      sourceName,
+      options,
+      counts,
+    };
+    db.prepare(
+      'INSERT INTO accounts (id, name, provider, config_json, status, created_at, archived, archived_at, backup_meta) VALUES (?,?,?,?,?,?,?,?,?)',
+    ).run(
+      newAccountId,
+      backupName,
+      source.provider,
+      JSON.stringify(snapshotConfig),
+      'archived',
+      now,
+      1,
+      now,
+      JSON.stringify(meta),
+    );
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+
+  return listArchivedAccounts().find((row) => row.id === newAccountId) ?? null;
+}
+
 /** Brings an archived account back (reconnect by scanning the QR again). */
 export function restoreAccount(id: string) {
-  const row = getDb().prepare('SELECT * FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id) as any;
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id) as unknown as AccountRow | undefined;
   if (!row) throw Object.assign(new Error('归档账号不存在'), { code: 'NOT_FOUND' });
   resetAccountStatusHistory(id);
-  getDb().prepare("UPDATE accounts SET archived = 0, archived_at = NULL, status = 'disconnected' WHERE id = ?").run(id);
+  const meta = parseBackupMeta(row.backup_meta);
+  if (!meta) {
+    db.prepare("UPDATE accounts SET archived = 0, archived_at = NULL, status = 'disconnected' WHERE id = ?").run(id);
+    return;
+  }
+  // A manual snapshot becomes a normal account again: restore the source
+  // remark name (with a suffix if an active account already uses it) and keep
+  // only connection defaults so Connect creates a fresh gateway session.
+  const baseName = (meta.sourceName || row.name.replace(/备份$/, '')).trim() || '账号';
+  const clash = db
+    .prepare('SELECT 1 FROM accounts WHERE COALESCE(archived, 0) = 0 AND name = ? AND id != ?')
+    .get(baseName, id);
+  const restoredName = (clash ? `${baseName}（恢复）` : baseName).slice(0, 100);
+  let snapshotConfig: Record<string, any> = {};
+  try {
+    snapshotConfig = JSON.parse(row.config_json || '{}');
+  } catch {
+    snapshotConfig = {};
+  }
+  if (row.provider === 'openwa') {
+    if (!snapshotConfig.baseUrl) snapshotConfig.baseUrl = getSetting('gateway_base_url', '');
+    if (!snapshotConfig.apiKey) snapshotConfig.apiKey = getSetting('gateway_api_key', '');
+  }
+  snapshotConfig.sessionId = '';
+  db.prepare(
+    "UPDATE accounts SET archived = 0, archived_at = NULL, backup_meta = NULL, name = ?, config_json = ?, status = 'disconnected' WHERE id = ?",
+  ).run(restoredName, JSON.stringify(snapshotConfig), id);
 }
 
 export function listArchivedAccounts() {
   const db = getDb();
-  const rows = db.prepare('SELECT id, name, provider, status, archived_at FROM accounts WHERE COALESCE(archived, 0) = 1 ORDER BY archived_at DESC').all() as any[];
-  return rows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    provider: row.provider,
-    archivedAt: row.archived_at,
-    conversations: Number((db.prepare('SELECT COUNT(*) AS n FROM conversations WHERE account_id = ?').get(row.id) as any).n),
-    messages: Number((db.prepare('SELECT COUNT(*) AS n FROM messages WHERE account_id = ?').get(row.id) as any).n),
-  }));
+  const rows = db.prepare('SELECT id, name, provider, status, archived_at, backup_meta FROM accounts WHERE COALESCE(archived, 0) = 1 ORDER BY archived_at DESC').all() as any[];
+  return rows.map((row) => {
+    const meta = parseBackupMeta(row.backup_meta);
+    const conversations = Number((db.prepare('SELECT COUNT(*) AS n FROM conversations WHERE account_id = ?').get(row.id) as any).n);
+    const messages = Number((db.prepare('SELECT COUNT(*) AS n FROM messages WHERE account_id = ?').get(row.id) as any).n);
+    return {
+      id: row.id,
+      name: row.name,
+      provider: row.provider,
+      archivedAt: row.archived_at,
+      backupAt: meta?.createdAt ?? row.archived_at ?? null,
+      kind: meta ? 'manual' : 'auto',
+      sourceName: meta?.sourceName || row.name,
+      options: meta?.options ?? { text: true, image: true, video: true, audio: true, file: true },
+      counts: meta?.counts ?? {
+        conversations,
+        messages,
+        mediaFiles: 0,
+        mediaBytes: 0,
+        missingMedia: 0,
+        skippedByOption: 0,
+      },
+      conversations,
+      messages,
+    };
+  });
 }
 
 /** Hard-purge of one archived account: chat rows go away for good. */
@@ -2202,6 +2518,8 @@ export interface GlobalSyncJob {
   accountName: string;
   total: number;
   completed: number;
+  failed: number;
+  lastError?: string;
   messages: number;
   deduped?: number;
   currentConversationId: string | null;
@@ -2269,20 +2587,72 @@ export async function discoverAccountChats(
   return { found: chats.length, created, updated };
 }
 
-/** Syncs every openwa conversation that is not complete yet, one after another. */
+/** Chat id candidates for history reads; LID chats never probe a phone dialect. */
+function historyChatCandidates(waChatId: string): string[] {
+  const digits = /@(?:c\.us|s\.whatsapp\.net)$/i.test(waChatId) ? waChatId.replace(/@.*$/, '') : '';
+  return [
+    waChatId,
+    digits ? `${digits}@c.us` : '',
+    digits ? `${digits}@s.whatsapp.net` : '',
+  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
+}
+
+/**
+ * Incremental catch-up for a conversation whose full history walk already
+ * finished. Pulls only the newest page (one gateway read, instead of walking
+ * the whole history again) and ingests any missed messages quietly.
+ */
+async function syncCompletedConversationRecent(conversationId: string, limit = 100): Promise<number> {
+  const db = getDb();
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as unknown as ConversationRow | undefined;
+  if (!conv) return 0;
+  const account = accountRow(conv.account_id);
+  if (!account || Number(account.archived) === 1 || account.provider !== 'openwa') return 0;
+  const pa = toProviderAccount(account);
+  const sessionId = String(pa.config.sessionId ?? '');
+  if (!sessionId) return 0;
+  const { listMessagesPage } = await import('./providers/openwa.js');
+  let page: Awaited<ReturnType<typeof listMessagesPage>> | null = null;
+  for (const candidate of historyChatCandidates(conv.wa_chat_id)) {
+    const result = await listMessagesPage(pa, sessionId, candidate, limit, 0);
+    if (result.messages.length > 0 || result.total > 0) {
+      page = result;
+      break;
+    }
+    page ??= result;
+  }
+  if (!page) return 0;
+  // The conversation may have been removed while the gateway read was in flight.
+  if (!db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) return 0;
+  let inserted = 0;
+  for (const m of page.messages) {
+    const event = storedMessageEvent(m, conv.wa_chat_id, Boolean(conv.is_group));
+    if (!event.text) continue;
+    const result = ingest(conv.account_id, event, { silent: true, translate: false, history: true });
+    if (result) inserted += 1;
+  }
+  db.prepare('UPDATE conversations SET last_synced_at = ? WHERE id = ?').run(Date.now(), conversationId);
+  if (inserted > 0) {
+    broadcast({ type: 'history.synced', accountId: conv.account_id, conversationId, messages: inserted });
+  }
+  return inserted;
+}
+
+/**
+ * Manual account sync job: discovers chats, walks every unfinished history,
+ * pulls a lightweight delta for already-complete chats, then refreshes the
+ * directory and dedupes. Runs in the background with per-chat progress and
+ * failure counts; each conversation only runs one job at a time.
+ */
 export function startGlobalSync(accountId: string): GlobalSyncJob {
   const targetAccount = String(accountId ?? '').trim();
   const existing = globalSyncJobs.get(targetAccount);
   if (existing?.running) return existing;
-  const openwaAccounts = listAccounts().filter(
-    (a) => a.provider === 'openwa' && a.id === targetAccount,
-  );
-  if (openwaAccounts.length === 0) {
+  const account = listAccounts().find((a) => a.provider === 'openwa' && a.id === targetAccount);
+  if (!account) {
     throw Object.assign(new Error('请指定要同步的 OpenWA 账号'), { code: 'BAD_REQUEST' });
   }
-  const account = openwaAccounts[0];
   const db = getDb();
-  const openwaIds = new Set([account.id]);
 
   const job: GlobalSyncJob = {
     running: true,
@@ -2290,6 +2660,7 @@ export function startGlobalSync(accountId: string): GlobalSyncJob {
     accountName: account.name,
     total: 0,
     completed: 0,
+    failed: 0,
     messages: 0,
     currentConversationId: null,
     currentName: null,
@@ -2300,64 +2671,75 @@ export function startGlobalSync(accountId: string): GlobalSyncJob {
   broadcast({ type: 'sync.all', accountId: account.id, job });
 
   void (async () => {
-    // Discover chats first: the account may have hundreds of chats while only a few dozen
-    // conversations were created previously. This is what makes them appear in the list.
-    const limit = Number(getSetting('chat_sync_limit', '500')) || 500;
-    for (const account of openwaAccounts) {
+    try {
+      // Discover chats first: the account may have hundreds of chats while only
+      // a few dozen conversations were created previously. This is what makes
+      // them appear in the list.
+      const limit = Number(getSetting('chat_sync_limit', '500')) || 500;
       job.currentName = `正在获取对话列表：${account.name}`;
       broadcast({ type: 'sync.all', accountId: job.accountId, job });
       try {
         await discoverAccountChats(account.id, limit);
-      } catch {
-        /* one account failing must not stop the rest */
+      } catch (e: any) {
+        job.lastError = `获取对话列表失败：${e?.message ?? e}`;
       }
-    }
 
-    const rows = db
-      .prepare(
-        `SELECT c.id, c.account_id, c.sync_status, ct.name AS contact_name
-         FROM conversations c JOIN contacts ct ON ct.id = c.contact_id`,
-      )
-      .all() as unknown as { id: string; account_id: string; sync_status: string | null; contact_name: string }[];
-    const targets = rows.filter((r) => openwaIds.has(r.account_id));
-    job.total = targets.length;
-    job.currentName = null;
-    broadcast({ type: 'sync.all', accountId: job.accountId, job });
-
-    for (const row of targets) {
-      job.currentConversationId = row.id;
-      job.currentName = row.contact_name;
+      const targets = db
+        .prepare(
+          `SELECT c.id, c.account_id, c.sync_status, ct.name AS contact_name
+           FROM conversations c JOIN contacts ct ON ct.id = c.contact_id
+           WHERE c.account_id = ?`,
+        )
+        .all(account.id) as unknown as { id: string; account_id: string; sync_status: string | null; contact_name: string }[];
+      job.total = targets.length;
+      job.currentName = null;
       broadcast({ type: 'sync.all', accountId: job.accountId, job });
-      try {
-        if (row.sync_status === 'complete') {
-          // Completed chats: still refresh name / avatar / verified name / number.
-          await refreshConversationContact(row.id);
-        } else {
-          const sub = await startFullConversationSync(row.id);
-          const promise = syncPromises.get(row.id);
-          if (promise) await promise;
-          job.messages += sub.inserted;
+
+      for (const row of targets) {
+        job.currentConversationId = row.id;
+        job.currentName = row.contact_name;
+        broadcast({ type: 'sync.all', accountId: job.accountId, job });
+        try {
+          if (row.sync_status === 'complete') {
+            // Completed chats: pull only the newest page so missed messages are
+            // caught up without re-walking the whole history, then refresh the
+            // contact/avatar metadata as before.
+            job.messages += await syncCompletedConversationRecent(row.id);
+            await refreshConversationContact(row.id);
+          } else {
+            const sub = await startFullConversationSync(row.id);
+            const promise = syncPromises.get(row.id);
+            if (promise) await promise;
+            if (sub.status === 'error') {
+              job.failed += 1;
+              job.lastError = sub.error || job.lastError;
+            } else if (sub.status === 'done') {
+              job.messages += sub.inserted;
+            }
+          }
+        } catch (e: any) {
+          // Keep going: one bad chat must not stop the rest, but report it.
+          job.failed += 1;
+          job.lastError = e?.message ?? String(e);
         }
-      } catch {
-        /* keep going: one bad chat must not stop the rest */
+        job.completed += 1;
+        broadcast({ type: 'sync.all', accountId: job.accountId, job });
       }
-      job.completed += 1;
-      broadcast({ type: 'sync.all', accountId: job.accountId, job });
-    }
-    for (const accountId of openwaIds) {
       try {
-        await refreshAccountDirectory(accountId);
-        job.deduped = (job.deduped ?? 0) + (await dedupeAccountConversations(accountId));
-      } catch {
-        /* directory refresh is best effort */
+        await refreshAccountDirectory(account.id);
+        job.deduped = (job.deduped ?? 0) + (await dedupeAccountConversations(account.id));
+      } catch (e: any) {
+        if (!job.lastError) job.lastError = e?.message ?? String(e);
       }
+    } catch (e: any) {
+      job.lastError = e?.message ?? String(e);
+    } finally {
+      job.running = false;
+      job.finishedAt = Date.now();
+      job.currentConversationId = null;
+      job.currentName = null;
       broadcast({ type: 'sync.all', accountId: job.accountId, job });
     }
-    job.running = false;
-    job.finishedAt = Date.now();
-    job.currentConversationId = null;
-    job.currentName = null;
-    broadcast({ type: 'sync.all', accountId: job.accountId, job });
   })();
 
   return job;
@@ -5096,10 +5478,11 @@ function toHit(r: SearchRow) {
  * too) and falls back to LIKE — which cannot use an index and degrades to a
  * full scan — only for very short queries or if the index is unavailable.
  */
-export function searchMessages(query: string, accountId?: string) {
+export function searchMessages(query: string, accountId?: string, opts: { includeArchived?: boolean } = {}) {
   const q = query.trim();
   if (!q) return [];
   const db = getDb();
+  const includeArchived = opts.includeArchived ? 1 : 0;
 
   // trigram needs at least 3 characters to form a single token.
   if (hasFts() && q.length >= 3) {
@@ -5116,11 +5499,11 @@ export function searchMessages(query: string, accountId?: string) {
            JOIN contacts ct ON ct.id = c.contact_id
            JOIN accounts a ON a.id = c.account_id
            WHERE messages_fts MATCH ?
-             AND COALESCE(a.archived, 0) = 0
+             AND (? = 1 OR COALESCE(a.archived, 0) = 0)
              AND (? IS NULL OR c.account_id = ?)
            ORDER BY m.created_at DESC LIMIT 80`,
         )
-        .all(match, accountId ?? null, accountId ?? null) as unknown as SearchRow[];
+        .all(match, includeArchived, accountId ?? null, accountId ?? null) as unknown as SearchRow[];
       if (rows.length > 0) return rows.map(toHit);
     } catch {
       /* fall through to LIKE */
@@ -5139,11 +5522,11 @@ export function searchMessages(query: string, accountId?: string) {
        JOIN contacts ct ON ct.id = c.contact_id
        JOIN accounts a ON a.id = c.account_id
        WHERE (m.text LIKE ? ESCAPE '\\' OR m.translation LIKE ? ESCAPE '\\')
-         AND COALESCE(a.archived, 0) = 0
+         AND (? = 1 OR COALESCE(a.archived, 0) = 0)
          AND (? IS NULL OR c.account_id = ?)
        ORDER BY m.created_at DESC LIMIT 80`,
     )
-    .all(like, like, accountId ?? null, accountId ?? null) as unknown as SearchRow[];
+    .all(like, like, includeArchived, accountId ?? null, accountId ?? null) as unknown as SearchRow[];
   return rows.map(toHit);
 }
 
@@ -6671,13 +7054,29 @@ export async function transcribeMessage(messageId: string, opts: { priority?: Ai
   }
 }
 
+const accountHistorySyncs = new Map<string, Promise<{ conversations: number; messages: number; failed: number }>>();
+
 /** Pulls chats + recent messages from the OpenWA gateway into our DB (no translation). */
 export async function syncAccountHistory(
   accountId: string,
   opts: { chatLimit?: number; messagesPerChat?: number } = {},
-) {
+): Promise<{ conversations: number; messages: number; failed: number }> {
+  const existing = accountHistorySyncs.get(accountId);
+  if (existing) return existing;
+  const run = runAccountHistorySync(accountId, opts).finally(() => {
+    if (accountHistorySyncs.get(accountId) === run) accountHistorySyncs.delete(accountId);
+  });
+  accountHistorySyncs.set(accountId, run);
+  return run;
+}
+
+async function runAccountHistorySync(
+  accountId: string,
+  opts: { chatLimit?: number; messagesPerChat?: number } = {},
+): Promise<{ conversations: number; messages: number; failed: number }> {
   const row = accountRow(accountId);
   if (!row) throw new Error('账号不存在');
+  if (Number(row.archived) === 1) throw Object.assign(new Error('备份账号为只读，不能同步'), { code: 'ACCOUNT_ARCHIVED' });
   if (row.provider !== 'openwa') throw new Error('仅 OpenWA 账号支持同步历史');
   const pa = toProviderAccount(row);
   const sessionId = String(pa.config.sessionId ?? '');
@@ -6699,14 +7098,15 @@ export async function syncAccountHistory(
   }
 
   const db = getDb();
-  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const relevant = chats.filter((c: any) => !/status|broadcast|channel/i.test(String(c?.kind ?? '')));
   let conversations = 0;
   let inserted = 0;
   let failed = 0;
   const avatarIds: string[] = [];
 
-  // Sequential on purpose: OpenWA's default limiter is 10 req/s and 100 req/min.
+  // Sequential on purpose. Each read still goes through the shared gateway
+  // pacing queue (OPENWA_READ_INTERVAL_MS); do not add a second fixed sleep
+  // here or long account syncs get ~20% slower for nothing.
   for (const chat of relevant) {
     const chatId = String(chat?.id ?? '');
     if (!chatId) continue;
@@ -6736,7 +7136,11 @@ export async function syncAccountHistory(
       }
     }
     if (rawName && !/^\d+$/.test(rawName)) {
-      db.prepare('UPDATE contacts SET name = ? WHERE id = ?').run(rawName, conv.contact_id);
+      // Never overwrite an address-book / operator-saved contact name.
+      db.prepare("UPDATE contacts SET name = CASE WHEN is_my_contact = 1 AND name != '' THEN name ELSE ? END WHERE id = ?").run(
+        rawName,
+        conv.contact_id,
+      );
     }
     avatarIds.push(chatId);
 
@@ -6760,25 +7164,20 @@ export async function syncAccountHistory(
       failed += 1;
     }
 
-    // Trust the operator's local read state over the gateway's counter, and never
-    // push an empty chat to the top with a fabricated timestamp.
-    const unread = Number(chat?.unreadCount ?? 0) || 0;
+    // History sync is strictly quiet: the gateway's unreadCount is NOT copied
+    // into the local unread badge (otherwise a first sync makes every chat look
+    // unread even though no new message arrived). Keep the operator's existing
+    // unread state unchanged, and never push an empty chat to the top with a
+    // fabricated timestamp.
     const lastAt = maxAt || toMillis(chat?.timestamp) || 0;
     const pinned = chat?.pinned ? 1 : 0;
-    const current = db.prepare('SELECT unread, last_message_at FROM conversations WHERE id = ?').get(conv.id) as
-      | { unread: number; last_message_at: number }
+    const current = db.prepare('SELECT last_message_at FROM conversations WHERE id = ?').get(conv.id) as
+      | { last_message_at: number }
       | undefined;
     if (current) {
-      const nextUnread = current.unread === 0 ? unread : Math.max(current.unread, unread);
       const nextLastAt = lastAt > 0 ? Math.max(current.last_message_at, lastAt) : current.last_message_at;
-      db.prepare('UPDATE conversations SET unread = ?, pinned = ?, last_message_at = ? WHERE id = ?').run(
-        nextUnread,
-        pinned,
-        nextLastAt,
-        conv.id,
-      );
+      db.prepare('UPDATE conversations SET pinned = ?, last_message_at = ? WHERE id = ?').run(pinned, nextLastAt, conv.id);
     }
-    await sleep(160);
   }
 
   // Address-book URLs are optional and can be stale. Resolve every requested
@@ -6794,7 +7193,6 @@ export async function syncAccountHistory(
       if (pics[id]) db.prepare('UPDATE contacts SET avatar = ? WHERE id = ?').run(pics[id], found.contact_id);
       else await refreshConversationContact(found.id).catch(() => {});
     }
-    await sleep(400);
   }
 
   broadcast({ type: 'history.synced', accountId, conversations, messages: inserted });

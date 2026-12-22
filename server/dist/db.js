@@ -285,6 +285,10 @@ function migrate(db) {
     // Archived accounts (admin "backup"): data stays until the backup is purged.
     add('accounts', 'archived', 'INTEGER NOT NULL DEFAULT 0');
     add('accounts', 'archived_at', 'INTEGER');
+    // Manual backups are full copies of one account under a new archived account
+    // row. This column keeps the snapshot options/counts/timestamps; NULL means
+    // the legacy "account deleted -> archived" backup.
+    add('accounts', 'backup_meta', 'TEXT');
     // One-time repair: OpenWA/Baileys mislabels some documents (PDF, zip…) as
     // voice notes. The giveaway is a document placeholder on an audio-typed row.
     // Real voice notes carry '[语音]' or a transcript instead.

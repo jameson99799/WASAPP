@@ -6,7 +6,7 @@
 
 | 表 | 内容 | 增长与清理 |
 |---|---|---|
-| `accounts` / `staff_users` / `auth_sessions` | 账号、员工、登录会话 | 很小；删除账号/员工时清理 |
+| `accounts` / `staff_users` / `auth_sessions` | 账号、员工、登录会话；`accounts` 含归档/手动备份标志 `archived`、`archived_at` 与 `backup_meta`（来源/选项/计数，不含密钥） | 很小；删除账号/员工时清理；备份账号及其副本媒体在「删除备份」或清除归档时释放 |
 | `contacts` | 联系人姓名、`note`（备注）、`avatar`（头像 URL）、语言、LID 等 | 随联系人数量增长；头像/备注变化时由同步和打开会话刷新为最新 |
 | `conversations` | 会话、绑定账号、未读、置顶、静音、归档、已读水位 | 随会话数量增长 |
 | `messages` | 消息正文、发送者、状态、文件元数据、回应等 | 客服台的核心历史，不自动删除；媒体字节不在这里 |
@@ -91,3 +91,11 @@ SQLite 数据库只保存消息正文和元数据，**不保存图片/视频/文
 ## 7. 备份
 
 `node scripts/backup.mjs --media --keep 14` 用 SQLite `VACUUM INTO` 做一致性快照并做 `quick_check`，可选复制媒体/头像缓存，保留最近 14 份。
+
+### 7.1 应用内手动备份（设置 → 备份 → 手动备份）
+
+- **存储位置**：备份不是单独文件，而是 `accounts` 里一条 `archived=1` 的归档账号记录（`backup_meta` 记录 `kind/sourceName/createdAt/options/counts`）+ 换新 id 的 `contacts` / `conversations` / `messages` / `message_receipts` / `conversation_local_labels` 副本；所选内容类型里**当时已缓存**的媒体字节复制到 `server/data/media-cache/<新消息ID>.bin+json` 与 `server/data/media-preview/<新消息ID>.jpg`。全部仍在 `server/data/` 内，跟随 `DATA_DIR`。
+- **不复制什么**：关闭的内容类型整类跳过；从未缓存到服务器的媒体（例如 OpenWA 未开启 `CHAT_MEDIA_ARCHIVE_ENABLED=true`、或旧媒体未再成功下载）不会凭空产生，会计入 `counts.missingMedia` 并在备份卡片提示；源账号的 `sessionId`、工作人员绑定不复制，备份账号 `sessionId=''` 不连接网关、不参与同步/状态探测；`backup_meta` 只记选项与计数，不记密钥。
+- **容量**：每份备份占用 ≈ 所选消息正文（通常几十 KB～几 MB）+ 所选且已缓存媒体的字节数（卡片显示 `mediaFiles` 与 `mediaBytes`）。备份属于归档账号，媒体缓存维护的会话窗口/总量淘汰都会豁免它；需要回收空间时在「设置 → 备份」点「删除备份」（`DELETE /api/archive/:id`），会一并删除该备份的会话/消息/联系人/回执/标签与复制出来的媒体缓存文件，不影响源账号；源账号删除后备份仍然独立存在。
+- **只读与恢复**：服务端对归档账号的所有非 GET 请求返回 `403 ACCOUNT_ARCHIVED`，只有 `POST /api/accounts/:id/restore` 放行；恢复会把该账号改回活动账号、清空 `backup_meta`，名字优先用 `sourceName`（同名账号已存在时加「（恢复）」）；恢复后需重新点「连接」扫码登录，不会自动沿用旧会话。
+- **注意**：备份是创建时刻的快照，之后源账号新收的消息/媒体不会自动进入旧备份；需要更新内容请再创建一份新备份。服务器整机迁移时仍需用上面的 `scripts/backup.mjs --media` 或用 `DATA_DIR` 所在磁盘的快照，把整个 `server/data/`（含 `wa-crm.db`、`media-cache`、`media-preview`）一起带走。

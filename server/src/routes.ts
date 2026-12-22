@@ -63,6 +63,7 @@ import {
   upsertLabel,
   votePoll,
   archiveAccount,
+  createManualBackup,
   restoreAccount,
   deleteGatewaySessionForAccount,
   stopAccountSession,
@@ -193,6 +194,8 @@ const ERROR_STATUS: Record<string, number> = {
   AI_CONFIG_INCOMPLETE: 409,
   NOT_FOUND: 404,
   EMPTY_TEXT: 400,
+  BAD_REQUEST: 400,
+  ACCOUNT_ARCHIVED: 403,
   GATEWAY_RATE_LIMITED: 429,
   GATEWAY_UNSUPPORTED: 501,
 };
@@ -259,6 +262,77 @@ function aiDto(row: AiConfigRow) {
 }
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
+  // Archived accounts double as read-only backups (manual snapshots and
+  // deleted-account archives). Block every mutation that targets one; reads
+  // stay available to the admin, and explicit backup management endpoints
+  // (restore, backup creation, archive purge) keep working.
+  app.addHook('preHandler', async (req, reply) => {
+    const method = String(req.method || '').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+    const path = String((req.raw as any)?.url ?? '').split('?')[0];
+    if (!path.startsWith('/api/')) return;
+    try {
+      if (isStaff(req)) return;
+    } catch {
+      /* auth guard handles unauthenticated requests */
+    }
+    const db = getDb();
+    const isArchived = (id: unknown): boolean => {
+      const value = String(id ?? '').trim();
+      if (!value) return false;
+      try {
+        const row = db.prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(value) as
+          | { a?: number }
+          | undefined;
+        return Number(row?.a) === 1;
+      } catch {
+        return false;
+      }
+    };
+    const denyArchived = () =>
+      reply.code(403).send({ error: '备份为只读，不能修改其中的内容', code: 'ACCOUNT_ARCHIVED' });
+
+    const accountMatch = /^\/api\/accounts\/([^/]+)(?:\/(.*))?$/.exec(path);
+    if (accountMatch) {
+      const id = decodeURIComponent(accountMatch[1]);
+      const rest = accountMatch[2] ?? '';
+      if (method === 'POST' && rest === 'restore') return;
+      if (isArchived(id)) return denyArchived();
+      return;
+    }
+    const convMatch = /^\/api\/conversations\/([^/]+)(?:\/|$)/.exec(path);
+    if (convMatch) {
+      const id = decodeURIComponent(convMatch[1]);
+      const row = db.prepare('SELECT account_id FROM conversations WHERE id = ?').get(id) as
+        | { account_id?: string }
+        | undefined;
+      if (row?.account_id && isArchived(row.account_id)) return denyArchived();
+      return;
+    }
+    const msgMatch = /^\/api\/messages\/([^/]+)(?:\/|$)/.exec(path);
+    if (msgMatch && msgMatch[1] !== 'bulk') {
+      const id = decodeURIComponent(msgMatch[1]);
+      const row = db.prepare('SELECT account_id FROM messages WHERE id = ?').get(id) as
+        | { account_id?: string }
+        | undefined;
+      if (row?.account_id && isArchived(row.account_id)) return denyArchived();
+      return;
+    }
+    const contactMatch = /^\/api\/contacts\/([^/]+)$/.exec(path);
+    if (contactMatch && contactMatch[1] !== 'sync') {
+      const id = decodeURIComponent(contactMatch[1]);
+      const row = db.prepare('SELECT account_id FROM contacts WHERE id = ?').get(id) as
+        | { account_id?: string }
+        | undefined;
+      if (row?.account_id && isArchived(row.account_id)) return denyArchived();
+      return;
+    }
+    // Anything else that names an archived account in the body or query.
+    const bodyAccount = (req.body as any)?.accountId;
+    const queryAccount = (req.query as any)?.accountId;
+    if (isArchived(bodyAccount) || isArchived(queryAccount)) return denyArchived();
+  });
+
   // ---------- auth ----------
   // Brute-force guard for the access key: 5 failures per IP → 15-minute lockout.
   const loginFails = new Map<string, { fails: number; until: number; expiresAt: number }>();
@@ -766,9 +840,32 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/accounts/:id/restore', async (req, reply) => {
     if (isStaff(req)) return denyStaff(reply);
     try {
-      restoreAccount(String((req.params as any).id));
-      recordAudit('account.restore', { actor: '管理员', role: 'admin', accountId: String((req.params as any).id), target: String((req.params as any).id) });
-      return { ok: true };
+      const id = String((req.params as any).id);
+      restoreAccount(id);
+      recordAudit('account.restore', { actor: '管理员', role: 'admin', accountId: id, target: id });
+      const account = accountRow(id);
+      return { ok: true, account: account ? { id: account.id, name: account.name } : null };
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // Manual backup: copies the selected content types of one active account into
+  // an immutable, server-local snapshot account. Admin only.
+  app.post('/api/accounts/:id/backup', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    try {
+      const id = String((req.params as any).id);
+      const body = (req.body ?? {}) as any;
+      const backup = createManualBackup(id, body.options ?? body);
+      recordAudit('account.backup', {
+        actor: '管理员',
+        role: 'admin',
+        accountId: id,
+        target: backup?.id ?? null,
+        detail: { name: backup?.name, options: backup?.options, counts: backup?.counts },
+      });
+      return backup;
     } catch (e) {
       return fail(reply, e);
     }
@@ -864,7 +961,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       if (requested && requested !== own) return reply.code(403).send({ error: '员工账号只能查看自己绑定的 WhatsApp 账号' });
       return listConversations(own);
     }
-    return listConversations(requested || undefined);
+    const account = requested
+      ? (getDb().prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(requested) as { a?: number } | undefined)
+      : undefined;
+    return listConversations(requested || undefined, { includeArchived: Number(account?.a) === 1 });
   });
 
   // Lightweight HTTP fallback for realtime delivery. A phone on a direct
@@ -938,7 +1038,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const scoped = scopedAccountId(req, reply, accountId);
     if (scoped === STAFF_DENIED) return reply;
     if (!q || !String(q).trim()) return [];
-    return searchMessages(String(q), scoped || undefined);
+    // An archived account opened from the backup list is searched inside that
+    // snapshot only; active accounts keep the old "hide archived" behavior.
+    const account = scoped
+      ? (getDb().prepare('SELECT COALESCE(archived, 0) AS a FROM accounts WHERE id = ?').get(scoped) as { a?: number } | undefined)
+      : undefined;
+    return searchMessages(String(q), scoped || undefined, { includeArchived: Number(account?.a) === 1 });
   });
 
   app.get('/api/conversations/:id', async (req, reply) => {
@@ -4110,8 +4215,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
     return {
-      version: '0.9.113',
-      versionCode: 161,
+      version: '0.9.114',
+      versionCode: 162,
       apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
       apkHosted: Boolean(file),
       ...(apkSize ? { apkSize, apkSha256 } : {}),

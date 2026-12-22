@@ -136,6 +136,41 @@ export function LangPill({ code }: { code: string }) {
   return <span className="pill pill-lang">{code ? code.toUpperCase() : '—'}</span>;
 }
 
+/** Shared on/off switch: instant local feedback, 44px tap target, role=switch. */
+export function Switch({
+  checked,
+  onChange,
+  disabled,
+  ariaLabel,
+  title,
+  className = '',
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  ariaLabel?: string;
+  title?: string;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      title={title}
+      disabled={disabled}
+      className={`switch ${checked ? 'on' : ''} ${className}`.trim()}
+      onClick={(event) => {
+        event.stopPropagation();
+        onChange(!checked);
+      }}
+    >
+      <span className="switch-knob" />
+    </button>
+  );
+}
+
 export function Sheet({
   open,
   title,
