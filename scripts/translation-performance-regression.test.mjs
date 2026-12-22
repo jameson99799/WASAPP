@@ -683,6 +683,33 @@ test('interactive language detection uses the overflow permit instead of waiting
   }
 });
 
+test('an interactive language probe promotes the identical queued background probe', async () => {
+  const f = fixture(['Bonjour tout le monde']);
+  const gates = [deferred(), deferred()];
+  const held = gates.map((gate) =>
+    translation.withAiSlot(() => gate.promise, { priority: 'background' }),
+  );
+  respond = async () => response('fr');
+  try {
+    // A webhook-triggered probe queues behind the two blocked background slots.
+    const background = service.detectContactLanguage(f.conv.contact_id, { force: true });
+    await tick();
+    assert.equal(requests.length, 0, 'background probe is queued behind the blocked slots');
+    // Opening the chat / clicking translate joins the same probe as interactive.
+    const interactive = service.detectContactLanguage(f.conv.contact_id, { force: true, priority: 'interactive' });
+    gates[0].resolve();
+    const language = await interactive;
+    assert.equal(language, 'fr');
+    await background;
+    assert.equal(requests.length, 1, 'the promoted probe is still shared, not duplicated');
+    assert.match(requests[0].body.messages[0].content, /identify the language/i);
+    assert.equal(db.prepare('SELECT language FROM contacts WHERE id = ?').get(f.conv.contact_id).language, 'fr');
+  } finally {
+    gates.forEach((gate) => gate.resolve());
+    await Promise.all(held);
+  }
+});
+
 test('conversation translation broadcasts each finished message as soon as it lands', async () => {
   const f = fixture(['Batch push 1', 'Batch push 2', 'Batch push 3']);
   const events = [];

@@ -1,6 +1,6 @@
 import { getDb, hasFts, uid } from './db.js';
 import { providerFor, type ProviderAccount } from './providers/index.js';
-import { detectLanguageByAi, detectLanguageByScript, normalizeLanguageCode, streamTranslateText, transcribeAudio, translateText, type AiPriority } from './translation.js';
+import { detectLanguageByAi, detectLanguageByScript, normalizeLanguageCode, streamTranslateText, transcribeAudio, translateText, type AiPriority, type AiSlotOptions } from './translation.js';
 import { broadcast, setConversationAccountResolver } from './ws.js';
 import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSender, lookupStoredSenders } from './openwa-media.js';
@@ -2344,8 +2344,10 @@ function normalizedEventType(event: IncomingEvent): string {
   return type;
 }
 
-/** Per-contact AI detection dedupe: one in-flight request per contact. */
-const languageDetectInFlight = new Map<string, Promise<string | null>>();
+/** Per-contact AI detection dedupe: one in-flight request per contact. The
+ *  slot options are shared so an interactive caller joining a background
+ *  probe promotes it (otherwise opening a chat could wait behind a full batch). */
+const languageDetectInFlight = new Map<string, { promise: Promise<string | null>; options: AiSlotOptions }>();
 const LANGUAGE_RECHECK_MS = 24 * 60 * 60_000;
 
 /**
@@ -2395,10 +2397,17 @@ export async function detectContactLanguage(
     const inflightKey = contactId;
     let job = languageDetectInFlight.get(inflightKey);
     if (!job) {
-      job = detectLanguageByAi(sample, undefined, opts.priority).finally(() => languageDetectInFlight.delete(inflightKey));
-      languageDetectInFlight.set(inflightKey, job);
+      const options: AiSlotOptions = { priority: opts.priority ?? 'background' };
+      const entry: { promise: Promise<string | null>; options: AiSlotOptions } = { options, promise: Promise.resolve(null) };
+      entry.promise = detectLanguageByAi(sample, undefined, options).finally(() => {
+        if (languageDetectInFlight.get(inflightKey) === entry) languageDetectInFlight.delete(inflightKey);
+      });
+      languageDetectInFlight.set(inflightKey, entry);
+      job = entry;
+    } else if (opts.priority === 'interactive') {
+      job.options.priority = 'interactive';
     }
-    detected = await job;
+    detected = await job.promise;
     try {
       db.prepare('UPDATE contacts SET language_checked_at = ? WHERE id = ?').run(now, contactId);
     } catch {

@@ -545,6 +545,10 @@ export async function detectLanguageByAi(text, configId, priority = 'background'
     const sample = String(text ?? '').trim().slice(0, 600);
     if (!sample)
         return null;
+    // Accept the shared options object from detectContactLanguage so an
+    // interactive caller joining a queued background probe can promote it in
+    // place (mirrors runTranslationJob's promotion below).
+    const slotOptions = typeof priority === 'string' ? { priority } : priority;
     const cfg = pickConfig(configId);
     if (!cfg || !cfg.url || !cfg.model)
         return null;
@@ -566,7 +570,7 @@ export async function detectLanguageByAi(text, configId, priority = 'background'
                 ],
             }),
             signal: AbortSignal.timeout(20_000),
-        }), { priority });
+        }), slotOptions);
         if (!res.ok)
             return null;
         const json = await res.json();

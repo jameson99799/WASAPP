@@ -130,3 +130,11 @@ SQLite 数据库只保存消息正文和元数据，**不保存图片/视频/文
 - **语言识别优先级**：`POST /api/conversations/:id/detect-language` 使用 `detectContactLanguage(..., { priority: 'interactive' })` → `detectLanguageByAi(text, configId, 'interactive')`，与用户手动翻译/单条翻译共用交互槽位；后台批量翻译、整会话翻译等仍走 `background`，不会让切换语言时的识别排在长队列之后。
 - **前端缓存与竞态**：`changeDraftLang` 乐观更新两个下拉（`.pill-lang-select` 与 `.composer .lang-select`）、清空旧预览、abort 在途翻译；PATCH 成功/失败按请求序号回滚；`doTranslate({ target, restart, noCache })` 在切换语言后立即按新目标重译（`noCache: false`，仍可复用新目标语言缓存；旧语言的迟到结果因 target/seq 不匹配被丢弃，也不会触发非流式回退）；服务端 `translate_cache`（30 天清理）与同文并发合并/强制翻译逻辑不变。
 - **验证**：`scripts/audit-fixes-regression.test.mjs`（同源/`X-Forwarded-Host` SSE 200、外站 403）、`scripts/translation-performance-regression.test.mjs`（交互识别优先于后台队列，35 项）、`scripts/ui-regression.test.mjs`（3 个语言切换用例，157 项）。
+
+## 9. 草稿翻译语言检测共享与丢弃（0.9.121）
+
+- **前端在途共享**：`Chat.tsx` 的 `detectContactLanguage` 用 `detectInFlightRef` 按 `会话 id:联系人 id` 缓存单一在途 Promise；打开「跟随对方」会话的自动补识别（延迟 300ms 发起）与 `doTranslate` 共用该请求，不重复 POST/不重复占用交互 AI 槽位；`force:true`（切换下拉选「跟随对方」）不复用普通检测，强制重新识别并保留 toast。
+- **服务端原地提升**：`detectContactLanguage` 的 `languageDetectInFlight` 保存 `{ promise, options }`，`detectLanguageByAi` 接收同一 options 对象并传入 `withAiSlot`；交互式调用加入后台已排队任务时把 `options.priority` 改为 `'interactive'`，waiter 按最新优先级被唤醒；同联系人仍只发一次 AI 请求，后台任务数仍不超过 `AI_CONCURRENCY`，交互式仍只有单溢出槽。
+- **草稿流优先**：`doTranslate` 先把 `/api/translate/stream` 请求发出后再启动语言检测（检测失败 catch 时也会补启）；首轮默认语言流式结果立即显示，检测到新语言仍 `noCache:false` 重启并复用新语言缓存；自动模式不触发 AI 检测。
+- **缓存/提示词不变**：默认提示词、`cacheKey`、`translate_cache` 表与 24h 联系人语言检测节流（`language_checked_at`）保持不变；A/B 测速显示提示词差异在噪声内，单条草稿延迟瓶颈是模型/中转发一次请求（本地约 1.2–1.8s，波动时 4–6s）。
+- **验证**：服务端 301/301、翻译性能 39/39、浏览器 UI 回归 164/164、冒烟 ALL PASS；`scripts/translation-performance-regression.test.mjs` 新增共享任务提升用例；`scripts/ui-regression.test.mjs` 新增自动模式 0 次检测、打开会话与草稿共享检测、F4 二次重译流式+失败保旧预览。

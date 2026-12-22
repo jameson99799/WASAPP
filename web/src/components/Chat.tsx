@@ -82,6 +82,16 @@ const AUDIO_EXT = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|flac|webm)$/i;
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
 const MAX_PENDING_FILES = 30;
 const VOICE_TYPES = new Set(['audio', 'voice', 'ptt']);
+/**
+ * Small delay before probing the customer language just because a chat was
+ * opened. It gives an immediate click on "translate draft" a chance to put the
+ * stream request on the wire first; the probe itself is shared with doTranslate
+ * so opening a chat and translating it never spend two HTTP/AI probes on the
+ * same contact. Delaying it much longer would push the probe into the typing
+ * window and make it compete with the draft stream under a full background
+ * queue.
+ */
+const OPEN_CHAT_DETECT_DELAY_MS = 300;
 
 function attachmentKind(file: File): PendingAttachment['kind'] {
   const type = String(file.type || '').toLowerCase();
@@ -227,23 +237,35 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   useEffect(() => {
     // Older contacts all start as 'en'. When the operator opens a chat set to
-    // "跟随对方" (or auto) for such a contact, ask the server once to infer the
-    // language from the customer's past messages. The server caches the result
-    // for 24h and never touches manually chosen languages.
+    // "跟随对方" for such a contact, ask the server once to infer the language
+    // from the customer's past messages. The probe is delayed slightly and
+    // shares one in-flight promise with doTranslate, so it can never delay a
+    // draft stream the operator starts right after opening the chat. The server
+    // caches the result for 24h and never touches manually chosen languages.
+    // Auto mode is probed when a Chinese draft is actually translated.
     if (readOnly || conversation.isGroup) return;
-    const configured = conversation.draftLang || '';
-    if (configured !== 'contact' && configured !== 'auto') return;
+    const configured = conversation.draftLang === 'auto' ? '' : (conversation.draftLang || '');
+    if (configured !== 'contact') return;
     if (conversation.contact.language && conversation.contact.language !== 'en') return;
     let cancelled = false;
-    void post<{ language?: string | null; contact?: any }>(`/conversations/${conversation.id}/detect-language`, {})
-      .then((detected) => {
-        if (!cancelled && detected?.contact && detected?.language && detected.language !== conversation.contact.language) {
-          void onConversationUpdated({ ...conversation, contact: detected.contact });
-        }
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      void detectContactLanguage(conversation, {})
+        .then((detected) => {
+          if (cancelled || !detected?.contact || !detected?.language) return;
+          const live = conversationRef.current;
+          if (live.id !== conversation.id) return;
+          if (detected.language === live.contact?.language) return;
+          const merged = { ...live, contact: { ...live.contact, ...detected.contact } };
+          conversationRef.current = merged;
+          targetRef.current = draftTargetFor(merged, textRef.current);
+          void onConversationUpdated(merged);
+        })
+        .catch(() => {});
+    }, OPEN_CHAT_DETECT_DELAY_MS);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
     // Only when the chat is opened: switching the dropdown to 跟随对方 is
     // handled by changeDraftLang (which also asks for a forced re-check).
@@ -372,7 +394,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const translateSeqRef = useRef(0);
   const translateAbortRef = useRef<AbortController | null>(null);
   const draftTargetFor = (conv: Conversation, draftText: string): string => {
-    const configured = conv.draftLang || '';
+    const configured = conv.draftLang === 'auto' ? '' : (conv.draftLang || '');
     if (configured === 'contact') return conv.contact.language || 'en';
     if (configured) return configured;
     // AUTO: Chinese draft → customer language, otherwise translate into our reading language.
@@ -381,6 +403,43 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   };
   const targetRef = useRef(draftTargetFor(conversation, text));
   targetRef.current = draftTargetFor(conversation, text);
+  // One language probe per conversation at a time. Opening a chat (with
+  // 跟随对方) and clicking translate both reuse the same HTTP request instead
+  // of spending two interactive AI calls / slots on the same question.
+  const detectInFlightRef = useRef<{
+    key: string;
+    force: boolean;
+    promise: Promise<{ language?: string | null; contact?: any } | null>;
+  } | null>(null);
+  function detectContactLanguage(
+    conv: Conversation,
+    opts: { force?: boolean } = {},
+  ): Promise<{ language?: string | null; contact?: any } | null> {
+    if (readOnly || conv.isGroup) return Promise.resolve(null);
+    const force = Boolean(opts.force);
+    const key = `${conv.id}:${conv.contact?.id ?? ''}`;
+    const existing = detectInFlightRef.current;
+    if (existing && existing.key === key && (!force || existing.force)) return existing.promise;
+    const entry = {
+      key,
+      force,
+      promise: null as unknown as Promise<{ language?: string | null; contact?: any } | null>,
+    };
+    entry.promise = post<{ language?: string | null; contact?: any }>(
+      `/conversations/${conv.id}/detect-language`,
+      force ? { force: true } : {},
+    )
+      .then((result) => {
+        if (detectInFlightRef.current === entry) detectInFlightRef.current = null;
+        return result;
+      })
+      .catch(() => {
+        if (detectInFlightRef.current === entry) detectInFlightRef.current = null;
+        return null;
+      });
+    detectInFlightRef.current = entry;
+    return entry.promise;
+  }
 
   useEffect(() => {
     activeConvIdRef.current = conversation.id;
@@ -1317,8 +1376,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
    */
   async function changeDraftLang(value: string) {
     if (readOnly) return;
+    const nextLang = value === 'auto' ? '' : value;
     const previous = conversationRef.current;
-    if ((previous.draftLang ?? '') === value) return;
+    const previousLang = previous.draftLang === 'auto' ? '' : (previous.draftLang || '');
+    if (previousLang === nextLang) return;
     const seq = ++draftLangSeqRef.current;
     const previousPreview = preview;
     const previousText = textRef.current;
@@ -1328,7 +1389,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // waiting for the PATCH round trip on a slow link. A preview translated
     // into the old language must never stay sendable under the new selection,
     // and an in-flight stream for the old language is cancelled at once.
-    const optimistic = { ...previous, draftLang: value || null } as Conversation;
+    const optimistic = { ...previous, draftLang: nextLang || null } as Conversation;
     conversationRef.current = optimistic;
     targetRef.current = draftTargetFor(optimistic, previousText);
     if (previousPreview) setPreview(null);
@@ -1337,7 +1398,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     await onConversationUpdated(optimistic);
     let nextConv = optimistic;
     try {
-      const updated = await patch<Conversation>(`/conversations/${previous.id}`, { draftLang: value });
+      const updated = await patch<Conversation>(`/conversations/${previous.id}`, { draftLang: nextLang });
       if (draftLangSeqRef.current !== seq) return;
       nextConv = updated;
       conversationRef.current = nextConv;
@@ -1353,11 +1414,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       }
       return;
     }
-    if (value === 'contact' && !previous.isGroup) {
-      const detected = await post<{ language?: string | null; contact?: any }>(
-        `/conversations/${nextConv.id}/detect-language`,
-        { force: true },
-      ).catch(() => null);
+    if (nextLang === 'contact' && !previous.isGroup) {
+      const detected = await detectContactLanguage(nextConv, { force: true }).catch(() => null);
       if (draftLangSeqRef.current !== seq) return;
       if (detected?.contact) {
         nextConv = { ...nextConv, contact: detected.contact };
@@ -1386,21 +1444,35 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     return draftTargetFor(conversationRef.current, textRef.current);
   }
 
-  async function doTranslate(opts: { target?: string; restart?: boolean; noCache?: boolean } = {}) {
+  async function doTranslate(opts: { target?: string; restart?: boolean; noCache?: boolean; keepPreviewOnError?: boolean } = {}) {
     if (!text.trim() || busy === 'send') return;
     if (busy === 'translate' && !opts.restart) return;
     const seq = ++translateSeqRef.current;
     if (opts.restart) translateAbortRef.current?.abort();
     setBusy('translate');
     setError('');
-    const convId = conversationRef.current.id;
+    const startConv = conversationRef.current;
+    const convId = startConv.id;
     const sourceText = text;
     let target = opts.target ?? draftTarget();
     targetRef.current = target;
     // Capture whether a translation was already on screen: `preview` is null in
     // this render, so reading it after the awaits would always be falsy.
     const hadPreview = Boolean(preview);
+    const previousPreview = preview;
     const forceFresh = opts.noCache ?? hadPreview;
+    const startConfigured = startConv.draftLang === 'auto' ? '' : (startConv.draftLang || '');
+    const startLanguage = String(startConv.contact?.language || '');
+    // "跟随对方" for a legacy/default contact language runs the language check
+    // in parallel with the first translation instead of blocking the stream on
+    // an extra AI round trip. The probe is started only after the stream fetch
+    // has been sent so the draft always holds/queues for the interactive AI
+    // permit ahead of it. Auto mode deliberately does not probe: it translates
+    // Chinese drafts straight into the known contact language (the same path
+    // the browser extension takes), so no hidden AI round trip is added.
+    const needsLanguageDetect = !opts.target && !startConv.isGroup &&
+      startConfigured === 'contact' &&
+      (!startLanguage || startLanguage === 'en');
     // The stream may outlive this conversation, the draft may be edited, or the
     // target language may change while it runs; stale/partial output must never
     // attach to the newer state.
@@ -1412,34 +1484,36 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const setPreviewSafe = (value: string) => {
       if (stillHere()) setPreview(value);
     };
-    // "跟随对方" with a legacy/default contact language: run the language
-    // check in parallel with the first translation instead of blocking the
-    // stream on an extra AI round trip. When it resolves to another language,
-    // restart into that language (noCache: false reuses a cached result).
-    if (!opts.target && (conversationRef.current.draftLang || '') === 'contact' && !conversationRef.current.isGroup && (!conversationRef.current.contact.language || conversationRef.current.contact.language === 'en')) {
-      const current = conversationRef.current;
-      void post<{ language?: string | null; contact?: any }>(
-        `/conversations/${current.id}/detect-language`,
-        {},
-      )
-        .then(async (detected) => {
+    let detectStarted = false;
+    const startLanguageDetect = () => {
+      if (detectStarted || !needsLanguageDetect) return;
+      detectStarted = true;
+      void detectContactLanguage(startConv, {})
+        .then((detected) => {
           if (activeConvIdRef.current !== convId || translateSeqRef.current !== seq) return;
           const live = conversationRef.current;
-          if (live.id !== convId || (live.draftLang || '') !== 'contact') return;
-          if (detected?.contact) {
+          const liveConfigured = live.draftLang === 'auto' ? '' : (live.draftLang || '');
+          if (live.id !== convId || liveConfigured !== startConfigured) return;
+          const nextTarget = detected?.language;
+          if (detected?.contact && nextTarget) {
             const merged = { ...live, contact: { ...live.contact, ...detected.contact } };
             conversationRef.current = merged;
-            await onConversationUpdated(merged).catch(() => {});
+            void onConversationUpdated(merged).catch(() => {});
           }
-          const nextTarget = detected?.language;
-          if (!nextTarget || nextTarget === targetRef.current) return;
+          // Compare against the target this request started with, NOT the
+          // mutable targetRef: merging/rendering the detected contact may
+          // already have refreshed targetRef, which used to mask the change and
+          // skip the restart.
+          if (!nextTarget || nextTarget === target) return;
           if (activeConvIdRef.current !== convId || textRef.current !== sourceText) return;
           if (translateSeqRef.current !== seq) return;
-          if ((conversationRef.current.draftLang || '') !== 'contact') return;
+          const after = conversationRef.current;
+          const afterConfigured = after.draftLang === 'auto' ? '' : (after.draftLang || '');
+          if (after.id !== convId || afterConfigured !== startConfigured) return;
           void doTranslate({ target: nextTarget, restart: true, noCache: false });
         })
         .catch(() => {});
-    }
+    };
     const fallback = async () => {
       const result = await post<{ text: string }>('/translate', {
         text,
@@ -1463,6 +1537,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           body: JSON.stringify({ text, target, noCache: forceFresh }),
           signal: controller.signal,
         });
+        // The stream request has already reached the server (and taken or
+        // queued for its AI permit), so starting the language probe here cannot
+        // let it steal the single interactive overflow permit from the draft.
+        startLanguageDetect();
         if (!res.ok || !res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
           throw new Error('stream unavailable');
         }
@@ -1508,6 +1586,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         // fallback request for the old target. A timeout while still current
         // keeps recovering through the plain endpoint.
         if (!stillHere()) throw streamError;
+        if (!detectStarted) startLanguageDetect();
         // Android WebView / proxies can refuse or buffer SSE. Always fall back to the plain API.
         if (streamed) throw streamError;
         await fallback();
@@ -1520,7 +1599,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     } catch (e: any) {
       if (stillHere()) {
         // Never leave a partial/stale translation sendable after a failure.
-        setPreview(null);
+        // The hotkey "重新翻译" keeps the previous preview on failure instead.
+        setPreview(opts.keepPreviewOnError ? previousPreview : null);
         setError(e.message ?? '翻译失败');
       }
     } finally {
@@ -1593,29 +1673,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     const repeat = now - lastHotkeyAt.current < windowMs;
     lastHotkeyAt.current = now;
     if (repeat && preview) {
-      // Force a fresh translation of the ORIGINAL text.
-      setBusy('translate');
-      setError('');
-      const seq = ++translateSeqRef.current;
-      const convId = conversationRef.current.id;
-      const target = draftTarget();
-      targetRef.current = target;
-      const sourceText = text;
-      const stillHere = () =>
-        activeConvIdRef.current === convId &&
-        textRef.current === sourceText &&
-        targetRef.current === target &&
-        seq === translateSeqRef.current;
-      try {
-        const result = await post<{ text: string }>('/translate', { text, target, noCache: true });
-        if (!stillHere()) return;
-        setPreview(result.text);
-        onToast('ok', '已重新翻译');
-      } catch (e: any) {
-        if (stillHere()) setError(e.message ?? '翻译失败');
-      } finally {
-        if (seq === translateSeqRef.current) setBusy(null);
-      }
+      // Force a fresh translation of the ORIGINAL text, but keep the same
+      // streamed path (SSE partials, stale-response checks) as every other
+      // draft translation; a failed refresh leaves the old preview usable.
+      await doTranslate({ noCache: true, keepPreviewOnError: true });
       return;
     }
     await doTranslate();

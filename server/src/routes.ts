@@ -4294,8 +4294,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
     return {
-      version: '0.9.120',
-      versionCode: 168,
+      version: '0.9.121',
+      versionCode: 169,
       apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
       apkHosted: Boolean(file),
       ...(apkSize ? { apkSize, apkSha256 } : {}),

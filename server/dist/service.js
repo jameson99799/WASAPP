@@ -2180,7 +2180,9 @@ function normalizedEventType(event) {
         type = 'contact';
     return type;
 }
-/** Per-contact AI detection dedupe: one in-flight request per contact. */
+/** Per-contact AI detection dedupe: one in-flight request per contact. The
+ *  slot options are shared so an interactive caller joining a background
+ *  probe promotes it (otherwise opening a chat could wait behind a full batch). */
 const languageDetectInFlight = new Map();
 const LANGUAGE_RECHECK_MS = 24 * 60 * 60_000;
 /**
@@ -2228,10 +2230,19 @@ export async function detectContactLanguage(contactId, opts = {}) {
         const inflightKey = contactId;
         let job = languageDetectInFlight.get(inflightKey);
         if (!job) {
-            job = detectLanguageByAi(sample, undefined, opts.priority).finally(() => languageDetectInFlight.delete(inflightKey));
-            languageDetectInFlight.set(inflightKey, job);
+            const options = { priority: opts.priority ?? 'background' };
+            const entry = { options, promise: Promise.resolve(null) };
+            entry.promise = detectLanguageByAi(sample, undefined, options).finally(() => {
+                if (languageDetectInFlight.get(inflightKey) === entry)
+                    languageDetectInFlight.delete(inflightKey);
+            });
+            languageDetectInFlight.set(inflightKey, entry);
+            job = entry;
         }
-        detected = await job;
+        else if (opts.priority === 'interactive') {
+            job.options.priority = 'interactive';
+        }
+        detected = await job.promise;
         try {
             db.prepare('UPDATE contacts SET language_checked_at = ? WHERE id = ?').run(now, contactId);
         }

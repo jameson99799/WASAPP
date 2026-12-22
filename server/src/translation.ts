@@ -246,7 +246,7 @@ const AI_MAX_CONCURRENCY = Number.isFinite(configuredConcurrency) && configuredC
   ? Math.max(1, Math.floor(configuredConcurrency))
   : 10;
 export type AiPriority = 'interactive' | 'background';
-interface AiSlotOptions { priority?: AiPriority }
+export interface AiSlotOptions { priority?: AiPriority }
 let aiActive = 0;
 const aiWaiting: Array<{ resolve: () => void; options: AiSlotOptions }> = [];
 // Interactive requests may use one permit above the ceiling while every in-flight
@@ -571,9 +571,17 @@ export function normalizeLanguageCode(raw: string): string | null {
  * Ask the configured AI model which language a (Latin-script) message is in.
  * Best effort: returns null when no AI config exists or the answer is unusable.
  */
-export async function detectLanguageByAi(text: string, configId?: string, priority: AiPriority = 'background'): Promise<string | null> {
+export async function detectLanguageByAi(
+  text: string,
+  configId?: string,
+  priority: AiPriority | AiSlotOptions = 'background',
+): Promise<string | null> {
   const sample = String(text ?? '').trim().slice(0, 600);
   if (!sample) return null;
+  // Accept the shared options object from detectContactLanguage so an
+  // interactive caller joining a queued background probe can promote it in
+  // place (mirrors runTranslationJob's promotion below).
+  const slotOptions: AiSlotOptions = typeof priority === 'string' ? { priority } : priority;
   const cfg = pickConfig(configId);
   if (!cfg || !cfg.url || !cfg.model) return null;
   try {
@@ -598,7 +606,7 @@ export async function detectLanguageByAi(text: string, configId?: string, priori
           }),
           signal: AbortSignal.timeout(20_000),
         }),
-      { priority },
+      slotOptions,
     );
     if (!res.ok) return null;
     const json: any = await res.json();

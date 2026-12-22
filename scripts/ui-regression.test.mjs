@@ -38,8 +38,13 @@ const bOnlyConversation = { ...conversations[0], id: 'chat-c', accountId: 'accou
   lastMessage: { text: 'History C', translation: null, direction: 'in', createdAt: 1000 },
 };
 const fixtureConversations = (state) => {
-  const rows = state.includeAccountB ? [...conversations, bOnlyConversation] : [...conversations];
+  let rows = state.includeAccountB ? [...conversations, bOnlyConversation] : [...conversations];
   if (state.extraConversation) rows.push(state.extraConversation);
+  if (state.draftLangByConv) {
+    rows = rows.map((row) => (state.draftLangByConv[row.id] !== undefined
+      ? { ...row, draftLang: state.draftLangByConv[row.id] || null }
+      : row));
+  }
   return rows;
 };
 const backupJobDto = (job) => {
@@ -140,7 +145,10 @@ const server = createServer(async (req, res) => {
     }
     if (endpoint === '/translate') {
       state.translateFallbackRequests = (state.translateFallbackRequests ?? 0) + 1;
-      result = { text: state.translateReply ?? 'Recovered draft translation' };
+      if (state.failTranslate) {
+        status = 502;
+        result = { error: 'Fixture plain translation failed' };
+      } else result = { text: state.translateReply ?? 'Recovered draft translation' };
     }
     else if (endpoint === '/auth/login') {
       state.staff = true;
@@ -811,10 +819,10 @@ async function pageFor(t, {
   noClipboard = false, sameNames = false, withAi = false, activeAccount = '', extraAccounts = [],
   includeAccountB = false, waitForConv = true, pendingOpen = '', native = false, staff = false,
   muteChatA = false, archivedChatA = false, unreadChatA = 0, pinnedChats = [], forceHidden = false, holdSettings = null, probeStatus,
-  holdMediaRead = null, settings: settingsPatch = null, cspHeader = '',
+  holdMediaRead = null, settings: settingsPatch = null, cspHeader = '', draftLangByConv = null,
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
-    'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
+    'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff, draftLangByConv,
     archiveRows: [], backupJobs: [], backupJobHold: 0, serverVersion: null, apkUrl: null,
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
@@ -1312,6 +1320,72 @@ test('draft 跟随对方 streams the default language while parallel detection r
   const last = scenario.translateStreamRequests.at(-1);
   assert.equal(last.target, 'pt');
   assert.equal(last.noCache, false, 'restarted translation into the detected language reuses its cache');
+});
+test('auto mode streams a Chinese draft straight into the contact language without an extra language probe', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['en', 'zh', 'pt'] }, draftLangByConv: { 'chat-a': null } });
+  scenario.detectedLanguage = 'pt';
+  scenario.streamReplies = { en: 'Auto English draft' };
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', '你好，自动模式');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Auto English draft'), { timeout: 4000 });
+  assert.equal(scenario.translateStreamRequests.length, 1, 'auto mode must send exactly one draft stream request');
+  assert.equal(scenario.translateStreamRequests[0].target, 'en');
+  assert.equal(scenario.translateStreamRequests[0].noCache, false);
+  assert.equal(scenario.langDetectCalls?.length ?? 0, 0, 'auto mode must not add a hidden AI language probe on every open/translate');
+});
+test('a chat opened in 跟随对方 shares its single in-flight language probe with the first draft translation', async (t) => {
+  const page = await pageFor(t, { settings: { draftLangs: ['contact', 'en', 'zh', 'pt'] }, draftLangByConv: { 'chat-a': 'contact' } });
+  scenario.detectedLanguage = 'pt';
+  scenario.streamReplies = { en: 'Shared probe English', pt: 'Sonda compartilhada português' };
+  const hold = { started: deferred(), release: deferred() };
+  scenario.holdLangDetect = hold;
+  t.after(() => { hold.release.resolve(); scenario.holdLangDetect = null; });
+  await openChat(page, 'A');
+  // The open-chat probe is delayed briefly, then held by the fixture.
+  await hold.started.promise;
+  assert.equal(scenario.langDetectCalls.length, 1);
+  await page.type('.composer-input textarea', '你好，共享检测');
+  await page.click('button[aria-label="翻译草稿"]');
+  // The draft still streams to the default language while the probe is held.
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Shared probe English'), { timeout: 4000 });
+  assert.equal(scenario.langDetectCalls.length, 1, 'doTranslate must reuse the open-chat probe');
+  hold.release.resolve();
+  scenario.holdLangDetect = null;
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Sonda compartilhada português'), { timeout: 4000 });
+  assert.equal(scenario.translateStreamRequests.at(-1).target, 'pt');
+  assert.equal(scenario.translateStreamRequests.at(-1).noCache, false);
+  assert.deepEqual(scenario.langDetectCalls, [{ id: 'chat-a', force: false }]);
+});
+test('pressing the translate hotkey again re-translates through the streaming endpoint with noCache', async (t) => {
+  const page = await pageFor(t);
+  scenario.streamReplies = { zh: 'Hotkey streamed draft' };
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', 'Hotkey draft');
+  await page.keyboard.press('F4');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Hotkey streamed draft'), { timeout: 8000 });
+  assert.equal(scenario.translateStreamRequests.length, 1);
+  assert.equal(scenario.translateStreamRequests[0].noCache, false);
+  await page.keyboard.press('F4');
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('重新翻译'), { timeout: 8000 });
+  assert.equal(scenario.translateStreamRequests.length, 2);
+  assert.equal(scenario.translateStreamRequests[1].noCache, true);
+  assert.equal(scenario.translateFallbackRequests ?? 0, 0, 'repeat hotkey must not use the non-streaming endpoint');
+});
+test('a failed repeat hotkey refresh keeps the previous draft preview', async (t) => {
+  const page = await pageFor(t);
+  scenario.streamReplies = { zh: 'Keep me preview' };
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', 'Hotkey failure draft');
+  await page.keyboard.press('F4');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Keep me preview'), { timeout: 8000 });
+  scenario.failStream = true;
+  scenario.failTranslate = true;
+  await page.keyboard.press('F4');
+  await page.waitForFunction(() => document.querySelector('.composer-error')?.textContent?.includes('Fixture plain translation failed'), { timeout: 8000 });
+  assert.equal(scenario.translateStreamRequests.length, 2);
+  assert.equal(scenario.translateStreamRequests[1].noCache, true);
+  assert.match(await page.$eval('.preview-bar', (el) => el.textContent || ''), /Keep me preview/, 'a failed refresh must not wipe the old preview');
 });
 test('sending a message updates the conversation list preview immediately, without relying on WS echoes', async (t) => {
   const page = await pageFor(t);

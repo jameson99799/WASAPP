@@ -1361,3 +1361,41 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK 0.9.120 / code 168，minSdk 26 / targetSdk 34，证书 SHA-256 保持 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；大小 5,611,322 字节，SHA-256 `21C0787CD26BAA8ABD5F3B38522F012B9DA46A85D7D46C5671C7B07906FD41F2`；APK 内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`（另有 `cordova.js`/`cordova_plugins.js` 占位，共 20 个 public 文件）。
 - 未连接真实服务器/真机；并发/流式由本地隔离 fixture 与本地中转测速验证，部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测；若线上服务器环境变量曾显式设置 `AI_CONCURRENCY=4`，需改为 `10` 或删除该变量后重启 `wasapp-api`。
 
+## 18. 输入框（草稿）翻译仍然慢（0.9.121）
+
+### 18.1 现象与根因
+
+- 用户反馈：0.9.120 后「翻译本会话」变快了，但输入框草稿翻译仍然慢。
+- 代码侧核实到的额外耗时与竞态：
+  1. **语言检测重复/抢溢出槽**：打开已设为「跟随对方」且联系人语言仍是旧默认 `en` 的会话时，open-chat effect 立即 `POST detect-language`；点翻译时 `doTranslate` 又发一次 `POST detect-language`，前端未共享在途请求。后台 10 槽占满时交互式只有 1 个溢出槽，检测先占用会让草稿流排队一轮；服务端 `languageDetectInFlight` 只存 Promise，后台入站识别先创建的任务被交互式加入后无法原地提升优先级。
+  2. **检测重启竞态**：`doTranslate` 的 detect `.then` 先 `await onConversationUpdated(merged)` 再比较 `nextTarget === targetRef.current`；合并联系人语言后 React 重渲染会把 `targetRef.current` 刷成新语言，导致误判「语言未变」而漏掉按新语言重启（现有测试因 React 18 批处理延迟未暴露）。
+  3. **自动模式曾额外检测**：0.9.121 开发中一度给自动模式的中文草稿也加了 AI 检测，这会给默认联系人语言 `en` 的每次新会话阅读/翻译增加一轮 AI 往返，与插件直接按已知目标语言翻译不一致；最终移除（自动模式只在联系人语言已知时单次请求，旧 `'auto'` 持久值按自动处理）。
+  4. **F4 二次强制重译走非流式**：5 秒内重复按热键走 `POST /api/translate`，要等整段译文返回；改为走流式 `doTranslate({ noCache: true, keepPreviewOnError: true })`。
+  5. **提示词/模型**：本地对同一中转的 A/B 测速显示服务端当前提示词与插件精简提示词延迟差异在噪声内（current 首块中位 976ms vs plugin 1099/1139ms），因此不改默认提示词与缓存 key；单条草稿绝对延迟主要由模型/中转发一次请求决定（本机实测 `gemini-2.5-flash:free【POIXE】` 约 1.2–1.8s，有时 4–6s；`gpt-4.1-mini【AI8直连】` 约 4.8–6.9s；插件备份里曾用的 `llama-3.3-70b-versatile【Grop】` 在当前中转已 404）。批量会话翻译变快来自并发 10 + 逐条 `message.updated`，不代表单条请求变快。
+
+### 18.2 修复（0.9.121）
+
+- `web/src/components/Chat.tsx`：
+  - 新增 `OPEN_CHAT_DETECT_DELAY_MS = 300` 与 `detectInFlightRef`；`detectContactLanguage(conv, { force })` 按 `conv.id:contact.id` 共享在途 Promise（`force:false` 可复用任意在途检测；`force:true` 不复用旧的普通检测），open-chat 自动补识别与 `doTranslate` 共用同一请求；`changeDraftLang('contact', force:true)` 仍强制重新识别。
+  - `doTranslate` 捕获起始会话/语言/目标；把 `startLanguageDetect` 定义提前，只有在流式 `fetch` 已发出（或流式失败进入 catch）后才调用，保证草稿流请求先占用交互槽位；检测回调用局部 `target`（本次起始目标）比较 `nextTarget`，保留 convId、`draftLang` 配置、原文、请求序号校验，语言不同仍 `doTranslate({ target, restart: true, noCache: false })`。
+  - `needsLanguageDetect` 仅针对 `draftLang === 'contact'` 且联系人语言为空/旧默认 `en`；自动模式（`''`/null）不再额外检测。open-chat effect 也只在 `contact` 下运行。
+  - 新增 `keepPreviewOnError` 选项；`hotkeyTranslate` 5 秒内二次强制重译改走 `doTranslate({ noCache: true, keepPreviewOnError: true })`，保留失败时旧预览；失败不会留下 partial。
+- `server/src/translation.ts`：`AiSlotOptions` 导出为接口；`detectLanguageByAi(text, configId, priority)` 兼容字符串或共享 options 对象，`withAiSlot` 使用同一对象（排队中的 waiter 被交互式提升时 `releaseAiSlot` 会按最新 `priority` 优先唤醒）。
+- `server/src/service.ts`：`languageDetectInFlight` 存 `{ promise, options }`；已有任务被 `priority: 'interactive'` 加入时执行 `job.options.priority = 'interactive'` 原地提升；超时/失败/完成后清理不变；仍复用 `AI_CONCURRENCY` 与单溢出槽。
+- `scripts/ui-regression.test.mjs`：`pageFor` 支持加载前设置 `draftLangByConv`；新增/更新用例：自动模式中文草稿单次流式直达联系人语言且 0 次 detect、打开「跟随对方」会话与草稿翻译共享单一在途 detect 且首流不被阻塞、F4 二次重译走 SSE 且 `noCache:true`、失败保留旧 preview。
+- `scripts/translation-performance-regression.test.mjs`：新增「后台入站排队中的语言识别被交互式同联系人请求原地提升且只发一次 AI」。
+
+### 18.3 以后必须遵守的规则
+
+1. 打开会话的自动语言补识别与草稿翻译的语言检测必须共享同一在途请求；交互式加入后台同联系人识别时必须能原地提升优先级，且不得为提升绕过 `withAiSlot`/`AI_CONCURRENCY`/单溢出槽。
+2. 草稿流式请求必须先于语言检测发出；检测回调不得用 `targetRef.current` 判断是否重启，必须与本次请求起始目标比较，并保留会话/草稿配置/原文/请求序号校验；检测到新语言的重启仍用 `noCache:false`。
+3. 自动模式不得为每次中文草稿翻译额外触发 AI 语言检测；「跟随对方」选择时的强制 `force:true` 识别与 toast 语义保持不变。
+4. F4 热键重复重译必须继续走流式接口（`noCache:true`），失败时保留旧预览、不得留下 partial/旧语言结果。
+5. 不修改默认翻译提示词与缓存 key；自定义 `system_prompt`、三反引号原文、`max_tokens` 约束保持。
+
+### 18.4 验证
+
+- 服务端 **301/301**（分组回归 291 通过（其中 `account-stability` 单独重跑 35/35 通过）+ `status-api-compat` 9/9；全部 `OPENWA_READ_INTERVAL_MS=0`、独立临时库）、翻译性能回归 **39/39**（新增「交互式语言检测原地提升同一排队中的后台检测」）、浏览器 UI 回归 **164/164**（新增自动模式 0 次检测单流直达、打开「跟随对方」会话与草稿翻译共享在途检测且首流不被阻塞、F4 二次重译走 SSE+`noCache:true`、失败保留旧预览）、`scripts/smoke-test.mjs` **ALL PASS**。
+- APK **0.9.121 / code 169**，minSdk 26 / targetSdk 34，沿用原签名（V2，证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,611,598** 字节，SHA-256 `317CDE1011349447FC28C12A3A40EDB0260A0F62890A6219C4242B256774283A`；包内 18 个网页资源与 `web/dist` 原始文件哈希一致、无 `.br/.gz`（共 20 个 public 文件，含 `cordova.js`/`cordova_plugins.js`）。
+- 未连接真实服务器/真机；单条草稿的真实延迟仍受线上 AI 配置/模型与中转影响，部署后需 Ctrl+F5 在 `https://wa.sunseasteel.com` 实测。
+
