@@ -1226,3 +1226,38 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - 自动化：服务端 `message-pipeline-regression.test.mjs` 覆盖：语音经网关转换/本机 Ogg 路径、伪造 MIME 的 WebM、无 OpusHead 的 Ogg 不发 ptt、Ogg 页重写（OpusHead 16000、OpusTags vendor WhatsApp、0 注释）；浏览器 `ui-regression.test.mjs` 覆盖：假麦克风录音上传 `.ogg`、生产 CSP（含 `'wasm-unsafe-eval'`）下录音仍走本机 Ogg、octet-stream 语音仍显示播放器、360px 窄屏按钮不溢出；冒烟断言 `Permissions-Policy: microphone=(self)` 与 CSP `wasm-unsafe-eval`。
 - 真机清单：① 手机 APK 录 2–3 秒发送，对方 WhatsApp 手机与 WhatsApp Web/桌面版都能看到时长并播放；② 电脑浏览器（Ctrl+F5 后）录一条，同上；③ 气泡只显示播放器、无"语音"文字；④ 带网络/网关抖动时失败有明确错误，不会静默；⑤ `journalctl -u wasapp-api` 无 ffmpeg/转码异常。
 
+---
+
+## 十四、0.9.116 后台备份、缺失媒体与备份打开速度
+
+### 14.1 现象与根因
+
+1. **备份开始时界面卡住/不能离开**：旧 `POST /api/accounts/:id/backup` 在同步请求内先补拉媒体再复制，设置页必须等整次备份结束；补拉预算 4–25 秒、并发 3，期间页面无法知道进度。
+2. **「499 个媒体无法取得」**：旧补拉总预算最多 25 秒，网关 `withMediaSlot` 每网关最小间隔 120ms（约 8.3 次/秒），25 秒最多约 208 次请求；499 个缺失媒体必然大量未轮到或 429/503 冷却超时，且预算超时后底层下载仍在继续但不会写入本次快照。源账号未连接/归档、OpenWA 未开启 `CHAT_MEDIA_ARCHIVE_ENABLED=true`、超过 7 天恢复期或媒体被删除也会失败。
+3. **备份打开慢**：只读备份工作区仍运行 4 秒消息轮询、12 秒全量补漏、3 秒 activity 轮询、WS 重连 reconcile；`GET /api/archive` 存在逐账号 N+1 COUNT；旧备份复制时只复制已有预览，源没有缩略图时首次打开图片逐张现场跑 ffmpeg（并发 2，单张最长 12 秒），导致长备份打开/滚动明显卡慢。
+
+### 14.2 修复（0.9.116）
+
+- 服务端后台任务：`POST /api/accounts/:id/backup` 返回 202 `{ ok, job, reused }`；新增 `GET /api/backup-jobs`、`GET /api/backup-jobs/:jobId`。阶段 scanning → backfilling → previews → copying → done/failed，进度百分比/label/统计实时可查；同账号重复 POST 复用运行中任务；任务保留 40 条/完成 30 分钟；源账号运行中被归档/删除则任务 failed（`ACCOUNT_ARCHIVED`）且不产生手动快照。
+- 补拉：并发 4、单条软超时 40 秒、预算 `min(300s, max(30s, 数量×0.9s))`（`BACKUP_BACKFILL_BUDGET_MS` / `BACKUP_BACKFILL_SOFT_TIMEOUT_MS` 可调）；失败按 `not_found/rate_limited/gateway_error/timeout/source_unavailable/not_supported/unavailable/unknown` 写入 `backup_meta.failures` 并在界面/toast 显示原因分布。
+- 缩略图：复制前对图片/贴纸预生成缺失预览（3 并发，复用 ≥512 字节预览；临时文件 `<key>.job-<jobId>.tmp.jpg`，完成后清理）；只复制有效预览（防止旧逻辑把损坏/过小的预览带入备份）。
+- 前端：全局追踪运行中 job，每 1.5 秒轮询，离开设置页/切页签/隐藏页面仍继续；完成 toast 一次并刷新工作区与备份列表；失败 toast 原因，最近任务可重试并预填账号/选项；设置页显示「后台备份中」进度卡与最近任务。只读备份工作区停掉消息/activity/WS 补漏轮询，切回普通账号自动恢复；`/api/archive` 改为两条 `GROUP BY` 聚合查询。
+- 文档：`docs/CACHE.md` 7.1/7.2 已同步字段、预算、失败原因与红线。
+
+### 14.3 以后必须遵守的规则
+
+1. 备份复制/补拉/缩略图不得阻塞 HTTP 请求线程；POST 返回 202 后所有耗时步骤在后台 job 中做，并保留可查询进度与失败原因。
+2. 后台任务在复制前必须重新校验源账号未被归档/删除；失败不能留下手动快照，只能保留原自动归档。
+3. 备份媒体必须复制到新 key，源/备份不共享文件；只复制通过 `previewReady`（≥512 字节）的预览；job 临时缩略图文件独立命名并清理。
+4. 归档只读 `preHandler` 保持：非 GET 命中归档账号返回 403 `ACCOUNT_ARCHIVED`（仅放行 restore 与两个翻译派生接口）；`GET /api/backup-jobs*` 为 GET，不能被拦截；打开备份只读缓存，不触网关。
+5. 补拉仍必须经过 `withMediaSlot`（每网关 120ms 最小间隔、每网关最多 4 并发、429/503 冷却），不能因 job 并发 4 直接并发打网关。
+6. 只读备份工作区不得恢复消息/activity/WS 轮询；切回普通账号后必须恢复实时轮询并刷新。测试需用本地 fixture 验证 4 秒以上窗口无轮询增长。
+7. 新版本部署后若 499 类问题仍在，先核对源账号已连接、OpenWA `CHAT_MEDIA_ARCHIVE_ENABLED=true` 与媒体是否超过 7 天/已删除，再查看任务失败原因分布；不要用降低网关槽位间隔的方式「提速」。
+
+### 14.4 验证（本地隔离 fixture，不代表线上网关/真机）
+
+- 服务端 299 项全部通过（带本机 ffmpeg；`archive-regression` 21 项；无 ffmpeg 时 1 项跳过）；翻译 34/34；浏览器回归 151/151；冒烟 ALL PASS。
+- 只读备份工作区用例在打开会话后等待 4.6 秒，断言 `/conversations`、`/activity` 与 `/messages?after/limit=120` 请求数不增长，切回普通账号后 activity 轮询恢复；后台任务用例断言离开设置页后仍轮询并在完成时收到 toast。
+- APK 0.9.116 / code 164，minSdk 26 / targetSdk 34，证书 SHA-256 保持 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1`；大小 5,608,986 字节，SHA-256 `788DEACFCE4824635E65E2C58843F2112AF36AA897D7AA5F35D19C061175E436`；APK 内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`。
+- 未连接 Android 真机，覆盖安装、原生通知与真实服务器对 OpenWA 的 499 级补拉耗时需部署后实测；本次未向真实 WhatsApp 客户发送任何消息。
+

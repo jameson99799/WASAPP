@@ -42,6 +42,42 @@ const fixtureConversations = (state) => {
   if (state.extraConversation) rows.push(state.extraConversation);
   return rows;
 };
+const backupJobDto = (job) => {
+  const { row: _row, ...dto } = job;
+  return { ...dto, options: { ...dto.options }, progress: { ...dto.progress },
+    counts: dto.counts ? { ...dto.counts } : null, failures: { ...dto.failures }, previews: { ...dto.previews } };
+};
+const finishBackupJob = (state, job, failedError = '') => {
+  const now = Date.now();
+  if (failedError) {
+    job.status = 'failed';
+    job.phase = 'failed';
+    job.error = failedError;
+    job.errorCode = state.failBackupCode || 'BACKUP_FAILED';
+    job.finishedAt = now;
+    job.updatedAt = now;
+    job.progress = { ...job.progress, label: '备份失败' };
+    return;
+  }
+  const row = job.row;
+  const generated = Number(row.counts.previewsGenerated) || 0;
+  const reused = Number(row.counts.previewsReused) || 0;
+  job.status = 'done';
+  job.phase = 'done';
+  job.progress = {
+    ...job.progress, percent: 100, phaseDone: job.progress.phaseTotal,
+    label: '备份完成', pulled: Number(row.counts.backfilledMedia) || 0,
+    failed: Number(row.counts.missingMedia) || 0, previewsGenerated: generated, previewsReused: reused,
+  };
+  job.counts = { ...row.counts };
+  job.failures = { ...(row.failures ?? {}) };
+  job.previews = { total: generated + reused, generated, reused, failed: 0 };
+  job.finishedAt = now;
+  job.updatedAt = now;
+  job.backupId = row.id;
+  job.backup = row;
+  (state.archiveRows ??= []).push(row);
+};
 const message = (conversationId, text, id = `${conversationId}-message`) => ({ id, conversationId,
   waMessageId: id, direction: 'in', type: 'text', text, translation: null, translatedLang: null,
   senderName: null, senderId: null, senderPhone: null, mentions: [], reaction: null, transcript: null,
@@ -98,13 +134,60 @@ const server = createServer(async (req, res) => {
       const acc = state.accounts.find((a) => a.id === id);
       const options = { text: true, image: true, video: true, audio: true, file: true, ...(input.options ?? {}) };
       const seq = (state.backupSeq = (state.backupSeq ?? 0) + 1);
-      const row = { id: `acc-backup-${seq}`, name: `${acc?.name ?? id}备份`, provider: 'openwa',
-        archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: acc?.name ?? id, options,
-        counts: { conversations: 2, messages: 2, mediaFiles: 1, mediaBytes: 2048, missingMedia: 1, skippedByOption: 0 },
-        conversations: 2, messages: 2 };
-      (state.archiveRows ??= []).push(row);
       (state.backupRequests ??= []).push({ id, input });
-      result = row;
+      state.backupJobs ??= [];
+      let job = state.backupJobs.find((item) => item.accountId === id && item.status === 'running');
+      const reused = Boolean(job);
+      if (!job) {
+        const now = Date.now();
+        const row = { id: `acc-backup-${seq}`, name: `${acc?.name ?? id}备份`, provider: 'openwa',
+          archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: acc?.name ?? id, options,
+          counts: { conversations: 2, messages: 2, mediaFiles: 1, mediaBytes: 2048, backfilledMedia: 1, missingMedia: 1,
+            skippedByOption: 0, previewsGenerated: 0, previewsReused: 0 },
+          failures: { not_found: 1 },
+          conversations: 2, messages: 2 };
+        job = {
+          id: `job-backup-${seq}`, accountId: id, sourceName: acc?.name ?? id, status: 'running', phase: 'backfilling', options,
+          progress: { percent: 40, label: '正在从网关补拉未缓存的媒体（1/2）…', phaseDone: 1, phaseTotal: 2,
+            pulled: 0, failed: 0, previewsGenerated: 0, previewsReused: 0 },
+          counts: null, failures: {}, previews: { total: 0, generated: 0, reused: 0, failed: 0 },
+          createdAt: now, updatedAt: now, finishedAt: null, backupId: null, backup: null, error: '', errorCode: '',
+          row,
+        };
+        state.backupJobs.unshift(job);
+        state.backupJobHoldLeft = Math.max(0, Number(state.backupJobHold ?? 0));
+      }
+      status = 202;
+      result = { ok: true, job: backupJobDto(job), reused };
+    }
+    else if (endpoint === '/backup-jobs' && req.method === 'GET') {
+      const accountId = url.searchParams.get('accountId');
+      result = { jobs: (state.backupJobs ?? [])
+        .filter((job) => !accountId || job.accountId === accountId)
+        .map((job) => backupJobDto(job)) };
+    }
+    else if (/^\/backup-jobs\/[^/]+$/.test(endpoint) && req.method === 'GET') {
+      const jobId = decodeURIComponent(endpoint.split('/')[2]);
+      const job = (state.backupJobs ?? []).find((item) => item.id === jobId);
+      if (!job) {
+        status = 404;
+        result = { error: '备份任务不存在或已过期，请重新发起备份', code: 'BACKUP_JOB_NOT_FOUND' };
+      } else {
+        if (job.status === 'running') {
+          (state.backupJobPolls ??= []).push(jobId);
+          if ((state.backupJobHoldLeft ?? 0) > 0) {
+            state.backupJobHoldLeft -= 1;
+            job.updatedAt = Date.now();
+            const nextDone = Math.min(job.progress.phaseTotal, job.progress.phaseDone + 1);
+            job.progress = { ...job.progress, phaseDone: nextDone, pulled: job.progress.pulled + 1,
+              percent: Math.min(65, job.progress.percent + 10), label: `正在从网关补拉未缓存的媒体（${nextDone}/${job.progress.phaseTotal}）…` };
+            if (state.backupJobHoldLeft === 0) finishBackupJob(state, job, state.failBackupError || '');
+          } else {
+            finishBackupJob(state, job, state.failBackupError || '');
+          }
+        }
+        result = backupJobDto(job);
+      }
     }
     else if (/^\/accounts\/[^/]+\/restore$/.test(endpoint) && req.method === 'POST') {
       const id = endpoint.split('/')[2];
@@ -176,6 +259,7 @@ const server = createServer(async (req, res) => {
       result = { link: `https://call.whatsapp.com/${input.type === 'video' ? 'video' : 'voice'}/fixture-call-link` };
     }
     else if (endpoint === '/conversations') {
+      state.conversationListRequests = (state.conversationListRequests ?? 0) + 1;
       const requestedAccount = url.searchParams.get('accountId');
       const backupRow = (state.archiveRows ?? []).find((row) => row.id === requestedAccount);
       result = (backupRow
@@ -503,6 +587,7 @@ const server = createServer(async (req, res) => {
           state.messages[id].push(result);
         }
       } else {
+        (state.messageGetRequests ??= []).push({ id, query: url.search });
         if (url.searchParams.has('after') || url.searchParams.get('limit') === '120') {
           (state.pollRequests ??= []).push(url.search);
         }
@@ -597,7 +682,9 @@ const server = createServer(async (req, res) => {
       if (m) {
         const key = ['audio', 'voice', 'ptt'].includes(m.type) ? 'transcriptTranslation' : 'translation';
         m[key] = `New translation ${state.translateRequests.length}`;
-        result = { ...m, id: rawId };
+        // Mirror the server: a backup message keeps its snapshot conversation id
+        // so the response updates the open read-only chat directly.
+        result = { ...m, id: rawId, conversationId: rawId.startsWith('bk-') ? `bk-${m.conversationId}` : m.conversationId };
       } else {
         status = 404;
         result = { error: '消息不存在' };
@@ -662,7 +749,7 @@ async function pageFor(t, {
 } = {}) {
   scenario = { messages: { 'chat-a': [message('chat-a', 'History A')], 'chat-b': [message('chat-b', 'History B')],
     'chat-c': [message('chat-c', 'History C')] }, qrPolls: 0, sameNames, includeAccountB, staff,
-    archiveRows: [], serverVersion: null, apkUrl: null,
+    archiveRows: [], backupJobs: [], backupJobHold: 0, serverVersion: null, apkUrl: null,
     mutedIds: muteChatA ? new Set(['chat-a']) : null,
     archivedIds: archivedChatA ? new Set(['chat-a']) : null,
     unreadIds: unreadChatA ? { 'chat-a': unreadChatA } : null,
@@ -3722,6 +3809,166 @@ test('manual backup creation respects the selected content switches and opens as
   await page.waitForFunction(() => !document.querySelector('.settings-page'));
   await page.waitForFunction(() => document.querySelectorAll('.list-wrap .chips button').length === 2);
   assert.equal(await page.$('.list-wrap .chips button.chip-backup'), null);
+});
+
+test('a background backup keeps running after leaving settings and shows live progress', async (t) => {
+  const page = await pageFor(t);
+  scenario.backupJobHold = 3;
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('还没有备份'));
+  await clickText(page, '.section-head button', '手动备份');
+  await page.waitForSelector('.backup-option-row');
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('.backup-create-form button')].find((b) => b.textContent.includes('开始备份'));
+    if (!button) throw new Error('missing start backup button');
+    button.click();
+  });
+  // The creation sheet closes immediately; progress is shown in the settings page.
+  await page.waitForFunction(() => !document.querySelector('.sheet .backup-create-form'));
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('备份已在后台开始'));
+  await page.waitForSelector('.backup-job-card');
+  const firstCard = await page.$eval('.backup-job-card', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(firstCard, /后台备份中/);
+  assert.match(firstCard, /account-a 的备份/);
+  assert.match(firstCard, /1 个任务/);
+  assert.match(firstCard, /已补拉 \d+/);
+  assert.match(firstCard, /未能取得 0/);
+  assert.match(firstCard, /离开这个页面或切换页签也不会中断/);
+  const bar = await page.$eval('.backup-job-bar', (el) => ({ role: el.getAttribute('role'), value: Number(el.getAttribute('aria-valuenow')) }));
+  assert.equal(bar.role, 'progressbar');
+  assert.ok(bar.value >= 40 && bar.value < 100, `running progress is partial: ${bar.value}`);
+  // Polling advances the card without a manual refresh.
+  await page.waitForFunction(() => Number(document.querySelector('.backup-job-bar')?.getAttribute('aria-valuenow')) >= 50);
+  const moved = await page.$eval('.backup-job-card', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(moved, /已补拉 [1-9]/);
+  assert.equal(await page.$('.backup-card'), null, 'no snapshot appears before the job finishes');
+  // Leaving settings keeps the job running; completion is announced on the chats page.
+  await page.click('.settings-head [aria-label="返回"]');
+  await page.waitForFunction(() => !document.querySelector('.settings-page'));
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('已创建备份'), { timeout: 9000 });
+  const toast = await page.$eval('.toast', (el) => el.textContent);
+  assert.match(toast, /已创建备份「account-a备份」/);
+  assert.match(toast, /已补拉 1 个未缓存媒体/);
+  assert.match(toast, /1 个媒体无法获取/);
+  assert.match(toast, /消息或媒体已不存在 1/);
+  assert.ok((scenario.backupJobPolls ?? []).length >= 3, 'job polling continued after leaving settings');
+  // Re-entering settings shows both the completed task and the new snapshot.
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForSelector('.backup-card');
+  const recent = await page.$eval('.backup-job-recent', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(recent, /最近备份任务/);
+  assert.match(recent, /已完成/);
+  assert.match(recent, /已创建「account-a备份」/);
+  assert.match(recent, /消息或媒体已不存在 1 个/);
+  const card = await page.$eval('.backup-card', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(card, /有 1 个媒体在创建这份备份时无法取得/);
+  assert.match(card, /本次失败原因分布：消息或媒体已不存在 1 个/);
+  assert.equal(await page.$('.backup-job-bar'), null, 'the running card disappears once the job is done');
+});
+
+test('a failed background backup explains why and can be retried with the same options', async (t) => {
+  const page = await pageFor(t);
+  scenario.failBackupError = '源账号在备份过程中被归档，备份已取消';
+  scenario.failBackupCode = 'ACCOUNT_ARCHIVED';
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('还没有备份'));
+  await clickText(page, '.section-head button', '手动备份');
+  await page.waitForSelector('.backup-option-row');
+  await page.evaluate(() => {
+    for (const label of ['视频', '文件']) {
+      const row = [...document.querySelectorAll('.backup-option-row')].find((r) => r.querySelector('strong')?.textContent.trim() === label);
+      if (!row) throw new Error(`missing backup option ${label}`);
+      row.querySelector('[role="switch"]').click();
+    }
+  });
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('.backup-create-form button')].find((b) => b.textContent.includes('开始备份'));
+    if (!button) throw new Error('missing start backup button');
+    button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('备份失败：源账号在备份过程中被归档，备份已取消'));
+  assert.equal((scenario.archiveRows ?? []).length, 0, 'a failed job must not add a snapshot');
+  await page.waitForSelector('.backup-job-result.err');
+  const failedCard = await page.$eval('.backup-job-result.err', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(failedCard, /失败/);
+  assert.match(failedCard, /源账号在备份过程中被归档，备份已取消/);
+  // Retry opens the creation sheet prefilled with the same account and switches.
+  delete scenario.failBackupError;
+  delete scenario.failBackupCode;
+  await clickText(page, '.backup-job-result button', '重试备份');
+  await page.waitForSelector('.backup-option-row');
+  const prefilled = await page.evaluate(() => ({
+    source: document.querySelector('.backup-create-form select')?.value,
+    switches: [...document.querySelectorAll('.backup-option-row [role="switch"]')].map((el) => el.getAttribute('aria-checked')),
+  }));
+  assert.equal(prefilled.source, 'account-a');
+  assert.deepEqual(prefilled.switches, ['true', 'true', 'false', 'true', 'false']);
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('.backup-create-form button')].find((b) => b.textContent.includes('开始备份'));
+    if (!button) throw new Error('missing start backup button');
+    button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('已创建备份「account-a备份」'));
+  await page.waitForSelector('.backup-card');
+  assert.equal(scenario.backupRequests.length, 2);
+  assert.equal(scenario.backupRequests[1].id, 'account-a');
+  assert.deepEqual(scenario.backupRequests[1].input.options, scenario.backupRequests[0].input.options);
+  assert.deepEqual(scenario.backupRequests[1].input.options, { text: true, image: true, video: false, audio: true, file: false });
+  assert.equal(scenario.archiveRows.filter((row) => row.kind === 'manual').length, 1);
+  const recent = await page.$eval('.backup-job-recent', (el) => el.textContent.replace(/\s+/g, ' '));
+  assert.match(recent, /失败/);
+  assert.match(recent, /已完成/);
+  assert.ok(await page.$('.backup-job-result.err .backup-job-actions button'), 'the failed task still offers retry');
+});
+
+test('a read-only backup workspace stops live polling until the operator returns to a live account', async (t) => {
+  const page = await pageFor(t);
+  scenario.archiveRows.push({
+    id: 'acc-backup-idle', name: 'account-a备份', provider: 'openwa',
+    archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: 'account-a',
+    options: { text: true, image: true, video: true, audio: true, file: true },
+    counts: { conversations: 2, messages: 2, mediaFiles: 0, mediaBytes: 0, missingMedia: 0, skippedByOption: 0 },
+    conversations: 2, messages: 2,
+  });
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForSelector('.list-wrap .chips button.chip-backup');
+  await page.evaluate(() => document.querySelector('.list-wrap .chips button.chip-backup').click());
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
+  await page.waitForFunction(() => document.querySelectorAll('.conv').length === 2);
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
+  await page.waitForSelector('.backup-chat-banner');
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const snapshot = () => ({
+    conversations: scenario.conversationListRequests ?? 0,
+    activity: scenario.activityRequests ?? 0,
+    backupMessageGets: (scenario.messageGetRequests ?? []).filter((entry) => entry.id.startsWith('bk-')).length,
+  });
+  const before = snapshot();
+  // Stay in the backup chat across the 4-second message/3-second activity timers.
+  await new Promise((resolve) => setTimeout(resolve, 4600));
+  const after = snapshot();
+  assert.equal(after.conversations, before.conversations, 'a backup workspace must not re-fetch the live conversation list');
+  assert.equal(after.activity, before.activity, 'a backup workspace must not poll live activity');
+  assert.equal(after.backupMessageGets, before.backupMessageGets, 'a backup chat must not poll stored messages');
+  assert.equal(await page.$('.composer textarea'), null, 'the backup stays read-only');
+  assert.ok(await page.evaluate(() => document.querySelector('.messages').textContent.includes('History A')));
+  // Switching back to the live account resumes activity polling.
+  await page.evaluate(() => {
+    const live = [...document.querySelectorAll('.list-wrap .chips button')]
+      .find((el) => !el.classList.contains('chip-backup') && el.textContent.includes('account-a'));
+    if (!live) throw new Error('missing live account chip');
+    live.click();
+  });
+  await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup.on'));
+  const deadline = Date.now() + 7000;
+  while (Date.now() < deadline && (scenario.activityRequests ?? 0) <= after.activity) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok((scenario.activityRequests ?? 0) > after.activity, 'live activity polling resumes after leaving the backup');
 });
 
 test('a backup workspace closes itself after the configured minutes away', async (t) => {

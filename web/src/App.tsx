@@ -3,7 +3,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { del, get, getApiBase, getToken, patch, post, setToken, wsUrl } from './api';
-import type { Account, AiConfig, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
+import type { Account, AiConfig, ArchiveRow, BackupJob, ChatTemplate, Conversation, Message, SettingsInfo } from './types';
 import { Login } from './components/Login';
 import { ConversationList } from './components/ConversationList';
 import type { SearchHit } from './components/ConversationList';
@@ -138,6 +138,62 @@ function sortConversations(list: Conversation[]): Conversation[] {
 const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
 /** Minutes to keep an unwatched backup workspace selected (0 = never close). */
 const BACKUP_AUTOCLOSE_KEY = 'wa_backup_autoclose_minutes';
+/** Backup job ids whose completion toast was already shown on this profile. */
+const BACKUP_TOASTED_KEY = 'wa_backup_toasted_jobs';
+
+const BACKUP_FAILURE_LABELS: Record<string, string> = {
+  not_found: '消息或媒体已不存在',
+  rate_limited: '网关限流',
+  gateway_error: '网关或网络异常',
+  timeout: '拉取超时',
+  source_unavailable: '源账号未连接或已不可用',
+  not_supported: '账号类型不支持媒体下载',
+  unavailable: '消息缺少可下载的媒体',
+  unknown: '其他原因',
+};
+
+function backupFailureText(reason: string): string {
+  return BACKUP_FAILURE_LABELS[reason] ?? reason;
+}
+
+function loadToastedBackupJobs(): Set<string> {
+  try {
+    const raw = localStorage.getItem(BACKUP_TOASTED_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function persistToastedBackupJobs(ids: Set<string>): void {
+  try {
+    localStorage.setItem(BACKUP_TOASTED_KEY, JSON.stringify([...ids].slice(-200)));
+  } catch {
+    /* storage disabled: the in-memory set still prevents duplicates */
+  }
+}
+
+function backupDoneToast(job: BackupJob): string {
+  const name = job.backup?.name || `${job.sourceName || '账号'}备份`;
+  const counts = job.counts ?? job.backup?.counts ?? null;
+  const pulled = Number(counts?.backfilledMedia ?? job.progress?.pulled ?? 0) || 0;
+  const missing = Number(counts?.missingMedia ?? job.progress?.failed ?? 0) || 0;
+  const generated = Number(counts?.previewsGenerated ?? job.previews?.generated ?? 0) || 0;
+  const reasons = Object.entries(job.failures ?? {})
+    .map(([reason, count]) => [reason, Number(count) || 0] as const)
+    .filter(([, count]) => count > 0);
+  let text = `已创建备份「${name}」`;
+  if (pulled > 0) text += `（已补拉 ${pulled} 个未缓存媒体）`;
+  if (missing > 0) {
+    const reasonText = reasons.length > 0
+      ? `：${reasons.map(([reason, count]) => `${backupFailureText(reason)} ${count}`).join('、')}`
+      : '';
+    text += `（${missing} 个媒体无法获取，未包含${reasonText}）`;
+  }
+  if (generated > 0) text += `（已预生成 ${generated} 个缩略图）`;
+  return text;
+}
 /** First paint window. Rendering 200 bubbles was slow on a phone; older
  * messages load on scroll-up, so 80 keeps opening a chat near-instant. */
 const MESSAGE_PAGE_LIMIT = 80;
@@ -163,17 +219,6 @@ function resolveActiveAccount(list: Account[], current: string): string {
   if (saved && ids.has(saved)) return saved;
   return (list.find((a) => a.provider === 'openwa') ?? list[0])?.id ?? '';
 }
-
-/** Shape returned by GET /api/archive (archived accounts double as backups). */
-type ArchiveRow = {
-  id: string;
-  name: string;
-  provider?: string;
-  archivedAt?: number | null;
-  backupAt?: number | null;
-  kind?: string;
-  sourceName?: string;
-};
 
 const EMPTY_ACCOUNT_CONFIG: Account['config'] = {
   baseUrl: '', sessionId: '', phoneNumberId: '', apiVersion: '',
@@ -247,6 +292,9 @@ export default function App() {
   const archivedIds = useMemo(() => new Set(archivedAccounts.map((a) => a.id)), [archivedAccounts]);
   /** Viewing a backup snapshot: chats and media stay readable, writes are off. */
   const readOnlyWorkspace = Boolean(activeAccount && archivedIds.has(activeAccount));
+  // Realtime loops are created once, so they read the read-only state from a ref.
+  const readOnlyRef = useRef(false);
+  readOnlyRef.current = readOnlyWorkspace;
   const workspaceAccounts = useMemo(() => [...accounts, ...archivedAccounts], [accounts, archivedAccounts]);
   const isArchivedWorkspace = useCallback(
     (id?: string | null) => Boolean(id && archivedAccountsRef.current.some((a) => a.id === id)),
@@ -414,6 +462,12 @@ export default function App() {
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
   const [typing, setTyping] = useState<{ conversationId: string; at: number } | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  /** Background manual-backup tasks tracked globally so leaving settings keeps them alive. */
+  const [backupJobs, setBackupJobs] = useState<BackupJob[]>([]);
+  const backupJobsRef = useRef<BackupJob[]>([]);
+  const backupToastedRef = useRef<Set<string>>(loadToastedBackupJobs());
+  const backupTrackedRunningRef = useRef<Set<string>>(new Set());
+  const [backupRefreshKey, setBackupRefreshKey] = useState(0);
   // Bumped when a fresh media ticket arrives so avatar URLs re-render with it.
   const [, setMediaTicketTick] = useState(0);
   const [listWidth, setListWidth] = useState<number>(() => {
@@ -907,6 +961,155 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     }
   }, []);
 
+  /**
+   * Announces a finished background backup once per profile: success refreshes
+   * the workspace (the snapshot becomes a read-only account chip) and the
+   * backup list; failure keeps the reason visible with a retry.
+   */
+  const announceBackupJob = useCallback((job: BackupJob) => {
+    if (!job || (job.status !== 'done' && job.status !== 'failed')) return;
+    if (backupToastedRef.current.has(job.id)) return;
+    const finishedAt = Number(job.finishedAt ?? 0);
+    const recent = finishedAt > 0 && Date.now() - finishedAt < 10 * 60_000;
+    // Jobs that finished long ago in another session are only listed, not toasted.
+    if (!recent && !backupTrackedRunningRef.current.has(job.id)) return;
+    backupToastedRef.current.add(job.id);
+    persistToastedBackupJobs(backupToastedRef.current);
+    backupTrackedRunningRef.current.delete(job.id);
+    setBackupRefreshKey((n) => n + 1);
+    if (job.status === 'done') {
+      showToast('ok', backupDoneToast(job));
+      void refreshAll().catch(() => {});
+    } else {
+      showToast('err', `备份失败：${job.error || '未知错误'}`);
+    }
+  }, [showToast, refreshAll]);
+
+  const applyBackupJob = useCallback((incoming: BackupJob | null | undefined) => {
+    if (!incoming?.id) return;
+    const prev = backupJobsRef.current;
+    const existing = prev.find((job) => job.id === incoming.id);
+    if (existing) {
+      if (existing.status !== 'running' && incoming.status === 'running') return;
+      if (Number(incoming.updatedAt || 0) < Number(existing.updatedAt || 0)) return;
+      const merged: BackupJob = existing.status !== 'running'
+        ? { ...incoming, status: existing.status, phase: existing.phase }
+        : incoming;
+      if (JSON.stringify(existing) === JSON.stringify(merged)) {
+        if (merged.status === 'running') backupTrackedRunningRef.current.add(merged.id);
+        return;
+      }
+      const next = prev.map((job) => (job.id === incoming.id ? merged : job));
+      backupJobsRef.current = next;
+      setBackupJobs(next);
+      if (merged.status === 'running') backupTrackedRunningRef.current.add(merged.id);
+      else announceBackupJob(merged);
+      return;
+    }
+    const next = [incoming, ...prev].slice(0, 30);
+    backupJobsRef.current = next;
+    setBackupJobs(next);
+    if (incoming.status === 'running') backupTrackedRunningRef.current.add(incoming.id);
+    else announceBackupJob(incoming);
+  }, [announceBackupJob]);
+
+  /** The server lost the job (restart/restart-expiry): surface it as failed. */
+  const markBackupJobLost = useCallback((jobId: string) => {
+    const prev = backupJobsRef.current;
+    const existing = prev.find((job) => job.id === jobId);
+    if (!existing || existing.status !== 'running') return;
+    const now = Date.now();
+    const lost: BackupJob = {
+      ...existing,
+      status: 'failed',
+      phase: 'failed',
+      error: '备份任务不存在或已过期（服务器可能已重启），请重新发起备份',
+      errorCode: 'BACKUP_JOB_NOT_FOUND',
+      finishedAt: now,
+      updatedAt: now,
+      progress: { ...existing.progress, label: '备份失败' },
+    };
+    const next = prev.map((job) => (job.id === jobId ? lost : job));
+    backupJobsRef.current = next;
+    setBackupJobs(next);
+    announceBackupJob(lost);
+  }, [announceBackupJob]);
+
+  const onBackupJobStarted = useCallback((job: BackupJob) => {
+    if (job?.status === 'running') backupTrackedRunningRef.current.add(job.id);
+    applyBackupJob(job);
+  }, [applyBackupJob]);
+
+  const onBackupJobsSync = useCallback((jobs: BackupJob[]) => {
+    // Apply oldest first so the newest snapshot wins when timestamps tie.
+    for (const job of [...(jobs ?? [])].reverse()) applyBackupJob(job);
+  }, [applyBackupJob]);
+
+  // Pick up running/recent backup jobs for this login (survives a page reload).
+  useEffect(() => {
+    if (!token) {
+      backupJobsRef.current = [];
+      backupTrackedRunningRef.current.clear();
+      setBackupJobs([]);
+      return undefined;
+    }
+    let cancelled = false;
+    const tokenAtStart = token;
+    void (async () => {
+      try {
+        const res = await get<{ jobs?: BackupJob[] }>('/backup-jobs');
+        if (cancelled || getToken() !== tokenAtStart) return;
+        onBackupJobsSync(res?.jobs ?? []);
+      } catch {
+        /* best effort; the backup settings tab retries when opened */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, onBackupJobsSync]);
+
+  const runningBackupIds = useMemo(
+    () => backupJobs.filter((job) => job.status === 'running').map((job) => job.id),
+    [backupJobs],
+  );
+  const runningBackupKey = runningBackupIds.join(',');
+
+  // Poll only jobs that are still running, from any page/tab of the app.
+  useEffect(() => {
+    if (!token || runningBackupKey === '') return undefined;
+    let cancelled = false;
+    let busy = false;
+    const tick = async () => {
+      if (cancelled || busy) return;
+      busy = true;
+      try {
+        for (const jobId of runningBackupKey.split(',')) {
+          if (cancelled || getToken() !== token) return;
+          try {
+            const job = await get<BackupJob>(`/backup-jobs/${encodeURIComponent(jobId)}`);
+            if (!cancelled) applyBackupJob(job);
+          } catch (e: any) {
+            if (!cancelled && e?.code === 'BACKUP_JOB_NOT_FOUND') {
+              if (backupJobsRef.current.some((item) => item.id === jobId && item.status === 'running')) {
+                markBackupJobLost(jobId);
+              }
+            }
+          }
+        }
+      } finally {
+        busy = false;
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, runningBackupKey, applyBackupJob, markBackupJobLost]);
+
   useEffect(() => {
     activeRef.current = activeConv;
   }, [activeConv]);
@@ -936,6 +1139,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     let busy = false;
     let inflight: AbortController | null = null;
     const tick = async () => {
+      // Backup snapshots are immutable local copies; nothing can arrive and
+      // polling them only kept the connection busy while scrolling.
+      if (readOnlyRef.current) return;
       if (document.hidden || busy) return;
       const conversationId = activeConv.id;
       const current = messagesRef.current;
@@ -1247,6 +1453,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
 
     /** Applies one realtime event; also fed by the HTTP activity fallback. */
     const handleRealtimeEvent = (evt: any) => {
+      // While an operator reads a read-only backup snapshot, live traffic must
+      // not churn its conversation list or pop notifications over it; the
+      // normal workspace catches up via refreshConversations on return.
+      if (readOnlyRef.current) return;
       if (evt.type === 'message.new' || evt.type === 'message.updated') {
         const msg: Message = evt.message;
         const active = activeRef.current;
@@ -1462,8 +1672,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         lastWsFrameRef.current = Date.now();
         backoff = 1000;
         // Catch up on everything missed while the socket was down.
-        void refreshConversations().catch(() => {});
-        void refreshActiveMessages().catch(() => {});
+        // Backup snapshots do not need live catch-up polling.
+        if (!readOnlyRef.current) {
+          void refreshConversations().catch(() => {});
+          void refreshActiveMessages().catch(() => {});
+        }
       };
       ws.onmessage = (event) => {
         if (closed || socket !== ws || getToken() !== token) return;
@@ -1530,7 +1743,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // cursor. It runs regardless of socket state, so a silently half-open
     // socket costs seconds rather than the 40+ s old liveness probe.
     const pollActivity = async () => {
-      if (closed || activityBusy) return;
+      // No activity polling in a read-only backup workspace: it is a snapshot,
+      // and the live workspace refreshes when the operator selects it again.
+      if (closed || activityBusy || readOnlyRef.current) return;
       activityBusy = true;
       const epoch = activityEpoch;
       try {
@@ -1619,8 +1834,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // Wake up immediately: refresh the list and reconnect if needed.
     const wake = () => {
       if (closed || document.hidden) return;
-      void refreshConversations().catch(() => {});
-      void pollActivity();
+      if (!readOnlyRef.current) {
+        void refreshConversations().catch(() => {});
+        void pollActivity();
+      }
       // Back from the background: a socket that stayed OPEN but went silent is
       // dead (the phone suspended the WebView). Rebuild it now instead of
       // waiting for the ping timeout to notice.
@@ -2477,6 +2694,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           }}
           backupAutoClose={backupAutoClose}
           onBackupAutoCloseChange={changeBackupAutoClose}
+          backupJobs={backupJobs}
+          backupRefreshKey={backupRefreshKey}
+          onBackupJobStarted={onBackupJobStarted}
+          onBackupJobsSync={onBackupJobsSync}
           onStaffBound={bindStaffAccount}
           onClose={() => setSettingsOpen(false)}
           onRefresh={refreshAll}

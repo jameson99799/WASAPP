@@ -172,7 +172,20 @@ function parseBackupMeta(raw) {
                 backfilledMedia: Number(parsed.counts?.backfilledMedia) || 0,
                 missingMedia: Number(parsed.counts?.missingMedia) || 0,
                 skippedByOption: Number(parsed.counts?.skippedByOption) || 0,
+                ...(parsed.counts?.previewsGenerated !== undefined
+                    ? { previewsGenerated: Number(parsed.counts.previewsGenerated) || 0 }
+                    : {}),
+                ...(parsed.counts?.previewsReused !== undefined
+                    ? { previewsReused: Number(parsed.counts.previewsReused) || 0 }
+                    : {}),
             },
+            ...(parsed.failures && typeof parsed.failures === 'object'
+                ? {
+                    failures: Object.fromEntries(Object.entries(parsed.failures)
+                        .map(([key, value]) => [key, Number(value) || 0])
+                        .filter(([, value]) => value > 0)),
+                }
+                : {}),
         };
     }
     catch {
@@ -204,65 +217,317 @@ function insertCopiedRow(db, table, row, overrides) {
     const sql = `INSERT INTO ${table} (${keys.map((k) => `"${k}"`).join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`;
     db.prepare(sql).run(...keys.map((key) => (key in overrides ? overrides[key] : row[key] ?? null)));
 }
+const backupJobs = new Map();
+const activeBackupJobs = new Map();
+const BACKUP_JOB_TTL_MS = 30 * 60 * 1000;
+const BACKUP_JOB_KEEP = 40;
+const BACKUP_JOB_BACKFILL_CONCURRENCY = 4;
+const BACKUP_JOB_BACKFILL_SOFT_TIMEOUT_MS = 40_000;
+const BACKUP_JOB_BACKFILL_MAX_BUDGET_MS = 300_000;
+const BACKUP_JOB_BACKFILL_MIN_BUDGET_MS = 30_000;
+function pruneBackupJobs(now = Date.now()) {
+    for (const [id, state] of backupJobs) {
+        const job = state.dto;
+        if (job.status !== 'running' && job.finishedAt && now - job.finishedAt > BACKUP_JOB_TTL_MS) {
+            backupJobs.delete(id);
+            if (activeBackupJobs.get(job.accountId) === id)
+                activeBackupJobs.delete(job.accountId);
+        }
+    }
+    if (backupJobs.size > BACKUP_JOB_KEEP) {
+        const finished = [...backupJobs.values()]
+            .filter((state) => state.dto.status !== 'running')
+            .sort((a, b) => Number(a.dto.finishedAt ?? 0) - Number(b.dto.finishedAt ?? 0));
+        while (backupJobs.size > BACKUP_JOB_KEEP && finished.length > 0) {
+            const state = finished.shift();
+            backupJobs.delete(state.dto.id);
+            if (activeBackupJobs.get(state.dto.accountId) === state.dto.id)
+                activeBackupJobs.delete(state.dto.accountId);
+        }
+    }
+}
+function snapshotBackupJob(state) {
+    const job = state.dto;
+    return {
+        ...job,
+        options: { ...job.options },
+        progress: { ...job.progress },
+        counts: job.counts ? { ...job.counts } : null,
+        failures: { ...job.failures },
+        previews: { ...job.previews },
+    };
+}
+function envMs(name) {
+    const value = Number(process.env[name]);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function classifyMediaResult(result) {
+    if (Number(result?.status) === 200)
+        return null;
+    const status = Number(result?.status) || 0;
+    if (status === 404)
+        return 'not_found';
+    if (status === 429 || status === 503)
+        return 'rate_limited';
+    if (status === 504 || status === 408)
+        return 'timeout';
+    if (status >= 400)
+        return 'gateway_error';
+    return 'unknown';
+}
+function classifyMediaError(error) {
+    const message = String(error?.message ?? error ?? '');
+    if (/不支持媒体下载|账号类型不支持/.test(message))
+        return 'not_supported';
+    if (/账号尚未连接|缺少 sessionId|账号不存在/.test(message))
+        return 'source_unavailable';
+    if (/消息不存在/.test(message))
+        return 'not_found';
+    return 'unknown';
+}
+function backupSourceStillActive(accountId) {
+    return () => {
+        const row = accountRow(accountId);
+        return Boolean(row) && Number(row.archived) !== 1;
+    };
+}
+function assertBackupSourceActive(accountId) {
+    const row = accountRow(accountId);
+    if (!row)
+        throw Object.assign(new Error('源账号在备份过程中被删除，备份已取消'), { code: 'NOT_FOUND' });
+    if (Number(row.archived) === 1) {
+        throw Object.assign(new Error('源账号在备份过程中被归档，备份已取消'), { code: 'ACCOUNT_ARCHIVED' });
+    }
+    return row;
+}
 /**
- * Manual backup: copies one active account's selected content into a new
- * archived account snapshot. The copy is self-contained (rows get fresh ids
- * and cached media bytes are duplicated), so later changes or deletion of the
- * source account never mutate the backup. The snapshot account is read-only
- * until restored as an active account.
+ * Pulls media that is not cached locally yet from the source gateway before
+ * the snapshot copies files. Runs with a much longer budget than a foreground
+ * request, records why each failure happened, and never lets abandoned gateway
+ * transfers pile up without bound (`zombies` caps them).
  */
-/**
- * Tries to pull media that is not cached on the server yet straight from the
- * gateway before a manual backup copies the files. Best effort and strictly
- * time-boxed: one dead transfer must neither stall the backup forever nor
- * abort it. Whatever still cannot be fetched is reported as missing.
- */
-async function backfillBackupMedia(messageIds, budgetMs, cacheDir) {
-    if (messageIds.length === 0 || budgetMs <= 0)
-        return 0;
+async function backfillBackupMediaForJob(state, missingIds, cacheDir, stillAllowed) {
+    const dto = state.dto;
+    const progress = dto.progress;
+    const total = missingIds.length;
+    if (total === 0)
+        return;
+    const configuredBudget = envMs('BACKUP_BACKFILL_BUDGET_MS');
+    const budgetMs = configuredBudget || Math.min(BACKUP_JOB_BACKFILL_MAX_BUDGET_MS, Math.max(BACKUP_JOB_BACKFILL_MIN_BUDGET_MS, total * 900));
+    const softTimeoutMs = envMs('BACKUP_BACKFILL_SOFT_TIMEOUT_MS') || BACKUP_JOB_BACKFILL_SOFT_TIMEOUT_MS;
     const deadline = Date.now() + budgetMs;
+    const outcomes = new Map();
     let next = 0;
-    const fetchOne = async (id) => {
-        const left = deadline - Date.now();
-        if (left <= 0)
+    let pulled = 0;
+    let failed = 0;
+    let zombies = 0;
+    dto.phase = 'backfilling';
+    progress.phaseDone = 0;
+    progress.phaseTotal = total;
+    progress.pulled = 0;
+    progress.failed = 0;
+    progress.percent = Math.max(progress.percent, 10);
+    progress.label = `正在从网关补拉未缓存的媒体（0/${total}）…`;
+    dto.updatedAt = Date.now();
+    const record = (id, outcome) => {
+        if (outcomes.has(id))
             return;
-        let timer = null;
+        outcomes.set(id, outcome);
+        if (outcome === 'ok') {
+            pulled += 1;
+        }
+        else {
+            failed += 1;
+            state.failureById.set(id, outcome);
+            dto.failures[outcome] = (Number(dto.failures[outcome]) || 0) + 1;
+        }
+        progress.phaseDone = outcomes.size;
+        progress.pulled = pulled;
+        progress.failed = failed;
+        progress.percent = 10 + Math.round(55 * (outcomes.size / total));
+        progress.label = `正在从网关补拉未缓存的媒体（${outcomes.size}/${total}）…`;
+        dto.updatedAt = Date.now();
+    };
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+    const fetchOne = async (id) => {
+        if (!stillAllowed()) {
+            record(id, 'source_unavailable');
+            return;
+        }
+        // Abandoned transfers still hold gateway slots: wait for them instead of
+        // stacking more requests than the gateway's own concurrency allows.
+        while (zombies >= BACKUP_JOB_BACKFILL_CONCURRENCY && Date.now() < deadline) {
+            await wait(50);
+            if (!stillAllowed()) {
+                record(id, 'source_unavailable');
+                return;
+            }
+        }
+        const left = deadline - Date.now();
+        if (left <= 0) {
+            record(id, 'timeout');
+            return;
+        }
+        let request;
         try {
-            await Promise.race([
-                getMessageMedia(id, { recover: true }),
-                new Promise((resolve) => {
-                    timer = setTimeout(() => resolve(null), left);
-                }),
-            ]);
+            request = getMessageMedia(id, { recover: true });
         }
-        catch {
-            /* stays missing and is counted during the copy */
+        catch (error) {
+            record(id, classifyMediaError(error));
+            return;
         }
-        finally {
-            if (timer)
-                clearTimeout(timer);
+        let timer = null;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ kind: 'timeout' }), Math.min(left, softTimeoutMs));
+        });
+        const outcome = await Promise.race([
+            request.then((result) => ({ kind: 'result', result }), (error) => ({ kind: 'error', error })),
+            timeout,
+        ]);
+        if (timer)
+            clearTimeout(timer);
+        if (outcome.kind === 'timeout') {
+            zombies += 1;
+            const release = () => {
+                zombies -= 1;
+            };
+            void request.then(release, release);
+            record(id, stillAllowed() ? 'timeout' : 'source_unavailable');
+            return;
         }
+        if (!stillAllowed()) {
+            record(id, 'source_unavailable');
+            return;
+        }
+        if (outcome.kind === 'error') {
+            record(id, classifyMediaError(outcome.error));
+            return;
+        }
+        record(id, classifyMediaResult(outcome.result) ?? 'ok');
     };
     const worker = async () => {
         while (true) {
-            if (Date.now() >= deadline)
+            if (!stillAllowed() || Date.now() >= deadline)
                 return;
             const index = next++;
-            if (index >= messageIds.length)
+            if (index >= total)
                 return;
-            await fetchOne(messageIds[index]);
+            await fetchOne(missingIds[index]);
         }
     };
-    await Promise.all(Array.from({ length: Math.min(3, messageIds.length) }, () => worker()));
-    let fetched = 0;
-    for (const id of messageIds) {
-        if (existsSync(path.join(cacheDir, `${backupMediaKey(id)}.bin`)))
-            fetched += 1;
+    await Promise.all(Array.from({ length: Math.min(BACKUP_JOB_BACKFILL_CONCURRENCY, total) }, () => worker()));
+    const allowed = stillAllowed();
+    for (const id of missingIds) {
+        if (!outcomes.has(id))
+            record(id, allowed ? 'timeout' : 'source_unavailable');
     }
-    return fetched;
+    progress.label = `媒体补拉完成（取得 ${pulled} 个，未取得 ${failed} 个）`;
+    progress.percent = 65;
+    dto.updatedAt = Date.now();
 }
-export async function createManualBackup(accountId, rawOptions) {
-    const db = getDb();
+/**
+ * Pre-generates inline image thumbnails before the copy so opening a backup
+ * does not run ffmpeg on every bubble as it scrolls into view. Existing valid
+ * previews are reused; ffmpeg runs outside any DB transaction, at the module's
+ * own concurrency limit, and a failed thumbnail never fails the backup.
+ */
+async function prepareBackupPreviewsForJob(state, previewItems, cacheDir, previewDir, stillAllowed) {
+    const dto = state.dto;
+    const progress = dto.progress;
+    let reused = 0;
+    const pending = [];
+    for (const item of previewItems) {
+        if (item.kind !== 'image' && item.kind !== 'sticker')
+            continue;
+        const key = backupMediaKey(item.id);
+        const sourceBin = path.join(cacheDir, `${key}.bin`);
+        if (!existsSync(sourceBin))
+            continue;
+        const sourcePreview = path.join(previewDir, `${key}.jpg`);
+        if (previewReady(sourcePreview)) {
+            reused += 1;
+            continue;
+        }
+        pending.push({ id: item.id, key, sourceBin, sourcePreview });
+    }
+    dto.previews = { total: reused + pending.length, generated: 0, reused, failed: 0 };
+    progress.previewsReused = reused;
+    progress.previewsGenerated = 0;
+    if (pending.length === 0) {
+        progress.percent = Math.max(progress.percent, 90);
+        return;
+    }
+    dto.phase = 'previews';
+    progress.phaseDone = 0;
+    progress.phaseTotal = pending.length;
+    progress.percent = 65;
+    progress.label = `正在预生成图片缩略图（0/${pending.length}）…`;
+    dto.updatedAt = Date.now();
+    let next = 0;
+    let done = 0;
+    let generated = 0;
+    let failed = 0;
+    let stopped = false;
+    const worker = async () => {
+        while (!stopped) {
+            if (!stillAllowed()) {
+                stopped = true;
+                return;
+            }
+            const index = next++;
+            if (index >= pending.length)
+                return;
+            const item = pending[index];
+            let ok = previewReady(item.sourcePreview);
+            if (!ok && existsSync(item.sourceBin)) {
+                try {
+                    if (!existsSync(previewDir))
+                        mkdirSync(previewDir, { recursive: true });
+                    const tmp = path.join(previewDir, `${item.key}.job-${dto.id}.tmp.jpg`);
+                    ok = await writeImagePreview(item.sourceBin, tmp);
+                    if (ok) {
+                        try {
+                            renameSync(tmp, item.sourcePreview);
+                        }
+                        catch {
+                            /* a concurrent viewer may have published a preview already */
+                        }
+                        ok = previewReady(item.sourcePreview);
+                    }
+                    try {
+                        if (existsSync(tmp))
+                            unlinkSync(tmp);
+                    }
+                    catch {
+                        /* best effort */
+                    }
+                }
+                catch {
+                    ok = false;
+                }
+            }
+            if (ok)
+                generated += 1;
+            else
+                failed += 1;
+            done += 1;
+            dto.previews.generated = generated;
+            dto.previews.failed = failed;
+            progress.phaseDone = done;
+            progress.previewsGenerated = generated;
+            progress.percent = 65 + Math.round(25 * (done / pending.length));
+            progress.label = `正在预生成图片缩略图（${done}/${pending.length}）…`;
+            dto.updatedAt = Date.now();
+            // Keep the single-threaded server responsive between two ffmpeg runs.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, pending.length) }, () => worker()));
+    progress.percent = Math.max(progress.percent, 90);
+    dto.updatedAt = Date.now();
+}
+export function startManualBackupJob(accountId, rawOptions) {
+    pruneBackupJobs();
     const source = accountRow(accountId);
     if (!source)
         throw Object.assign(new Error('账号不存在'), { code: 'NOT_FOUND' });
@@ -273,6 +538,104 @@ export async function createManualBackup(accountId, rawOptions) {
     if (!options.text && !options.image && !options.video && !options.audio && !options.file) {
         throw Object.assign(new Error('请至少选择一项要备份的内容'), { code: 'BAD_REQUEST' });
     }
+    const activeId = activeBackupJobs.get(accountId);
+    const existing = activeId ? backupJobs.get(activeId) : undefined;
+    if (existing && existing.dto.status === 'running') {
+        return { job: snapshotBackupJob(existing), reused: true };
+    }
+    const now = Date.now();
+    const sourceName = String(source.name || '').trim() || '账号';
+    const dto = {
+        id: uid('bkj'),
+        accountId,
+        sourceName,
+        status: 'running',
+        phase: 'scanning',
+        options: { ...options },
+        progress: {
+            percent: 2,
+            label: '正在统计要备份的消息…',
+            phaseDone: 0,
+            phaseTotal: 0,
+            pulled: 0,
+            failed: 0,
+            previewsGenerated: 0,
+            previewsReused: 0,
+        },
+        counts: null,
+        failures: {},
+        previews: { total: 0, generated: 0, reused: 0, failed: 0 },
+        createdAt: now,
+        updatedAt: now,
+        finishedAt: null,
+        backupId: null,
+        backup: null,
+        error: '',
+        errorCode: '',
+    };
+    const state = { dto, failureById: new Map(), done: Promise.resolve() };
+    backupJobs.set(dto.id, state);
+    activeBackupJobs.set(accountId, dto.id);
+    state.done = runManualBackupJob(state).then(() => undefined, (error) => markBackupJobFailed(state, error));
+    return { job: snapshotBackupJob(state), reused: false };
+}
+function markBackupJobFailed(state, error) {
+    const dto = state.dto;
+    if (dto.status !== 'running')
+        return;
+    const code = String(error?.code ?? '').trim() || 'BACKUP_FAILED';
+    const message = String(error?.message ?? error ?? '').trim() || '备份失败';
+    dto.status = 'failed';
+    dto.phase = 'failed';
+    dto.error = message;
+    dto.errorCode = code;
+    dto.finishedAt = Date.now();
+    dto.updatedAt = dto.finishedAt;
+    dto.progress.label = '备份失败';
+    if (activeBackupJobs.get(dto.accountId) === dto.id)
+        activeBackupJobs.delete(dto.accountId);
+    recordAudit('account.backup.failed', {
+        actor: '管理员',
+        role: 'admin',
+        accountId: dto.accountId,
+        target: dto.id,
+        detail: { error: message, code },
+    });
+}
+export function getBackupJob(jobId) {
+    pruneBackupJobs();
+    const state = backupJobs.get(String(jobId ?? ''));
+    return state ? snapshotBackupJob(state) : null;
+}
+export function listBackupJobs(accountId) {
+    pruneBackupJobs();
+    const filter = String(accountId ?? '').trim();
+    return [...backupJobs.values()]
+        .filter((state) => !filter || state.dto.accountId === filter)
+        .sort((a, b) => b.dto.createdAt - a.dto.createdAt)
+        .slice(0, 20)
+        .map(snapshotBackupJob);
+}
+/** Compatibility wrapper: starts a background backup and waits for it to finish. */
+export async function createManualBackup(accountId, rawOptions) {
+    const { job } = startManualBackupJob(accountId, rawOptions);
+    const state = backupJobs.get(job.id);
+    if (state)
+        await state.done;
+    const final = backupJobs.get(job.id);
+    if (!final)
+        throw Object.assign(new Error('备份任务已过期'), { code: 'BACKUP_JOB_NOT_FOUND' });
+    if (final.dto.status === 'failed') {
+        throw Object.assign(new Error(final.dto.error || '备份失败'), { code: final.dto.errorCode || 'BACKUP_FAILED' });
+    }
+    return final.dto.backup ?? listArchivedAccounts().find((row) => row.id === final.dto.backupId) ?? null;
+}
+async function runManualBackupJob(state) {
+    const db = getDb();
+    const dto = state.dto;
+    const accountId = dto.accountId;
+    const options = { ...dto.options };
+    const source = assertBackupSourceActive(accountId);
     const now = Date.now();
     const sourceName = String(source.name || '').trim() || '账号';
     const backupName = `${sourceName.slice(0, 97)}备份`;
@@ -286,6 +649,7 @@ export async function createManualBackup(accountId, rawOptions) {
         missingMedia: 0,
         skippedByOption: 0,
     };
+    const finalFailures = {};
     let sourceConfig = {};
     try {
         sourceConfig = JSON.parse(source.config_json || '{}');
@@ -298,31 +662,71 @@ export async function createManualBackup(accountId, rawOptions) {
         : { ...sourceConfig, sessionId: '' };
     const cacheDir = path.join(config.dataDir, 'media-cache');
     const previewDir = path.join(config.dataDir, 'media-preview');
+    const stillAllowed = backupSourceStillActive(accountId);
+    // ---- phase 1: scan what the selected options will copy ----
+    dto.phase = 'scanning';
+    dto.progress.percent = 3;
+    dto.progress.label = '正在统计要备份的消息…';
+    dto.updatedAt = Date.now();
+    const scanConversations = db
+        .prepare('SELECT * FROM conversations WHERE account_id = ? ORDER BY last_message_at DESC')
+        .all(accountId);
+    const scanMessagesStmt = db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC');
+    const scanContactStmt = db.prepare('SELECT 1 AS ok FROM contacts WHERE id = ?');
+    const missingIds = [];
+    const previewItems = [];
+    for (const conv of scanConversations) {
+        const all = scanMessagesStmt.all(conv.id);
+        const kept = [];
+        for (const message of all) {
+            const category = backupCategoryForMessage(String(message.type ?? 'text'), message.filename, message.mimetype);
+            if (!options[category])
+                continue;
+            kept.push({ message, category });
+        }
+        if (kept.length === 0)
+            continue;
+        if (!scanContactStmt.get(conv.contact_id))
+            continue;
+        for (const { message, category } of kept) {
+            if (category === 'text')
+                continue;
+            const id = String(message.id);
+            const key = backupMediaKey(id);
+            const kind = normalizedMediaType(String(message.type ?? ''), message.filename ?? null, message.mimetype ?? null, message.text ?? null);
+            if (kind === 'image' || kind === 'sticker')
+                previewItems.push({ id, kind });
+            if (existsSync(path.join(cacheDir, `${key}.bin`)))
+                continue;
+            if (message.type === 'revoked' || !message.wa_message_id) {
+                state.failureById.set(id, 'unavailable');
+                continue;
+            }
+            missingIds.push(id);
+        }
+    }
+    const missingAtScan = new Set(missingIds);
+    // ---- phase 2: background backfill from the source gateway ----
+    if (missingIds.length > 0) {
+        await backfillBackupMediaForJob(state, missingIds, cacheDir, stillAllowed);
+        assertBackupSourceActive(accountId);
+    }
+    // ---- phase 3: pre-generate inline thumbnails (ffmpeg outside any txn) ----
+    await prepareBackupPreviewsForJob(state, previewItems, cacheDir, previewDir, stillAllowed);
+    assertBackupSourceActive(accountId);
+    // ---- phase 4: copy the snapshot atomically ----
+    dto.phase = 'copying';
+    dto.progress.percent = 95;
+    dto.progress.label = '正在写入备份快照…';
+    dto.updatedAt = Date.now();
+    // Re-validate the source right before copying: it may have been archived or
+    // deleted while the background backfill/thumbnail phases were running.
+    assertBackupSourceActive(accountId);
     const conversations = db
         .prepare('SELECT * FROM conversations WHERE account_id = ? ORDER BY last_message_at DESC')
         .all(accountId);
     const messagesStmt = db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC');
     const receiptsStmt = db.prepare('SELECT * FROM message_receipts WHERE message_id = ?');
-    // Media that was never opened (or was evicted) is absent from the local
-    // cache. Try to fetch it from the source gateway first so the snapshot
-    // holds the actual bytes instead of silently leaving holes.
-    const missingIds = [];
-    for (const conv of conversations) {
-        for (const message of messagesStmt.all(conv.id)) {
-            const category = backupCategoryForMessage(String(message.type ?? 'text'), message.filename, message.mimetype);
-            if (category === 'text' || !options[category])
-                continue;
-            if (message.type === 'revoked' || !message.wa_message_id)
-                continue;
-            const key = backupMediaKey(String(message.id));
-            if (!existsSync(path.join(cacheDir, `${key}.bin`)))
-                missingIds.push(String(message.id));
-        }
-    }
-    if (missingIds.length > 0) {
-        const budgetMs = Math.min(25_000, Math.max(4_000, missingIds.length * 800));
-        counts.backfilledMedia = await backfillBackupMedia(missingIds, budgetMs, cacheDir);
-    }
     db.exec('BEGIN');
     try {
         const contactMap = new Map();
@@ -413,22 +817,38 @@ export async function createManualBackup(accountId, rawOptions) {
                         counts.mediaFiles += 1;
                         counts.mediaBytes += bytes.length;
                         copied = true;
-                        if (existsSync(sourcePreview)) {
-                            if (!existsSync(previewDir))
-                                mkdirSync(previewDir, { recursive: true });
-                            const preview = readFileSync(sourcePreview);
-                            writeFileSync(path.join(previewDir, `${destKey}.jpg`), preview);
-                            counts.mediaBytes += preview.length;
+                        // Only copy complete thumbnails; a truncated preview would render
+                        // as a broken bubble in the snapshot.
+                        if (previewReady(sourcePreview)) {
+                            try {
+                                if (!existsSync(previewDir))
+                                    mkdirSync(previewDir, { recursive: true });
+                                const preview = readFileSync(sourcePreview);
+                                writeFileSync(path.join(previewDir, `${destKey}.jpg`), preview);
+                                counts.mediaBytes += preview.length;
+                            }
+                            catch {
+                                /* the preview is best effort; the original media is already copied */
+                            }
                         }
                     }
                     catch {
                         copied = false;
                     }
                 }
-                if (!copied)
+                if (copied) {
+                    if (missingAtScan.has(oldMessageId))
+                        counts.backfilledMedia += 1;
+                }
+                else {
                     counts.missingMedia += 1;
+                    const reason = state.failureById.get(oldMessageId) ?? 'unknown';
+                    finalFailures[reason] = (Number(finalFailures[reason]) || 0) + 1;
+                }
             }
         }
+        counts.previewsGenerated = state.dto.previews.generated;
+        counts.previewsReused = state.dto.previews.reused;
         const meta = {
             kind: 'manual',
             createdAt: now,
@@ -436,6 +856,7 @@ export async function createManualBackup(accountId, rawOptions) {
             sourceName,
             options,
             counts,
+            ...(Object.keys(finalFailures).length > 0 ? { failures: finalFailures } : {}),
         };
         db.prepare('INSERT INTO accounts (id, name, provider, config_json, status, created_at, archived, archived_at, backup_meta) VALUES (?,?,?,?,?,?,?,?,?)').run(newAccountId, backupName, source.provider, JSON.stringify(snapshotConfig), 'archived', now, 1, now, JSON.stringify(meta));
         db.exec('COMMIT');
@@ -449,7 +870,32 @@ export async function createManualBackup(accountId, rawOptions) {
         }
         throw error;
     }
-    return listArchivedAccounts().find((row) => row.id === newAccountId) ?? null;
+    const backup = listArchivedAccounts().find((row) => row.id === newAccountId) ?? null;
+    dto.status = 'done';
+    dto.phase = 'done';
+    dto.finishedAt = Date.now();
+    dto.updatedAt = dto.finishedAt;
+    dto.backupId = newAccountId;
+    dto.backup = backup;
+    dto.counts = backup?.counts ?? { ...counts };
+    dto.failures = { ...finalFailures };
+    dto.progress.percent = 100;
+    dto.progress.phaseDone = dto.progress.phaseTotal;
+    dto.progress.pulled = counts.backfilledMedia;
+    dto.progress.failed = counts.missingMedia;
+    dto.progress.previewsGenerated = state.dto.previews.generated;
+    dto.progress.previewsReused = state.dto.previews.reused;
+    dto.progress.label = '备份完成';
+    if (activeBackupJobs.get(accountId) === dto.id)
+        activeBackupJobs.delete(accountId);
+    recordAudit('account.backup', {
+        actor: '管理员',
+        role: 'admin',
+        accountId,
+        target: newAccountId,
+        detail: { name: backupName, options, counts: dto.counts, failures: finalFailures, jobId: dto.id },
+    });
+    return backup;
 }
 /** Brings an archived account back (reconnect by scanning the QR again). */
 export function restoreAccount(id) {
@@ -490,10 +936,29 @@ export function restoreAccount(id) {
 export function listArchivedAccounts() {
     const db = getDb();
     const rows = db.prepare('SELECT id, name, provider, status, archived_at, backup_meta FROM accounts WHERE COALESCE(archived, 0) = 1 ORDER BY archived_at DESC').all();
+    if (rows.length === 0)
+        return [];
+    // One grouped query per table instead of two COUNT queries per backup.
+    const conversationsById = new Map();
+    const messagesById = new Map();
+    const conversationCounts = db
+        .prepare(`SELECT account_id AS id, COUNT(*) AS n FROM conversations
+       WHERE account_id IN (SELECT id FROM accounts WHERE COALESCE(archived, 0) = 1)
+       GROUP BY account_id`)
+        .all();
+    for (const row of conversationCounts)
+        conversationsById.set(row.id, Number(row.n) || 0);
+    const messageCounts = db
+        .prepare(`SELECT account_id AS id, COUNT(*) AS n FROM messages
+       WHERE account_id IN (SELECT id FROM accounts WHERE COALESCE(archived, 0) = 1)
+       GROUP BY account_id`)
+        .all();
+    for (const row of messageCounts)
+        messagesById.set(row.id, Number(row.n) || 0);
     return rows.map((row) => {
         const meta = parseBackupMeta(row.backup_meta);
-        const conversations = Number(db.prepare('SELECT COUNT(*) AS n FROM conversations WHERE account_id = ?').get(row.id).n);
-        const messages = Number(db.prepare('SELECT COUNT(*) AS n FROM messages WHERE account_id = ?').get(row.id).n);
+        const conversations = conversationsById.get(row.id) ?? 0;
+        const messages = messagesById.get(row.id) ?? 0;
         return {
             id: row.id,
             name: row.name,
@@ -512,6 +977,7 @@ export function listArchivedAccounts() {
                 missingMedia: 0,
                 skippedByOption: 0,
             },
+            failures: meta?.failures ?? {},
             conversations,
             messages,
         };

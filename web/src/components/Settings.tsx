@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { del, get, getApiBase, patch, post, put } from '../api';
-import type { Account, AiConfig, ChatTemplate, Conversation, SettingsInfo } from '../types';
+import type { Account, AiConfig, ArchiveRow, BackupJob, BackupOptionKey, BackupOptionsState, ChatTemplate, Conversation, SettingsInfo } from '../types';
 import { DEFAULT_DRAFT_LANGS, LANGS, langZh } from '../types';
 import { APP_VERSION } from '../version';
 import { copyToClipboard } from '../clipboard';
@@ -22,6 +22,11 @@ interface Props {
   /** Minutes before an unwatched backup workspace is deselected (0 = off). */
   backupAutoClose?: number;
   onBackupAutoCloseChange?: (minutes: number) => void;
+  /** Server-side manual backup jobs tracked globally by App. */
+  backupJobs?: BackupJob[];
+  backupRefreshKey?: number;
+  onBackupJobStarted?: (job: BackupJob) => void;
+  onBackupJobsSync?: (jobs: BackupJob[]) => void;
   /** Staff self-binding: the app must pin its workspace to the new account. */
   onStaffBound?: (accountId: string) => void;
   onClose: () => void;
@@ -572,20 +577,25 @@ function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 
 type StaffRow = { id: string; label: string; loginKey: string; accountId: string | null; accountName: string; createdAt: number };
 
 
-type BackupOptionKey = 'text' | 'image' | 'video' | 'audio' | 'file';
-type BackupOptionsState = Record<BackupOptionKey, boolean>;
-interface ArchiveRow {
-  id: string;
-  name: string;
-  provider: string;
-  archivedAt: number | null;
-  backupAt?: number | null;
-  kind?: 'manual' | 'auto' | string;
-  sourceName?: string;
-  options?: Partial<BackupOptionsState>;
-  counts?: { conversations?: number; messages?: number; mediaFiles?: number; mediaBytes?: number; backfilledMedia?: number; missingMedia?: number; skippedByOption?: number };
-  conversations: number;
-  messages: number;
+const BACKUP_FAILURE_LABELS: Record<string, string> = {
+  not_found: '消息或媒体已不存在',
+  rate_limited: '网关限流',
+  gateway_error: '网关或网络异常',
+  timeout: '拉取超时',
+  source_unavailable: '源账号未连接或已不可用',
+  not_supported: '账号类型不支持媒体下载',
+  unavailable: '消息缺少可下载的媒体',
+  unknown: '其他原因',
+};
+
+function failureReasonLabel(reason: string): string {
+  return BACKUP_FAILURE_LABELS[reason] ?? reason;
+}
+
+function backupFailureEntries(failures: Partial<Record<string, number>> | undefined): [string, number][] {
+  return Object.entries(failures ?? {})
+    .map(([reason, count]) => [reason, Number(count) || 0] as [string, number])
+    .filter(([, count]) => count > 0);
 }
 
 const BACKUP_OPTION_DEFS: { key: BackupOptionKey; label: string; desc: string }[] = [
@@ -621,6 +631,7 @@ function backupOptionsOf(row: ArchiveRow): BackupOptionsState {
 
 function BackupManager({
   accounts, activeAccount, onOpenBackup, onToast, onRefresh, autoCloseMinutes, onAutoCloseChange,
+  backupJobs, refreshKey, onJobStarted, onJobsSync,
 }: {
   accounts: Account[];
   activeAccount: string;
@@ -629,6 +640,10 @@ function BackupManager({
   onRefresh: () => Promise<void>;
   autoCloseMinutes: number;
   onAutoCloseChange: (minutes: number) => void;
+  backupJobs: BackupJob[];
+  refreshKey: number;
+  onJobStarted?: (job: BackupJob) => void;
+  onJobsSync?: (jobs: BackupJob[]) => void;
 }) {
   const [rows, setRows] = useState<ArchiveRow[]>([]);
   const [exportBusy, setExportBusy] = useState(false);
@@ -637,6 +652,8 @@ function BackupManager({
   const [sourceId, setSourceId] = useState('');
   const [options, setOptions] = useState<BackupOptionsState>({ ...ALL_BACKUP_OPTIONS });
   const [creating, setCreating] = useState(false);
+  const onJobsSyncRef = useRef(onJobsSync);
+  onJobsSyncRef.current = onJobsSync;
 
   const load = async () => {
     try {
@@ -645,7 +662,24 @@ function BackupManager({
       onToast('err', e.message ?? '读取备份失败');
     }
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    let cancelled = false;
+    // Pick up jobs that started before this tab was opened (or in another tab).
+    void get<{ jobs?: BackupJob[] }>('/backup-jobs')
+      .then((res) => {
+        if (!cancelled) onJobsSyncRef.current?.(res?.jobs ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // Reload both lists whenever App reports a background job finished.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+
+  const runningJobs = backupJobs.filter((job) => job.status === 'running');
+  const finishedJobs = backupJobs.filter((job) => job.status !== 'running').slice(0, 3);
 
   function openCreate() {
     const preferred = accounts.find((a) => a.id === activeAccount) ?? accounts.find((a) => a.provider === 'openwa') ?? accounts[0];
@@ -662,18 +696,36 @@ function BackupManager({
     }
     setCreating(true);
     try {
-      const row = await post<ArchiveRow>(`/accounts/${encodeURIComponent(sourceId)}/backup`, { options });
+      const res = await post<{ ok?: boolean; job?: BackupJob; reused?: boolean }>(
+        `/accounts/${encodeURIComponent(sourceId)}/backup`,
+        { options },
+      );
+      const job = res?.job;
       setCreateOpen(false);
-      const missing = Number(row?.counts?.missingMedia) || 0;
-      const pulled = Number(row?.counts?.backfilledMedia) || 0;
-      onToast('ok', `已创建备份「${row?.name ?? ''}」${pulled > 0 ? `（已补拉 ${pulled} 个未缓存媒体）` : ''}${missing > 0 ? `（${missing} 个媒体无法获取，未包含）` : ''}`);
-      await load();
-      await onRefresh();
+      if (!job?.id) {
+        onToast('err', '服务器未返回备份任务，请重试');
+        await load();
+        return;
+      }
+      // The server copies in a background job: close the sheet at once so the
+      // operator can leave this page while the backup keeps running.
+      onJobStarted?.(job);
+      if (res.reused) onToast('ok', '该账号已有备份任务在后台运行，可在下方查看进度');
+      else if (job.status === 'running') onToast('ok', '备份已在后台开始，可离开此页面，完成后会提示');
+      else await load();
     } catch (e: any) {
       onToast('err', e.message ?? '创建备份失败');
     } finally {
       setCreating(false);
     }
+  }
+
+  function retryJob(job: BackupJob) {
+    const source = accounts.find((a) => a.id === job.accountId);
+    if (!source) onToast('err', '原账号已不存在，请重新选择要备份的账号');
+    setSourceId(source?.id ?? accounts[0]?.id ?? '');
+    setOptions({ ...ALL_BACKUP_OPTIONS, ...(job.options ?? {}) });
+    setCreateOpen(true);
   }
 
   async function restore(row: ArchiveRow) {
@@ -743,12 +795,107 @@ function BackupManager({
       </div>
       <div className="settings-card backup-intro-card">
         <p className="field-hint">
-          手动备份会把所选账号的聊天记录和媒体复制一份保存在服务器本地；创建前会先从网关自动补拉尚未缓存的媒体。
+          手动备份会把所选账号的聊天记录和媒体复制一份保存在服务器本地；创建前会先从网关自动补拉尚未缓存的媒体，
+          并提前生成图片缩略图，备份在服务器后台执行，可以离开页面。
           备份会以「账号名备份」出现在工作区账号栏的最右侧，
           点开即可只读查看全部对话、图片、视频、语音和文件；也可以恢复为账号或随时删除。删除账号时也会自动留下一份归档备份。
         </p>
         {accounts.length === 0 && <p className="field-hint">还没有可备份的 WhatsApp 账号，请先在「账号」页添加并扫码登录。</p>}
       </div>
+
+      {runningJobs.length > 0 && (
+        <div className="settings-card backup-job-card" aria-live="polite">
+          <div className="card-head">
+            <div className="card-title">
+              <strong>后台备份中</strong>
+              <span className="badge-soft">{runningJobs.length} 个任务</span>
+            </div>
+          </div>
+          {runningJobs.map((job) => {
+            const percent = Math.max(0, Math.min(100, Math.round(Number(job.progress?.percent) || 0)));
+            const pulled = Number(job.progress?.pulled) || 0;
+            const failedCount = Number(job.progress?.failed) || 0;
+            const generatedNow = Number(job.progress?.previewsGenerated) || 0;
+            const reusedNow = Number(job.progress?.previewsReused) || 0;
+            return (
+              <div key={job.id} className="backup-job">
+                <div className="backup-job-head">
+                  <strong className="backup-job-name">{job.sourceName || job.accountId} 的备份</strong>
+                  <span className="badge-soft">{percent}%</span>
+                </div>
+                <div
+                  className="backup-job-bar"
+                  role="progressbar"
+                  aria-label="备份进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={percent}
+                >
+                  <span style={{ width: `${percent}%` }} />
+                </div>
+                <p className="field-hint">{job.progress?.label || '正在后台备份…'}</p>
+                <div className="backup-job-stats">
+                  <span className="badge-soft">已补拉 {pulled}</span>
+                  <span className="badge-soft">未能取得 {failedCount}</span>
+                  {(generatedNow > 0 || reusedNow > 0) && (
+                    <span className="badge-soft">
+                      缩略图 新生成 {generatedNow}{reusedNow > 0 ? ` / 复用 ${reusedNow}` : ''}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          <p className="field-hint">备份在服务器后台继续执行，离开这个页面或切换页签也不会中断；完成后底部会提示并把备份加入列表。</p>
+        </div>
+      )}
+
+      {finishedJobs.length > 0 && (
+        <div className="settings-card backup-job-card backup-job-recent">
+          <div className="card-head">
+            <div className="card-title"><strong>最近备份任务</strong></div>
+          </div>
+          {finishedJobs.map((job) => {
+            const jobCounts = job.counts ?? job.backup?.counts ?? null;
+            const pulled = Number(jobCounts?.backfilledMedia ?? job.progress?.pulled) || 0;
+            const missing = Number(jobCounts?.missingMedia ?? job.progress?.failed) || 0;
+            const generated = Number(jobCounts?.previewsGenerated ?? job.previews?.generated) || 0;
+            const reasons = backupFailureEntries(job.failures);
+            const jobName = job.backup?.name || `${job.sourceName || '账号'}备份`;
+            return (
+              <div key={job.id} className={`backup-job-result ${job.status === 'failed' ? 'err' : 'ok'}`}>
+                <div className="backup-job-head">
+                  <strong className="backup-job-name">{job.sourceName || job.accountId} 的备份</strong>
+                  <span className={`badge-soft ${job.status === 'failed' ? 'err' : 'ok'}`}>
+                    {job.status === 'done' ? '已完成' : '失败'}
+                  </span>
+                </div>
+                {job.status === 'done' ? (
+                  <p className="field-hint">
+                    已创建「{jobName}」：{Number(jobCounts?.messages ?? job.backup?.messages) || 0} 条消息，
+                    {Number(jobCounts?.mediaFiles) || 0} 个媒体文件
+                    {pulled > 0 ? `，已补拉 ${pulled} 个未缓存媒体` : ''}
+                    {missing > 0 ? `，${missing} 个媒体无法获取` : ''}
+                    {generated > 0 ? `，预生成 ${generated} 个缩略图` : ''}。
+                  </p>
+                ) : (
+                  <p className="field-hint">备份失败：{job.error || '未知错误'}</p>
+                )}
+                {job.status === 'done' && reasons.length > 0 && (
+                  <p className="field-hint">
+                    媒体无法获取的原因：{reasons.map(([reason, count]) => `${failureReasonLabel(reason)} ${count} 个`).join('、')}。
+                  </p>
+                )}
+                {job.status === 'failed' && (
+                  <div className="backup-job-actions">
+                    <button className="btn-mini" onClick={() => retryJob(job)}>重试备份</button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       <div className="settings-card">
         <div className="kv">
@@ -770,7 +917,7 @@ function BackupManager({
         </p>
       </div>
 
-      {rows.length === 0 && (
+      {rows.length === 0 && runningJobs.length === 0 && (
         <div className="settings-card">
           <p className="field-hint">还没有备份。点右上角「手动备份」选择账号和要备份的内容即可创建第一份本地备份。</p>
         </div>
@@ -783,6 +930,7 @@ function BackupManager({
           const counts = row.counts ?? {};
           const isManual = row.kind !== 'auto';
           const rowBusy = busyId === row.id;
+          const failureReasons = backupFailureEntries(row.failures);
           return (
             <div key={row.id} className="settings-card backup-card">
               <div className="card-head">
@@ -830,6 +978,11 @@ function BackupManager({
                   仍未能获取的常见原因是源账号已断开、OpenWA 未开启 CHAT_MEDIA_ARCHIVE_ENABLED=true、
                   媒体已超过网关的恢复期限，或媒体已被删除。原账号的消息仍然存在，
                   可在原账号里重新打开这些消息、等媒体下载后再做一次备份。
+                  {failureReasons.length > 0 && (
+                    <>
+                      {' '}本次失败原因分布：{failureReasons.map(([reason, count]) => `${failureReasonLabel(reason)} ${count} 个`).join('、')}。
+                    </>
+                  )}
                 </p>
               )}
             </div>
@@ -1018,7 +1171,7 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   );
 }
 
-export function Settings({ accounts, aiConfigs, settings: serverSettings, templates, role, activeAccount, onAccountChange, onOpenBackup, backupAutoClose = 1, onBackupAutoCloseChange, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings: serverSettings, templates, role, activeAccount, onAccountChange, onOpenBackup, backupAutoClose = 1, onBackupAutoCloseChange, backupJobs = [], backupRefreshKey = 0, onBackupJobStarted, onBackupJobsSync, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
   const [tab, setTab] = useState<'ai' | 'accounts' | 'templates' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
   // Optimistic preference overrides: a switch flips on the tap frame, then the
@@ -2779,6 +2932,10 @@ export function Settings({ accounts, aiConfigs, settings: serverSettings, templa
             onRefresh={onRefresh}
             autoCloseMinutes={backupAutoClose}
             onAutoCloseChange={(minutes) => onBackupAutoCloseChange?.(minutes)}
+            backupJobs={backupJobs}
+            refreshKey={backupRefreshKey}
+            onJobStarted={onBackupJobStarted}
+            onJobsSync={onBackupJobsSync}
           />
         )}
       </div>

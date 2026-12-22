@@ -105,6 +105,80 @@ export interface Account {
   sourceName?: string;
 }
 
+export type BackupOptionKey = 'text' | 'image' | 'video' | 'audio' | 'file';
+export type BackupOptionsState = Record<BackupOptionKey, boolean>;
+export type BackupFailureReason =
+  | 'not_found'
+  | 'rate_limited'
+  | 'gateway_error'
+  | 'timeout'
+  | 'source_unavailable'
+  | 'not_supported'
+  | 'unavailable'
+  | 'unknown';
+
+export interface BackupCounts {
+  conversations: number;
+  messages: number;
+  mediaFiles: number;
+  mediaBytes: number;
+  backfilledMedia: number;
+  missingMedia: number;
+  skippedByOption: number;
+  previewsGenerated?: number;
+  previewsReused?: number;
+}
+
+/** Shape returned by GET /api/archive (archived accounts double as backups). */
+export interface ArchiveRow {
+  id: string;
+  name: string;
+  provider?: string;
+  archivedAt?: number | null;
+  backupAt?: number | null;
+  kind?: 'manual' | 'auto' | string;
+  sourceName?: string;
+  options?: Partial<BackupOptionsState>;
+  counts?: Partial<BackupCounts>;
+  failures?: Partial<Record<BackupFailureReason, number>>;
+  conversations?: number;
+  messages?: number;
+}
+
+export type BackupJobPhase = 'scanning' | 'backfilling' | 'previews' | 'copying' | 'done' | 'failed';
+
+export interface BackupJobProgress {
+  percent: number;
+  label: string;
+  phaseDone: number;
+  phaseTotal: number;
+  pulled: number;
+  failed: number;
+  previewsGenerated: number;
+  previewsReused: number;
+}
+
+/** Server-side background manual-backup task (POST /backup returns one). */
+export interface BackupJob {
+  id: string;
+  accountId: string;
+  sourceName: string;
+  status: 'running' | 'done' | 'failed';
+  phase: BackupJobPhase;
+  options: BackupOptionsState;
+  progress: BackupJobProgress;
+  counts: BackupCounts | null;
+  failures: Partial<Record<BackupFailureReason, number>>;
+  previews: { total: number; generated: number; reused: number; failed: number };
+  createdAt: number;
+  updatedAt: number;
+  finishedAt: number | null;
+  backupId: string | null;
+  backup: ArchiveRow | null;
+  error: string;
+  errorCode: string;
+}
+
 export interface AiConfig {
   id: string;
   name: string;

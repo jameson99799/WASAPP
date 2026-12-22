@@ -63,7 +63,9 @@ import {
   upsertLabel,
   votePoll,
   archiveAccount,
-  createManualBackup,
+  startManualBackupJob,
+  getBackupJob,
+  listBackupJobs,
   restoreAccount,
   deleteGatewaySessionForAccount,
   stopAccountSession,
@@ -858,24 +860,45 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Manual backup: copies the selected content types of one active account into
-  // an immutable, server-local snapshot account. Admin only.
+  // an immutable, server-local snapshot account. Admin only. The copy runs as
+  // a background job (media backfill + thumbnail pre-generation + atomic copy)
+  // so the request returns immediately and leaving the page does not stop it.
   app.post('/api/accounts/:id/backup', async (req, reply) => {
     if (isStaff(req)) return denyStaff(reply);
     try {
       const id = String((req.params as any).id);
       const body = (req.body ?? {}) as any;
-      const backup = await createManualBackup(id, body.options ?? body);
-      recordAudit('account.backup', {
-        actor: '管理员',
-        role: 'admin',
-        accountId: id,
-        target: backup?.id ?? null,
-        detail: { name: backup?.name, options: backup?.options, counts: backup?.counts },
-      });
-      return backup;
+      const { job, reused } = startManualBackupJob(id, body.options ?? body);
+      if (!reused) {
+        recordAudit('account.backup.start', {
+          actor: '管理员',
+          role: 'admin',
+          accountId: id,
+          target: job.id,
+          detail: { options: job.options },
+        });
+      }
+      return reply.code(202).send({ ok: true, job, reused });
     } catch (e) {
       return fail(reply, e);
     }
+  });
+
+  // Background backup job status. GET is never blocked by the archived-account
+  // read-only guard; finished jobs stay queryable for a while.
+  app.get('/api/backup-jobs', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    const accountId = String((req.query as any)?.accountId ?? '').trim();
+    return { jobs: listBackupJobs(accountId || undefined) };
+  });
+
+  app.get('/api/backup-jobs/:jobId', async (req, reply) => {
+    if (isStaff(req)) return denyStaff(reply);
+    const job = getBackupJob(String((req.params as any).jobId));
+    if (!job) {
+      return reply.code(404).send({ error: '备份任务不存在或已过期，请重新发起备份', code: 'BACKUP_JOB_NOT_FOUND' });
+    }
+    return job;
   });
 
   // ---------- chat backup (archived accounts, admin only) ----------
@@ -4222,8 +4245,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
     return {
-      version: '0.9.115',
-      versionCode: 163,
+      version: '0.9.116',
+      versionCode: 164,
       apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
       apkHosted: Boolean(file),
       ...(apkSize ? { apkSize, apkSha256 } : {}),

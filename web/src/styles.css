@@ -3257,6 +3257,19 @@ select.input-inline { display: block; }
 .backup-opt.off { background: var(--wa-panel-alt); color: var(--wa-text-3); text-decoration: line-through; }
 .backup-warning { color: #9a6700; }
 
+.backup-job-card { gap: 10px; }
+.backup-job { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--wa-border); }
+.backup-job:last-of-type { border-bottom: 0; }
+.backup-job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.backup-job-name { min-width: 0; overflow-wrap: anywhere; }
+.backup-job-bar { height: 8px; border-radius: 999px; background: var(--wa-panel-alt); overflow: hidden; }
+.backup-job-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--wa-green); transition: width 0.3s ease; }
+.backup-job-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.backup-job-result { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--wa-border); }
+.backup-job-result:last-child { border-bottom: 0; padding-bottom: 0; }
+.backup-job-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.badge-soft.err { background: rgba(229, 115, 115, 0.16); color: #b3404a; }
+
 .backup-options-head {
   display: flex;
   align-items: flex-start;
