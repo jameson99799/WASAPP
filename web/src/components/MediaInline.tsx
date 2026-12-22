@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { getApiBase, getToken } from '../api';
+import { currentMediaTicket, ensureMediaTicket } from '../mediaTicket';
 import type { Message } from '../types';
 
 const cache = new Map<string, { url: string; type: string; blob?: Blob }>();
@@ -231,10 +232,23 @@ async function fetchMedia(
     const controller = new AbortController();
     const apiBase = getApiBase();
     const token = getToken();
-    const suffix = variant === 'preview' ? '?preview=1' : '';
     const task = schedule(async () => {
-      const res = await fetch(`${apiBase}/api/messages/${messageId}/media${suffix}`, {
-        headers: { Authorization: `Bearer ${token}` },
+      // Fetch by short-lived media ticket in the URL instead of an Authorization
+      // header: the browser/WebView HTTP cache is allowed to store this
+      // immutable media response across reloads, so reopening a chat serves
+      // pictures from disk instead of crossing the network again. Long-lived
+      // login tokens still never enter a URL.
+      let ticket = currentMediaTicket();
+      if (!ticket && token) {
+        ticket = await ensureMediaTicket().catch(() => '');
+      }
+      const suffix = variant === 'preview' ? '?preview=1' : '';
+      const query = ticket ? `${suffix}${suffix ? '&' : '?'}ticket=${encodeURIComponent(ticket)}` : suffix;
+      const headers: Record<string, string> = {};
+      if (!ticket && token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${apiBase}/api/messages/${messageId}/media${query}`, {
+        headers,
+        cache: 'default',
         // The timeout covers the response body as well as its headers.
         // An explicit click may wait for a CDN recovery (30 s + queue); the
         // automatic thumbnail load keeps the short timeout.

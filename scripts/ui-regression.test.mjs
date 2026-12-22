@@ -142,6 +142,7 @@ const server = createServer(async (req, res) => {
       result = { redriven: 1, delivered: 1, enqueued: 0, failed: 0, skipped: 0, remaining: 0 };
     }
     else if (endpoint === '/ws-ticket') result = { ticket: 'fixture' };
+    else if (endpoint === '/media-ticket') result = { ticket: 'fixture-media-ticket', expiresAt: Date.now() + 24 * 60 * 60 * 1000 };
     else if (endpoint === '/calls/link') {
       result = { link: `https://call.whatsapp.com/${input.type === 'video' ? 'video' : 'voice'}/fixture-call-link` };
     }
@@ -1280,8 +1281,14 @@ test('an image bubble loads the small preview; the viewer fetches the original o
   await openChat(page, 'A');
   await page.waitForSelector('[data-mid="img-preview"] .media-image-wrap img', { timeout: 10000 });
   const requests = () => scenario.mediaRequests ?? [];
-  assert.ok(requests().includes('/messages/img-preview/media?preview=1'), `bubble asks for the preview: ${JSON.stringify(requests())}`);
-  assert.ok(!requests().includes('/messages/img-preview/media'), 'the full-size image is not downloaded for the bubble');
+  assert.ok(
+    requests().some((u) => u.startsWith('/messages/img-preview/media?preview=1')),
+    `bubble asks for the preview: ${JSON.stringify(requests())}`,
+  );
+  assert.ok(
+    !requests().some((u) => u.startsWith('/messages/img-preview/media') && !u.includes('preview=1')),
+    'the full-size image is not downloaded for the bubble',
+  );
 
   const hold = deferred();
   scenario.holdMediaRead = hold;
@@ -1291,10 +1298,12 @@ test('an image bubble loads the small preview; the viewer fetches the original o
   // The cached preview paints immediately, before the original arrives.
   assert.match(await page.$eval('.media-viewer-title', (el) => el.textContent), /预览，正在加载原图/);
   assert.equal(await page.$eval('.media-viewer-save', (el) => el.disabled), true);
-  for (let i = 0; i < 100 && !requests().includes('/messages/img-preview/media'); i += 1) {
+  const fullRequested = () =>
+    requests().some((u) => u.startsWith('/messages/img-preview/media') && !u.includes('preview=1'));
+  for (let i = 0; i < 100 && !fullRequested(); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.ok(requests().includes('/messages/img-preview/media'), 'clicking the bubble requests the original');
+  assert.ok(fullRequested(), 'clicking the bubble requests the original');
   scenario.holdMediaRead = null;
   hold.resolve();
   await page.waitForFunction(() => !document.querySelector('.media-viewer-title')?.textContent.includes('预览'), { timeout: 8000 });

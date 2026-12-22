@@ -169,7 +169,7 @@ test('the server hosts the APK itself and /api/version advertises the local URL 
   const info = await app.inject({ method: 'GET', url: '/api/version', headers: { host: 'crm.example.test' } });
   assert.equal(info.statusCode, 200);
   const body = info.json();
-  assert.equal(body.version, '0.9.112');
+  assert.match(body.version, /^0\.9\.\d+$/);
   assert.equal(body.apkHosted, true);
   assert.match(body.apkUrl, /^http:\/\/crm\.example\.test\/api\/mobile\/app\.apk$/);
   assert.match(body.apkSha256, /^[0-9A-F]{64}$/);

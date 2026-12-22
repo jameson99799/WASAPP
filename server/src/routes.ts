@@ -1375,6 +1375,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  function etagMatches(header: unknown, etag: string): boolean {
+    if (typeof header !== 'string' || !header.trim()) return false;
+    return header
+      .split(',')
+      .map((part) => part.trim().replace(/^W\//, ''))
+      .includes(etag);
+  }
+
   app.get('/api/messages/:id/media', async (req, reply) => {
     const own = staffAccountId(req);
     const messageId = String((req.params as any).id);
@@ -1394,10 +1402,19 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           });
         }
         const bytes = Buffer.from(preview.bytes);
+        const etag = mediaEtag(messageId, bytes);
+        if (etagMatches(req.headers['if-none-match'], etag)) {
+          return reply
+            .code(304)
+            .header('Cache-Control', 'private, max-age=2592000, immutable')
+            .header('ETag', etag)
+            .header('X-Media-Preview', preview.preview ? '1' : '0')
+            .send();
+        }
         return reply
           .type(preview.contentType)
           .header('Cache-Control', 'private, max-age=2592000, immutable')
-          .header('ETag', mediaEtag(messageId, bytes))
+          .header('ETag', etag)
           .header('X-Media-Preview', preview.preview ? '1' : '0')
           .send(bytes);
       }
@@ -1418,10 +1435,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       // month without re-downloading is what makes reopening a chat cheap on a
       // cross-border link.
       const bytes = Buffer.from(result.bytes);
+      const etag = mediaEtag(messageId, bytes);
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        return reply
+          .code(304)
+          .header('Cache-Control', 'private, max-age=2592000, immutable')
+          .header('ETag', etag)
+          .send();
+      }
       return reply
         .type(result.contentType)
         .header('Cache-Control', 'private, max-age=2592000, immutable')
-        .header('ETag', mediaEtag(messageId, bytes))
+        .header('ETag', etag)
         .send(bytes);
     } catch (e) {
       return fail(reply, e);
@@ -4085,8 +4110,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
     return {
-      version: '0.9.112',
-      versionCode: 160,
+      version: '0.9.113',
+      versionCode: 161,
       apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
       apkHosted: Boolean(file),
       ...(apkSize ? { apkSize, apkSha256 } : {}),

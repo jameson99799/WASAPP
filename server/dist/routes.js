@@ -1249,6 +1249,14 @@ export async function registerRoutes(app) {
             return fail(reply, e);
         }
     });
+    function etagMatches(header, etag) {
+        if (typeof header !== 'string' || !header.trim())
+            return false;
+        return header
+            .split(',')
+            .map((part) => part.trim().replace(/^W\//, ''))
+            .includes(etag);
+    }
     app.get('/api/messages/:id/media', async (req, reply) => {
         const own = staffAccountId(req);
         const messageId = String(req.params.id);
@@ -1269,10 +1277,19 @@ export async function registerRoutes(app) {
                     });
                 }
                 const bytes = Buffer.from(preview.bytes);
+                const etag = mediaEtag(messageId, bytes);
+                if (etagMatches(req.headers['if-none-match'], etag)) {
+                    return reply
+                        .code(304)
+                        .header('Cache-Control', 'private, max-age=2592000, immutable')
+                        .header('ETag', etag)
+                        .header('X-Media-Preview', preview.preview ? '1' : '0')
+                        .send();
+                }
                 return reply
                     .type(preview.contentType)
                     .header('Cache-Control', 'private, max-age=2592000, immutable')
-                    .header('ETag', mediaEtag(messageId, bytes))
+                    .header('ETag', etag)
                     .header('X-Media-Preview', preview.preview ? '1' : '0')
                     .send(bytes);
             }
@@ -1292,10 +1309,18 @@ export async function registerRoutes(app) {
             // month without re-downloading is what makes reopening a chat cheap on a
             // cross-border link.
             const bytes = Buffer.from(result.bytes);
+            const etag = mediaEtag(messageId, bytes);
+            if (etagMatches(req.headers['if-none-match'], etag)) {
+                return reply
+                    .code(304)
+                    .header('Cache-Control', 'private, max-age=2592000, immutable')
+                    .header('ETag', etag)
+                    .send();
+            }
             return reply
                 .type(result.contentType)
                 .header('Cache-Control', 'private, max-age=2592000, immutable')
-                .header('ETag', mediaEtag(messageId, bytes))
+                .header('ETag', etag)
                 .send(bytes);
         }
         catch (e) {
@@ -4071,8 +4096,8 @@ export async function registerRoutes(app) {
         }
         const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
         return {
-            version: '0.9.112',
-            versionCode: 160,
+            version: '0.9.113',
+            versionCode: 161,
             apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
             apkHosted: Boolean(file),
             ...(apkSize ? { apkSize, apkSha256 } : {}),

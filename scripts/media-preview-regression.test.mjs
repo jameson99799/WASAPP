@@ -130,6 +130,19 @@ test('a second preview request is answered from disk without regenerating', asyn
   assert.equal(second.rawPayload.equals(first.rawPayload), true);
 });
 
+test('an unchanged preview answers a matching If-None-Match with 304 Not Modified', async () => {
+  const first = await media('img-1', '?preview=1');
+  assert.equal(first.statusCode, 200);
+  assert.ok(first.headers.etag);
+  const revalidated = await app.inject({
+    method: 'GET',
+    url: '/api/messages/img-1/media?preview=1',
+    headers: { ...headers, 'if-none-match': String(first.headers.etag) },
+  });
+  assert.equal(revalidated.statusCode, 304);
+  assert.equal(revalidated.rawPayload.length, 0, 'no bytes are re-sent when the cached copy is still valid');
+});
+
 test('a document is never fed to the image pipeline', async () => {
   const res = await media('doc-1', '?preview=1');
   assert.equal(res.statusCode, 200);

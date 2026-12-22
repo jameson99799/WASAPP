@@ -993,6 +993,12 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
     ③ **前端**：`Settings.tsx` 的「手机版」卡片改为语义化版本比较（只在新版本时提示）、显示 `versionCode`/包大小/来源/SHA-256；「在线更新到 vX」按钮在原生端调用 `Capacitor.Plugins.AppUpdate.downloadAndInstall({url})`，网页端打开本服务器下载地址；新增「检查更新」。旧版 0.9.111 的前端也能用服务器返回的新 `apkUrl` 从自家服务器下载一次完成升级。
     ④ **红线**：APK 下载地址必须同源/本服务器（除非显式配置 `APK_URL`）；不要在前端硬编码唯一的 GitHub 地址；更新前必须确认 `versionNewer(server, current)`，不能把旧版当更新；APK 文件放项目根并随版本构建同步提交。
     验证：服务端 **281 项中 280 通过、1 项跳过**（新增“服务器托管 APK 与 /api/version 返回本地地址/SHA-256”用例）；翻译 34/34；浏览器回归 142/142；冒烟 `ok: true`。APK 0.9.112 / code 160，minSdk 26，证书 SHA-256 `bdf2a02b…e02d1` 不变；大小 5,599,586 字节，SHA-256：`2A23647D9B52F834436C5780C36E88EF5C194ACE09FE0284E5EB609D4F5AB348`；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`。
+149. **图片、视频、文件每次打开都重新加载（0.9.113）**：
+    ① **数据库存什么**：`server/data/wa-crm.db` 保存账号/员工/会话/消息正文与元数据/文件名字/大小/类型/MIME/回执/标签/话术/AI 配置/同步进度/翻译缓存/审计，**不保存媒体字节**（几 MB 的图片视频放进 SQLite 会让 WAL、备份和导出迅速膨胀）。媒体实际存储是 `server/data/media-cache/<消息ID>.bin+json` 与 `media-preview/<消息ID>.jpg` 文件缓存；数据库解决的是“知道有哪些消息、谁发的、文件名/类型、未读/回执/搜索/同步”，媒体第一次下载后落盘。
+    ② **为什么每次都重新加载**：a) 0.9.107 起维护任务默认只保留最近 500 个会话的入站媒体，超过窗口的旧会话缓存文件每 6 小时被删，重开只能再下载；b) 前端 `MediaInline.fetchMedia` 一直用 `Authorization: Bearer` 拉媒体，浏览器/WebView 对带认证头的响应通常不写入 HTTP 磁盘缓存，页面刷新后 JS 内存 LRU（仅 40 条）清空，于是每张图都重新走跨境网络；c) 历史消息/错过的媒体若 OpenWA 没开 `CHAT_MEDIA_ARCHIVE_ENABLED=true` 或超过 7 天恢复窗口，服务端从未拿到字节，只能每次尝试失败。
+    ③ **修复**：`RECENT_CHAT_CACHE_LIMIT` 默认改 0（不按会话窗口淘汰，仅受 `MEDIA_CACHE_MAX_BYTES=4GiB` 上限保护，出站与归档豁免），缓存命中刷新 mtime 做真实 LRU；`MediaInline` 改用媒体票据 URL（`?preview=1&ticket=…`，不带 Authorization 头），让浏览器 HTTP 缓存真正保存 30 天 `immutable` 响应；`/api/messages/:id/media` 增加 `If-None-Match`→304 零字节响应。实测新增用例：304 校验通过。
+    ④ **运维检查**：确认 OpenWA `.env` 已设 `MESSAGE_INLINE_MEDIA=archive`、`CHAT_MEDIA_ARCHIVE_ENABLED=true`、`CHAT_MEDIA_ARCHIVE_TTL_DAYS=0`、`MESSAGE_RETENTION_DAYS=0` 并重启 `wasapp-openwa`；确认客服台 `server/data/` 有持久化卷/备份权限；可用 `find ~/WASAPP/server/data/media-cache -name '*.bin' | wc -l`、`du -sh ~/WASAPP/server/data/media-cache` 查看服务器已缓存数量/体积；老消息不会凭空补回，更新后新收到的媒体以及被点击过的旧消息会落盘。
+    验证：服务端 **282 项中 281 通过、1 项跳过**；翻译 34/34；浏览器回归 142/142；冒烟 `ok: true`。APK 0.9.113 / code 161，minSdk 26，证书 SHA-256 `bdf2a02b…e02d1` 不变；大小 5,599,622 字节，SHA-256：`5DD0AE631886FD1E189F5337523C1B83AD9057626D3DD329CE8586356014FA4E`；包内 18 个网页文件与 `web/dist` 一致、无 `.br/.gz`。
 ### v0.9.40 补充（境内直连境外服务器被干扰）
 
 现象：不开 VPN 时手机/浏览器连不上服务器，服务器本身一直正常应答。本机普通 WiFi 实测 TCP 与 HTTP 均可达，说明是访问方网络到境外 IP（腾讯云国际）的明文 HTTP 链路被间歇性阻断（RST 注入/限速，随运营商与时段变化），不是服务故障。同一服务器的官网（nginx 1.18，监听 80/443）不受影响。

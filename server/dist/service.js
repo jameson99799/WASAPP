@@ -6,7 +6,7 @@ import { config } from './config.js';
 import { recoverOpenwaMedia, lookupStoredMessageId, lookupStoredSenders } from './openwa-media.js';
 import { parseMessageContent, parseQuotedMessage } from './message-content.js';
 import { normalizeVoiceForWhatsApp } from './voice-normalize.js';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, readdirSync, statSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { previewReady, writeImagePreview } from './media-preview.js';
@@ -1822,46 +1822,53 @@ export function runMaintenance() {
             // (plus archived backups and our own outbound copies). Without this the
             // cache of an old chat lives until the global size cap evicts it by age;
             // the database itself stays small because only the file cache is pruned.
-            const recentLimit = Number(process.env.RECENT_CHAT_CACHE_LIMIT) > 0 ? Math.trunc(Number(process.env.RECENT_CHAT_CACHE_LIMIT)) : 500;
-            const recent = new Set(lookup
-                .prepare('SELECT id FROM conversations ORDER BY COALESCE(last_message_at, 0) DESC LIMIT ?')
-                .all(recentLimit).map((entry) => entry.id));
-            for (const entry of lookup
-                .prepare('SELECT c.id FROM conversations c JOIN accounts a ON a.id = c.account_id WHERE a.archived = 1')
-                .all()) {
-                recent.add(entry.id);
-            }
-            const cacheInfo = lookup.prepare('SELECT conversation_id, direction FROM messages WHERE id = ?');
-            let evictedByWindow = 0;
-            for (const file of readdirSync(dir)) {
-                if (!file.endsWith('.bin'))
-                    continue;
-                const id = file.replace(/\.bin$/, '');
-                const info = cacheInfo.get(id);
-                if (!info)
-                    continue;
-                // Outbound media is the only copy of what we sent (the gateway often
-                // cannot serve it later), so it is never evicted by the chat window.
-                if (String(info.direction ?? '') === 'out')
-                    continue;
-                if (recent.has(String(info.conversation_id ?? '')))
-                    continue;
-                try {
-                    unlinkSync(path.join(dir, file));
+            // By default keep all inbound media cached (bounded only by the 4 GiB
+            // total cap below). The old 500-chat window silently deleted older chats'
+            // media after maintenance, so opening them re-downloaded every file.
+            // Set RECENT_CHAT_CACHE_LIMIT to a positive number to opt back in.
+            const rawRecentLimit = Number(process.env.RECENT_CHAT_CACHE_LIMIT);
+            const recentLimit = Number.isFinite(rawRecentLimit) && rawRecentLimit > 0 ? Math.trunc(rawRecentLimit) : 0;
+            if (recentLimit > 0) {
+                const recent = new Set(lookup
+                    .prepare('SELECT id FROM conversations ORDER BY COALESCE(last_message_at, 0) DESC LIMIT ?')
+                    .all(recentLimit).map((entry) => entry.id));
+                for (const entry of lookup
+                    .prepare('SELECT c.id FROM conversations c JOIN accounts a ON a.id = c.account_id WHERE a.archived = 1')
+                    .all()) {
+                    recent.add(entry.id);
+                }
+                const cacheInfo = lookup.prepare('SELECT conversation_id, direction FROM messages WHERE id = ?');
+                let evictedByWindow = 0;
+                for (const file of readdirSync(dir)) {
+                    if (!file.endsWith('.bin'))
+                        continue;
+                    const id = file.replace(/\.bin$/, '');
+                    const info = cacheInfo.get(id);
+                    if (!info)
+                        continue;
+                    // Outbound media is the only copy of what we sent (the gateway often
+                    // cannot serve it later), so it is never evicted by the chat window.
+                    if (String(info.direction ?? '') === 'out')
+                        continue;
+                    if (recent.has(String(info.conversation_id ?? '')))
+                        continue;
                     try {
-                        unlinkSync(path.join(dir, `${id}.json`));
+                        unlinkSync(path.join(dir, file));
+                        try {
+                            unlinkSync(path.join(dir, `${id}.json`));
+                        }
+                        catch {
+                            /* meta may be missing */
+                        }
+                        evictedByWindow += 1;
                     }
                     catch {
-                        /* meta may be missing */
+                        /* skip */
                     }
-                    evictedByWindow += 1;
                 }
-                catch {
-                    /* skip */
+                if (evictedByWindow > 0) {
+                    console.info(`[maintenance] media-cache: evicted ${evictedByWindow} file(s) outside the ${recentLimit} most recent chats`);
                 }
-            }
-            if (evictedByWindow > 0) {
-                console.info(`[maintenance] media-cache: evicted ${evictedByWindow} file(s) outside the ${recentLimit} most recent chats`);
             }
             // Bound the cache by total size (LRU by mtime). The orphan sweep above
             // never shrinks a long-lived account, and media-cache grows with every
@@ -2920,6 +2927,18 @@ export async function getMessageMedia(messageId, opts = {}) {
     const cacheMeta = mediaPaths.meta;
     if (existsSync(cacheBin) && existsSync(cacheMeta)) {
         try {
+            // Touch the file on a cache hit so the size-cap LRU evicts genuinely
+            // least-recently-used media, not merely the oldest upload.
+            try {
+                const st = statSync(cacheBin);
+                if (Date.now() - st.mtimeMs > 60 * 60 * 1000) {
+                    const now = new Date();
+                    utimesSync(cacheBin, now, now);
+                }
+            }
+            catch {
+                /* touch is best effort */
+            }
             const meta = JSON.parse(readFileSync(cacheMeta, 'utf8'));
             const bytes = readFileSync(cacheBin);
             return {
