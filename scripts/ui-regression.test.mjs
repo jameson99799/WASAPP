@@ -589,13 +589,19 @@ const server = createServer(async (req, res) => {
       }
     }
     else if (endpoint.endsWith('/translate')) {
-      const id = endpoint.split('/')[2];
+      const rawId = endpoint.split('/')[2];
+      const id = rawId.startsWith('bk-') ? rawId.slice(3) : rawId;
       const m = Object.values(state.messages).flat().find((m) => m.id === id);
       state.translateRequests ??= [];
-      state.translateRequests.push({ id, ...input });
-      const key = ['audio', 'voice', 'ptt'].includes(m.type) ? 'transcriptTranslation' : 'translation';
-      m[key] = `New translation ${state.translateRequests.length}`;
-      result = m;
+      state.translateRequests.push({ id: rawId, ...input });
+      if (m) {
+        const key = ['audio', 'voice', 'ptt'].includes(m.type) ? 'transcriptTranslation' : 'translation';
+        m[key] = `New translation ${state.translateRequests.length}`;
+        result = { ...m, id: rawId };
+      } else {
+        status = 404;
+        result = { error: '消息不存在' };
+      }
     }
     else if (endpoint === '/openwa-api-key') result = { key: 'owa_k1_fixture-gateway-key' };
     else if (endpoint === '/labels' || endpoint.endsWith('/labels') || endpoint.endsWith('/pinned')) result = [];
@@ -3594,9 +3600,17 @@ test('mobile settings tabs wrap into a 4-column grid and every tab stays inside 
 
 test('manual backup creation respects the selected content switches and opens as a read-only workspace account', async (t) => {
   const page = await pageFor(t);
+  scenario.messages['chat-a'][0].translation = 'Saved translation';
   await rail(page, 0);
   await clickText(page, '.settings-tabs button', '备份');
   await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('还没有备份'));
+  assert.equal(await page.$eval('input[aria-label="备份自动关闭分钟数"]', (el) => el.value), '1', 'backup auto-close defaults to one minute');
+  await page.$eval('input[aria-label="备份自动关闭分钟数"]', (el) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(el, '2');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.waitForFunction(() => localStorage.getItem('wa_backup_autoclose_minutes') === '2');
   await clickText(page, '.section-head button', '手动备份');
   await page.waitForSelector('.backup-option-row');
   const initialStates = await page.$$eval('.backup-option-row', (rows) =>
@@ -3622,7 +3636,7 @@ test('manual backup creation respects the selected content switches and opens as
   assert.equal(scenario.backupRequests?.length, 1);
   assert.equal(scenario.backupRequests[0].id, 'account-a');
   assert.deepEqual(scenario.backupRequests[0].input.options, { text: true, image: true, video: false, audio: true, file: false });
-  assert.match(await page.$eval('.toast', (el) => el.textContent), /1 个媒体当时未缓存/);
+  assert.match(await page.$eval('.toast', (el) => el.textContent), /1 个媒体无法获取/);
 
   await page.waitForSelector('.backup-card');
   const card = await page.$eval('.backup-card', (el) => el.textContent.replace(/\s+/g, ' '));
@@ -3636,7 +3650,7 @@ test('manual backup creation respects the selected content switches and opens as
   assert.match(card, /— 视频/);
   assert.match(card, /✓ 语音/);
   assert.match(card, /— 文件/);
-  assert.match(card, /有 1 个媒体在备份时尚未缓存到服务器/);
+  assert.match(card, /有 1 个媒体在创建这份备份时无法取得/);
 
   await clickText(page, '.backup-card button', '打开备份');
   await page.waitForFunction(() => !document.querySelector('.settings-page'));
@@ -3660,11 +3674,37 @@ test('manual backup creation respects the selected content switches and opens as
   assert.match(await page.$eval('.backup-chat-banner', (el) => el.textContent), /不能发送或修改消息/);
   assert.ok(await page.$('.backup-readonly-footer'));
   assert.equal(await page.$('.composer textarea'), null, 'a backup has no message composer');
-  assert.equal(await page.$('.messages .msg-act'), null, 'read-only backup hides message action buttons');
-  assert.equal(await page.$('.messages .msg-trans'), null, 'read-only backup hides reply/translate actions');
+  assert.equal(await page.$('.messages .msg-act'), null, 'read-only backup hides reply/menu actions');
   assert.equal((scenario.readRequests ?? []).some((entry) => String(entry).includes('bk-chat-a')), false, 'opening a backup must not send a read receipt');
   assert.equal((scenario.conversationPatches ?? []).length, 0, 'opening a backup must not patch the conversation');
   assert.ok(await page.$('.messages .bubble-text'), 'the backed-up message text stays readable');
+
+  // A translation saved in the snapshot stays hidden until 译 is tapped, just
+  // like a live chat; translating a backup is allowed (derived text only).
+  assert.equal(await page.$('.messages .bubble-trans'), null, 'a saved translation must not show on open');
+  const translateButton = await page.$('.messages .msg-trans');
+  assert.ok(translateButton, 'backup messages keep the 译 button');
+  await translateButton.click();
+  await page.waitForFunction(() => /New translation \d+/.test(document.querySelector('.messages .bubble-trans')?.textContent ?? ''));
+  const translateRequests = scenario.translateRequests.length;
+  // Switching conversations hides translations again (visit-scoped).
+  await clickText(page, '.conv .conv-name-text', 'Customer B');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History B'));
+  await clickText(page, '.conv .conv-name-text', 'Customer A');
+  await page.waitForFunction(() => document.querySelector('.messages')?.textContent.includes('History A'));
+  assert.equal(await page.$('.messages .bubble-trans'), null, 'translations reset when switching chats');
+  assert.equal(scenario.translateRequests.length, translateRequests, 'switching chats must not translate anything');
+
+  // Contact info opens read-only: phone visible, no editing controls.
+  await page.click('.chat-identity');
+  await page.waitForSelector('.sheet .wa-contact');
+  assert.ok(await page.$('.sheet .wa-phone'), 'the phone number is shown');
+  assert.match(await page.$eval('.sheet .wa-phone', (el) => el.textContent), /555 000/);
+  assert.equal(await page.$('#wa-note-details'), null, 'backup contact info has no edit form');
+  assert.equal(await page.$('.sheet [aria-label="静音通知"]'), null, 'backup contact info has no mute switch');
+  assert.equal(await page.evaluate(() => [...document.querySelectorAll('.sheet button')].some((b) => b.textContent.includes('刷新资料'))), false);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.sheet'));
 
   // Deleting the backup from settings removes it from both lists.
   await rail(page, 0);
@@ -3682,4 +3722,29 @@ test('manual backup creation respects the selected content switches and opens as
   await page.waitForFunction(() => !document.querySelector('.settings-page'));
   await page.waitForFunction(() => document.querySelectorAll('.list-wrap .chips button').length === 2);
   assert.equal(await page.$('.list-wrap .chips button.chip-backup'), null);
+});
+
+test('a backup workspace closes itself after the configured minutes away', async (t) => {
+  const page = await pageFor(t);
+  await page.evaluate(() => localStorage.setItem('wa_backup_autoclose_minutes', '0.02'));
+  scenario.archiveRows.push({
+    id: 'acc-backup-auto', name: 'account-a备份', provider: 'openwa',
+    archivedAt: 1766000000000, backupAt: 1766000000000, kind: 'manual', sourceName: 'account-a',
+    options: { text: true, image: true, video: true, audio: true, file: true },
+    counts: { conversations: 2, messages: 2, mediaFiles: 0, mediaBytes: 0, missingMedia: 0, skippedByOption: 0 },
+    conversations: 2, messages: 2,
+  });
+  await page.reload({ waitUntil: 'networkidle0' });
+  await page.waitForSelector('.list-wrap .chips button.chip-backup');
+  await page.evaluate(() => document.querySelector('.list-wrap .chips button.chip-backup').click());
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'));
+  // Opening another page (settings) counts as leaving the backup view.
+  await rail(page, 0);
+  await page.waitForSelector('.settings-page');
+  await clickText(page, '.settings-tabs button', '备份');
+  await page.waitForFunction(() => document.querySelector('.settings-page')?.textContent.includes('account-a备份'));
+  await page.waitForFunction(() => !document.querySelector('.list-wrap .chips button.chip-backup')?.classList.contains('on'), { timeout: 4000 });
+  await page.waitForFunction(() => document.querySelector('.list-wrap .chips button.on')?.textContent.includes('account-a'));
+  assert.ok(await page.$('.settings-page'), 'only the backup selection closes, settings stays open');
+  assert.ok(await page.evaluate(() => document.querySelector('.settings-page')?.textContent.includes('account-a备份')), 'the backup itself stays in the list');
 });

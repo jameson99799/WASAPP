@@ -169,6 +169,7 @@ function parseBackupMeta(raw) {
                 messages: Number(parsed.counts?.messages) || 0,
                 mediaFiles: Number(parsed.counts?.mediaFiles) || 0,
                 mediaBytes: Number(parsed.counts?.mediaBytes) || 0,
+                backfilledMedia: Number(parsed.counts?.backfilledMedia) || 0,
                 missingMedia: Number(parsed.counts?.missingMedia) || 0,
                 skippedByOption: Number(parsed.counts?.skippedByOption) || 0,
             },
@@ -210,7 +211,57 @@ function insertCopiedRow(db, table, row, overrides) {
  * source account never mutate the backup. The snapshot account is read-only
  * until restored as an active account.
  */
-export function createManualBackup(accountId, rawOptions) {
+/**
+ * Tries to pull media that is not cached on the server yet straight from the
+ * gateway before a manual backup copies the files. Best effort and strictly
+ * time-boxed: one dead transfer must neither stall the backup forever nor
+ * abort it. Whatever still cannot be fetched is reported as missing.
+ */
+async function backfillBackupMedia(messageIds, budgetMs, cacheDir) {
+    if (messageIds.length === 0 || budgetMs <= 0)
+        return 0;
+    const deadline = Date.now() + budgetMs;
+    let next = 0;
+    const fetchOne = async (id) => {
+        const left = deadline - Date.now();
+        if (left <= 0)
+            return;
+        let timer = null;
+        try {
+            await Promise.race([
+                getMessageMedia(id, { recover: true }),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(null), left);
+                }),
+            ]);
+        }
+        catch {
+            /* stays missing and is counted during the copy */
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
+    };
+    const worker = async () => {
+        while (true) {
+            if (Date.now() >= deadline)
+                return;
+            const index = next++;
+            if (index >= messageIds.length)
+                return;
+            await fetchOne(messageIds[index]);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, messageIds.length) }, () => worker()));
+    let fetched = 0;
+    for (const id of messageIds) {
+        if (existsSync(path.join(cacheDir, `${backupMediaKey(id)}.bin`)))
+            fetched += 1;
+    }
+    return fetched;
+}
+export async function createManualBackup(accountId, rawOptions) {
     const db = getDb();
     const source = accountRow(accountId);
     if (!source)
@@ -231,6 +282,7 @@ export function createManualBackup(accountId, rawOptions) {
         messages: 0,
         mediaFiles: 0,
         mediaBytes: 0,
+        backfilledMedia: 0,
         missingMedia: 0,
         skippedByOption: 0,
     };
@@ -251,6 +303,26 @@ export function createManualBackup(accountId, rawOptions) {
         .all(accountId);
     const messagesStmt = db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC');
     const receiptsStmt = db.prepare('SELECT * FROM message_receipts WHERE message_id = ?');
+    // Media that was never opened (or was evicted) is absent from the local
+    // cache. Try to fetch it from the source gateway first so the snapshot
+    // holds the actual bytes instead of silently leaving holes.
+    const missingIds = [];
+    for (const conv of conversations) {
+        for (const message of messagesStmt.all(conv.id)) {
+            const category = backupCategoryForMessage(String(message.type ?? 'text'), message.filename, message.mimetype);
+            if (category === 'text' || !options[category])
+                continue;
+            if (message.type === 'revoked' || !message.wa_message_id)
+                continue;
+            const key = backupMediaKey(String(message.id));
+            if (!existsSync(path.join(cacheDir, `${key}.bin`)))
+                missingIds.push(String(message.id));
+        }
+    }
+    if (missingIds.length > 0) {
+        const budgetMs = Math.min(25_000, Math.max(4_000, missingIds.length * 800));
+        counts.backfilledMedia = await backfillBackupMedia(missingIds, budgetMs, cacheDir);
+    }
     db.exec('BEGIN');
     try {
         const contactMap = new Map();
@@ -436,6 +508,7 @@ export function listArchivedAccounts() {
                 messages,
                 mediaFiles: 0,
                 mediaBytes: 0,
+                backfilledMedia: 0,
                 missingMedia: 0,
                 skippedByOption: 0,
             },

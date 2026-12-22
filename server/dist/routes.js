@@ -119,17 +119,26 @@ export async function registerRoutes(app) {
                 return denyArchived();
             return;
         }
-        const convMatch = /^\/api\/conversations\/([^/]+)(?:\/|$)/.exec(path);
+        const convMatch = /^\/api\/conversations\/([^/]+)(?:\/(.*))?$/.exec(path);
         if (convMatch) {
             const id = decodeURIComponent(convMatch[1]);
+            const rest = convMatch[2] ?? '';
+            // Translation of a backup is derived text saved on its own rows; it
+            // never edits the original message, so it stays available in a
+            // read-only snapshot (the same for a single message below).
+            if (method === 'POST' && rest === 'translate-messages')
+                return;
             const row = db.prepare('SELECT account_id FROM conversations WHERE id = ?').get(id);
             if (row?.account_id && isArchived(row.account_id))
                 return denyArchived();
             return;
         }
-        const msgMatch = /^\/api\/messages\/([^/]+)(?:\/|$)/.exec(path);
+        const msgMatch = /^\/api\/messages\/([^/]+)(?:\/(.*))?$/.exec(path);
         if (msgMatch && msgMatch[1] !== 'bulk') {
             const id = decodeURIComponent(msgMatch[1]);
+            const rest = msgMatch[2] ?? '';
+            if (method === 'POST' && rest === 'translate')
+                return;
             const row = db.prepare('SELECT account_id FROM messages WHERE id = ?').get(id);
             if (row?.account_id && isArchived(row.account_id))
                 return denyArchived();
@@ -692,7 +701,7 @@ export async function registerRoutes(app) {
         try {
             const id = String(req.params.id);
             const body = (req.body ?? {});
-            const backup = createManualBackup(id, body.options ?? body);
+            const backup = await createManualBackup(id, body.options ?? body);
             recordAudit('account.backup', {
                 actor: '管理员',
                 role: 'admin',
@@ -4202,8 +4211,8 @@ export async function registerRoutes(app) {
         }
         const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
         return {
-            version: '0.9.114',
-            versionCode: 162,
+            version: '0.9.115',
+            versionCode: 163,
             apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
             apkHosted: Boolean(file),
             ...(apkSize ? { apkSize, apkSha256 } : {}),

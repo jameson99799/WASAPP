@@ -19,6 +19,9 @@ interface Props {
   onAccountChange: (id: string) => void;
   /** Opens an archived/manual backup as a read-only workspace account. */
   onOpenBackup?: (id: string) => void;
+  /** Minutes before an unwatched backup workspace is deselected (0 = off). */
+  backupAutoClose?: number;
+  onBackupAutoCloseChange?: (minutes: number) => void;
   /** Staff self-binding: the app must pin its workspace to the new account. */
   onStaffBound?: (accountId: string) => void;
   onClose: () => void;
@@ -580,7 +583,7 @@ interface ArchiveRow {
   kind?: 'manual' | 'auto' | string;
   sourceName?: string;
   options?: Partial<BackupOptionsState>;
-  counts?: { conversations?: number; messages?: number; mediaFiles?: number; mediaBytes?: number; missingMedia?: number; skippedByOption?: number };
+  counts?: { conversations?: number; messages?: number; mediaFiles?: number; mediaBytes?: number; backfilledMedia?: number; missingMedia?: number; skippedByOption?: number };
   conversations: number;
   messages: number;
 }
@@ -617,13 +620,15 @@ function backupOptionsOf(row: ArchiveRow): BackupOptionsState {
 }
 
 function BackupManager({
-  accounts, activeAccount, onOpenBackup, onToast, onRefresh,
+  accounts, activeAccount, onOpenBackup, onToast, onRefresh, autoCloseMinutes, onAutoCloseChange,
 }: {
   accounts: Account[];
   activeAccount: string;
   onOpenBackup?: (id: string) => void;
   onToast: (kind: 'ok' | 'err', text: string) => void;
   onRefresh: () => Promise<void>;
+  autoCloseMinutes: number;
+  onAutoCloseChange: (minutes: number) => void;
 }) {
   const [rows, setRows] = useState<ArchiveRow[]>([]);
   const [exportBusy, setExportBusy] = useState(false);
@@ -660,7 +665,8 @@ function BackupManager({
       const row = await post<ArchiveRow>(`/accounts/${encodeURIComponent(sourceId)}/backup`, { options });
       setCreateOpen(false);
       const missing = Number(row?.counts?.missingMedia) || 0;
-      onToast('ok', `已创建备份「${row?.name ?? ''}」${missing > 0 ? `（${missing} 个媒体当时未缓存，未包含）` : ''}`);
+      const pulled = Number(row?.counts?.backfilledMedia) || 0;
+      onToast('ok', `已创建备份「${row?.name ?? ''}」${pulled > 0 ? `（已补拉 ${pulled} 个未缓存媒体）` : ''}${missing > 0 ? `（${missing} 个媒体无法获取，未包含）` : ''}`);
       await load();
       await onRefresh();
     } catch (e: any) {
@@ -674,7 +680,7 @@ function BackupManager({
     const nextName = accounts.some((a) => a.name === (row.sourceName || row.name.replace(/备份$/, '')))
       ? `${row.sourceName || row.name.replace(/备份$/, '')}（恢复）`
       : (row.sourceName || row.name.replace(/备份$/, ''));
-    if (!window.confirm(`把备份「${row.name}」恢复为工作区账号「${nextName}」？\n\n恢复后它会以未连接状态加入账号列表，重新点「连接」扫码登录即可继续使用；这条备份会从备份列表移出。`)) return;
+    if (!window.confirm(`把备份「${row.name}」恢复为工作区账号「${nextName}」？\n\n恢复不会覆盖或合并到任何现有账号：它只是把这份备份快照本身变回普通账号，保留其中的全部会话和消息；名字与现有账号重名时会自动加「（恢复）」。恢复后以未连接状态出现，重新点「连接」扫码登录即可继续使用；这条备份会从备份列表移出。`)) return;
     setBusyId(row.id);
     try {
       const res = await post<{ ok: boolean; account?: { name?: string } }>(`/accounts/${row.id}/restore`);
@@ -689,7 +695,7 @@ function BackupManager({
   }
 
   async function purge(row: ArchiveRow) {
-    const missingHint = Number(row.counts?.missingMedia) > 0 ? `（其中 ${row.counts?.missingMedia} 个媒体当时未缓存）` : '';
+    const missingHint = Number(row.counts?.missingMedia) > 0 ? `（其中 ${row.counts?.missingMedia} 个媒体当时无法取得）` : '';
     if (!window.confirm(`删除备份「${row.name}」？\n\n将永久删除该备份的 ${row.conversations} 个会话、${row.messages} 条消息、已保存的图片/视频/语音/文件${missingHint}，无法恢复；原账号不受影响。`)) return;
     setBusyId(row.id);
     try {
@@ -737,10 +743,31 @@ function BackupManager({
       </div>
       <div className="settings-card backup-intro-card">
         <p className="field-hint">
-          手动备份会把所选账号的聊天记录和媒体复制一份保存在服务器本地。备份会以「账号名备份」出现在工作区账号栏的最右侧，
+          手动备份会把所选账号的聊天记录和媒体复制一份保存在服务器本地；创建前会先从网关自动补拉尚未缓存的媒体。
+          备份会以「账号名备份」出现在工作区账号栏的最右侧，
           点开即可只读查看全部对话、图片、视频、语音和文件；也可以恢复为账号或随时删除。删除账号时也会自动留下一份归档备份。
         </p>
         {accounts.length === 0 && <p className="field-hint">还没有可备份的 WhatsApp 账号，请先在「账号」页添加并扫码登录。</p>}
+      </div>
+
+      <div className="settings-card">
+        <div className="kv">
+          <span>离开备份后自动关闭</span>
+          <input
+            type="number"
+            min={0}
+            max={120}
+            className="input input-inline"
+            aria-label="备份自动关闭分钟数"
+            value={autoCloseMinutes}
+            onChange={(e) => onAutoCloseChange(Number(e.target.value) || 0)}
+          />
+          <span className="muted">分钟</span>
+        </div>
+        <p className="field-hint">
+          打开备份账号后，如果切到别的窗口、浏览器标签或其他设置页，超过这个时间还没回到备份页面，就自动取消选择它，
+          避免备份数据一直显示在前台。备份本身不会被删除，随时可以再点开。填 0 表示不自动关闭。
+        </p>
       </div>
 
       {rows.length === 0 && (
@@ -798,7 +825,11 @@ function BackupManager({
               </div>
               {Number(counts.missingMedia) > 0 && (
                 <p className="field-hint backup-warning">
-                  有 {counts.missingMedia} 个媒体在备份时尚未缓存到服务器，未包含在这份备份中。
+                  有 {counts.missingMedia} 个媒体在创建这份备份时无法取得，未包含在这份备份中。
+                  备份前已自动向网关尝试补拉未缓存的媒体{Number(counts.backfilledMedia) > 0 ? `（本次补拉到 ${counts.backfilledMedia} 个）` : ''}；
+                  仍未能获取的常见原因是源账号已断开、OpenWA 未开启 CHAT_MEDIA_ARCHIVE_ENABLED=true、
+                  媒体已超过网关的恢复期限，或媒体已被删除。原账号的消息仍然存在，
+                  可在原账号里重新打开这些消息、等媒体下载后再做一次备份。
                 </p>
               )}
             </div>
@@ -987,7 +1018,7 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   );
 }
 
-export function Settings({ accounts, aiConfigs, settings: serverSettings, templates, role, activeAccount, onAccountChange, onOpenBackup, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings: serverSettings, templates, role, activeAccount, onAccountChange, onOpenBackup, backupAutoClose = 1, onBackupAutoCloseChange, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
   const [tab, setTab] = useState<'ai' | 'accounts' | 'templates' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
   // Optimistic preference overrides: a switch flips on the tap frame, then the
@@ -2746,6 +2777,8 @@ export function Settings({ accounts, aiConfigs, settings: serverSettings, templa
             onOpenBackup={onOpenBackup}
             onToast={onToast}
             onRefresh={onRefresh}
+            autoCloseMinutes={backupAutoClose}
+            onAutoCloseChange={(minutes) => onBackupAutoCloseChange?.(minutes)}
           />
         )}
       </div>

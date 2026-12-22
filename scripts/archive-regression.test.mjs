@@ -36,6 +36,7 @@ const db = getDb();
 const sessionsSeen = [];
 let goneSessions = new Set();
 let reconnects = 0;
+const gatewayMedia = new Map();
 const gateway = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const parts = url.pathname.split('/').filter(Boolean); // sessions, <id>, ...
@@ -59,6 +60,20 @@ const gateway = createServer(async (req, res) => {
   if (goneSessions.has(sessionId)) {
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ statusCode: 404, message: 'not found' }));
+    return;
+  }
+  const mediaMatch = req.method === 'GET'
+    ? /^\/sessions\/[^/]+\/messages\/[^/]+\/([^/]+)\/media$/.exec(url.pathname)
+    : null;
+  if (mediaMatch) {
+    const media = gatewayMedia.get(decodeURIComponent(mediaMatch[1]));
+    if (media) {
+      res.writeHead(200, { 'Content-Type': media.type });
+      res.end(Buffer.from(media.bytes));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('media not found');
+    }
     return;
   }
   if (url.pathname.endsWith('/logout')) {
@@ -226,6 +241,7 @@ test('manual backup copies only selected content types with fresh ids and indepe
   assert.equal(backup.counts.conversations, 1);
   assert.equal(backup.counts.messages, 4);
   assert.equal(backup.counts.mediaFiles, 3);
+  assert.equal(backup.counts.backfilledMedia, 0);
   assert.equal(backup.counts.missingMedia, 1);
   assert.equal(backup.counts.skippedByOption, 3);
   assert.equal(backup.counts.mediaBytes, Buffer.byteLength('IMAGE-ONE') + Buffer.byteLength('VIDEO-ONE') + Buffer.byteLength('AUDIO-ONE'));
@@ -301,6 +317,37 @@ test('manual backup copies only selected content types with fresh ids and indepe
   manual = { src, c1, t1, img1, img2, backup };
 });
 
+test('manual backup pulls uncached media from the gateway before copying', async () => {
+  const src = service.createAccount({ name: 'Pull phone', provider: 'openwa', config: { baseUrl: gatewayBase, sessionId: 'sess-pull', apiKey: 'owa_pull' } });
+  const conv = service.ensureConversation(src.id, '15550005001@c.us', 'Pull customer');
+  const pulled = service.ingest(src.id, mediaEvent('15550005001@c.us', 'mb-pull1', 'image', '[图片]', 'pull.jpg', 'image/jpeg', null, 1700000101001), { silent: true, translate: false });
+  assert.equal(existsSync(mediaPaths(pulled.id).bin), false, 'fixture starts without cached bytes');
+  gatewayMedia.set('mb-pull1', { type: 'image/jpeg', bytes: Buffer.from('PULLED-FROM-GATEWAY') });
+  const gone = service.ingest(src.id, mediaEvent('15550005001@c.us', 'mb-pull2', 'video', '[视频]', 'gone.mp4', 'video/mp4', null, 1700000101002), { silent: true, translate: false });
+  gatewayMedia.delete('mb-pull2');
+
+  const res = await app.inject({
+    method: 'POST', url: `/api/accounts/${src.id}/backup`, headers: adminHeaders,
+    payload: { options: { text: true, image: true, video: true, audio: true, file: true } },
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  const backup = res.json();
+  assert.equal(backup.counts.backfilledMedia, 1);
+  assert.equal(backup.counts.mediaFiles, 1);
+  assert.equal(backup.counts.missingMedia, 1);
+  assert.equal(backup.counts.mediaBytes, Buffer.byteLength('PULLED-FROM-GATEWAY'));
+  assert.ok(existsSync(mediaPaths(pulled.id).bin), 'the gateway fetch also warms the source cache');
+  const bconv = (await app.inject({ method: 'GET', url: `/api/archive/${backup.id}/conversations`, headers: adminHeaders })).json()[0];
+  const copy = service.listMessages(bconv.id).find((m) => m.waMessageId === 'mb-pull1');
+  assert.ok(copy);
+  assert.ok(existsSync(mediaPaths(copy.id).bin), 'the snapshot gets its own copy of the pulled bytes');
+  assert.equal(existsSync(mediaPaths(copy.id).bin) && readFileSync(mediaPaths(copy.id).bin, 'utf8'), 'PULLED-FROM-GATEWAY');
+  const missingCopy = service.listMessages(bconv.id).find((m) => m.waMessageId === 'mb-pull2');
+  assert.ok(missingCopy);
+  assert.equal(existsSync(mediaPaths(missingCopy.id).bin), false);
+  assert.ok(gone);
+});
+
 test('manual backup read-only rules block every mutation but keep reads and search working', async () => {
   const { src, backup } = manual;
   // Create a second snapshot (text only) to exercise the rule independently.
@@ -336,7 +383,16 @@ test('manual backup read-only rules block every mutation but keep reads and sear
   await deny('POST', `/api/conversations/${bconv.id}/messages`, { text: 'must not send' });
   await deny('DELETE', `/api/conversations/${bconv.id}`);
   await deny('POST', `/api/messages/${bmsg.id}/react`, { emoji: '👍' });
-  await deny('POST', `/api/messages/${bmsg.id}/translate`, {});
+  // Translating is derived text, not an edit of the snapshot: the archived
+  // guard must not block it (the AI call itself may fail without a config).
+  for (const [url, payload] of [
+    [`/api/messages/${bmsg.id}/translate`, {}],
+    [`/api/conversations/${bconv.id}/translate-messages`, { limit: 10 }],
+  ]) {
+    const r = await app.inject({ method: 'POST', url, headers: adminHeaders, payload });
+    assert.notEqual(r.statusCode, 403, `${url} -> ${r.statusCode} ${r.body}`);
+    assert.notEqual(r.json?.().code, 'ACCOUNT_ARCHIVED', `${url} must not be treated as a write`);
+  }
   await deny('POST', `/api/contacts/sync`, { accountId: second.id });
   await deny('POST', `/api/bulk/run`, { accountId: second.id, recordIds: [] });
   await deny('POST', `/api/sync-all`, { accountId: second.id });

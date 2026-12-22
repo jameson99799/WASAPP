@@ -402,7 +402,10 @@ const MessageRow = memo(function MessageRow({
           )}
           <div className="bubble-meta">
             {/* Voice bubbles: "译" transcribes (when needed) and translates. */}
-            {!readOnly && (isAudioType(m.type) ? (
+            {/* A backup is read-only, but translating is derived text, never an
+                edit of the snapshot: 译 stays available for text and for voice
+                that already carries a transcript. */}
+            {(!readOnly || !isAudioType(m.type) || Boolean(m.transcript)) && (isAudioType(m.type) ? (
               <button
                 className="msg-trans"
                 title={shownTranslations.has(m.id) ? '重新翻译语音（忽略缓存）' : '翻译语音'}

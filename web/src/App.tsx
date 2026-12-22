@@ -136,6 +136,8 @@ function sortConversations(list: Conversation[]): Conversation[] {
 
 /** Persisted workspace account: every list and write action is scoped to it. */
 const ACTIVE_ACCOUNT_KEY = 'wa_active_account';
+/** Minutes to keep an unwatched backup workspace selected (0 = never close). */
+const BACKUP_AUTOCLOSE_KEY = 'wa_backup_autoclose_minutes';
 /** First paint window. Rendering 200 bubbles was slow on a phone; older
  * messages load on scroll-up, so 80 keeps opening a chat near-instant. */
 const MESSAGE_PAGE_LIMIT = 80;
@@ -226,6 +228,17 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsInfo>(DEFAULT_SETTINGS);
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Minutes before an idle/left backup workspace is closed; 0 disables it. */
+  const [backupAutoClose, setBackupAutoClose] = useState(() => {
+    const raw = localStorage.getItem(BACKUP_AUTOCLOSE_KEY);
+    const n = Number(raw);
+    return raw === null || !Number.isFinite(n) ? 1 : Math.max(0, Math.min(120, n));
+  });
+  const changeBackupAutoClose = useCallback((next: number) => {
+    const value = Math.max(0, Math.min(120, Math.trunc(Number(next)) || 0));
+    setBackupAutoClose(value);
+    localStorage.setItem(BACKUP_AUTOCLOSE_KEY, String(value));
+  }, []);
   const [role, setRole] = useState<LoginRole>(() => currentLoginRole());
 
   useEffect(() => {
@@ -1028,6 +1041,49 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   useEffect(() => {
     accountsRef.current = accounts;
   }, [accounts]);
+
+  // Privacy: a backup snapshot should not stay in front of the next person.
+  // While a backup is selected, leaving the backup page (settings or another
+  // tab) or hiding the window arms a timer; coming back to the backup page
+  // cancels it. When it fires and the backup is still not in view, the
+  // workspace switches back to a normal account (the backup itself is kept).
+  useEffect(() => {
+    if (!readOnlyWorkspace || !backupAutoClose) return;
+    let timer: number | null = null;
+    let focused = true;
+    const viewing = () => focused && document.visibilityState === 'visible' && !settingsOpen && tab === 'chats';
+    const arm = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (viewing()) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (viewing()) return;
+        const fallback = accountsRef.current.find((a) => !archivedAccountsRef.current.some((b) => b.id === a.id));
+        selectAccount(fallback?.id ?? '');
+      }, backupAutoClose * 60_000);
+    };
+    const onBlur = () => {
+      focused = false;
+      arm();
+    };
+    const onFocus = () => {
+      focused = true;
+      arm();
+    };
+    arm();
+    document.addEventListener('visibilitychange', arm);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', arm);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [readOnlyWorkspace, backupAutoClose, settingsOpen, tab, selectAccount]);
 
   // Desktop browsers need an explicit permission grant; the app used to be
   // silent until the operator found 设置 → 通知. Ask on the first click after
@@ -2419,6 +2475,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             setSettingsOpen(false);
             selectAccount(id);
           }}
+          backupAutoClose={backupAutoClose}
+          onBackupAutoCloseChange={changeBackupAutoClose}
           onStaffBound={bindStaffAccount}
           onClose={() => setSettingsOpen(false)}
           onRefresh={refreshAll}

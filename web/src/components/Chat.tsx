@@ -246,21 +246,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversation.id, readOnly]);
 
-  // Backup snapshots are read-only: show translations that were saved in the
-  // snapshot immediately, without calling any translate endpoint.
-  useEffect(() => {
-    if (!readOnly) return;
-    const ids = messages
-      .filter((m) => Boolean(m.translation || m.transcriptTranslation))
-      .map((m) => m.id);
-    if (ids.length === 0) return;
-    setShownTranslations((prev) => {
-      let changed = false;
-      const next = new Set(prev);
-      for (const id of ids) if (!next.has(id)) { next.add(id); changed = true; }
-      return changed ? next : prev;
-    });
-  }, [readOnly, messages]);
+  // Backup snapshots behave exactly like a live chat for translations: saved
+  // translations stay hidden until the operator taps 译, and switching chats
+  // clears them (see the conversation-change reset). No translate call is made
+  // just by opening a backup.
 
 
   const [memberSearchOpen, setMemberSearchOpen] = useState(false);
@@ -2806,9 +2795,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         </button>
         <button
           className="chat-identity"
-          onClick={() => { if (!readOnly) openContact(); }}
-          title={readOnly ? '备份只读' : '查看联系人信息'}
-          aria-disabled={readOnly || undefined}
+          onClick={openContact}
+          title={readOnly ? '查看联系人信息（备份只读）' : '查看联系人信息'}
         >
           <Avatar name={contactTitle(conversation.contact, conversation.isGroup)} size={40} src={conversation.contact.avatar} />
           <div className="chat-title">
@@ -2838,7 +2826,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         </button>
         <div className="wa-actions">
           {readOnly ? (
-            <span className="backup-readonly-pill">只读备份</span>
+            <>
+              <span className="backup-readonly-pill">只读备份</span>
+              <button className="icon-btn accent" title="翻译本会话" aria-label="翻译整段会话" disabled={action !== null} onClick={translateAll}>
+                <IconSpark />
+              </button>
+            </>
           ) : (
             <>
               {/* 草稿翻译语言下拉框（原先是只读的 EN 徽章，手机上没法改语言）。
@@ -3531,28 +3524,32 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                 <span className="wa-action-circle">📋</span>
                 <small>复制号码</small>
               </button>
-              <button
-                onClick={async () => {
-                  try {
-                    const d = await post<ConversationDetails>(`/conversations/${conversation.id}/refresh`);
-                    setDetails(d);
-                    onToast('ok', '资料已刷新');
-                  } catch (e: any) {
-                    onToast('err', e.message);
-                  }
-                }}
-              >
-                <span className="wa-action-circle">🔄</span>
-                <small>刷新资料</small>
-              </button>
-              <button
-                onClick={() => {
-                  openTplPanel();
-                }}
-              >
-                <span className="wa-action-circle">💬</span>
-                <small>话术</small>
-              </button>
+              {!readOnly && (
+                <>
+                  <button
+                    onClick={async () => {
+                      try {
+                        const d = await post<ConversationDetails>(`/conversations/${conversation.id}/refresh`);
+                        setDetails(d);
+                        onToast('ok', '资料已刷新');
+                      } catch (e: any) {
+                        onToast('err', e.message);
+                      }
+                    }}
+                  >
+                    <span className="wa-action-circle">🔄</span>
+                    <small>刷新资料</small>
+                  </button>
+                  <button
+                    onClick={() => {
+                      openTplPanel();
+                    }}
+                  >
+                    <span className="wa-action-circle">💬</span>
+                    <small>话术</small>
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -3579,18 +3576,22 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             </div>
           )}
 
-          <button
-            className="wa-note-row"
-            onClick={() => {
-              // The note field lives inside a collapsed <details>; open it first.
-              const details = document.getElementById('wa-note-details') as HTMLDetailsElement | null;
-              if (details) details.open = true;
-              setTimeout(() => document.getElementById('wa-note-field')?.focus(), 60);
-            }}
-          >
-            <span>{conversation.contact.note ? `备注：${conversation.contact.note}` : '添加顾客备注。'}</span>
-            <span>✎</span>
-          </button>
+          {readOnly ? (
+            conversation.contact.note ? <div className="wa-note-row wa-note-static"><span>备注：{conversation.contact.note}</span></div> : null
+          ) : (
+            <button
+              className="wa-note-row"
+              onClick={() => {
+                // The note field lives inside a collapsed <details>; open it first.
+                const details = document.getElementById('wa-note-details') as HTMLDetailsElement | null;
+                if (details) details.open = true;
+                setTimeout(() => document.getElementById('wa-note-field')?.focus(), 60);
+              }}
+            >
+              <span>{conversation.contact.note ? `备注：${conversation.contact.note}` : '添加顾客备注。'}</span>
+              <span>✎</span>
+            </button>
+          )}
 
           <div className="wa-gap" aria-hidden="true" />
           <div className="wa-section-head wa-media-head">
@@ -3615,15 +3616,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             <span className="wa-info-main"><strong>已加星标消息</strong></span>
             <span className="wa-info-value">{details?.starredCount ?? messages.filter((m) => m.starred).length}</span>
           </div>
-          <div className="wa-row wa-info-row">
-            <span className="wa-info-icon" aria-hidden="true">🔔</span>
-            <span className="wa-info-main"><strong>静音通知</strong></span>
-            <Switch
-              checked={Boolean(conversation.muted)}
-              ariaLabel="静音通知"
-              onChange={(next) => applyFlag({ muted: next })}
-            />
-          </div>
+          {!readOnly && (
+            <div className="wa-row wa-info-row">
+              <span className="wa-info-icon" aria-hidden="true">🔔</span>
+              <span className="wa-info-main"><strong>静音通知</strong></span>
+              <Switch
+                checked={Boolean(conversation.muted)}
+                ariaLabel="静音通知"
+                onChange={(next) => applyFlag({ muted: next })}
+              />
+            </div>
+          )}
           <div className="wa-row wa-info-row">
             <span className="wa-info-icon" aria-hidden="true">⏳</span>
             <span className="wa-info-main"><strong>限时消息</strong></span>
@@ -3632,7 +3635,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
           {conversation.isGroup && (
             <div className="wa-group">
-              <div className="wa-group-actions">
+              {!readOnly && (
+                <div className="wa-group-actions">
                 <button type="button" className="wa-action-row" onClick={() => setGroupAddOpen((v) => !v)}>
                   <span className="wa-action-icon" aria-hidden="true">
                     <IconPlus size={18} />
@@ -3679,6 +3683,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   </div>
                 )}
               </div>
+              )}
 
               <div className="wa-section-head wa-members-head">
                 <span>{details?.participants?.length ?? 0} 位成员</span>
@@ -3743,6 +3748,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                         重试
                       </button>
                     </div>
+                  ) : readOnly ? (
+                    <p className="muted wa-member-empty">备份未保存群成员名单，仅包含会话与消息</p>
                   ) : (
                     <p className="muted wa-member-empty">正在读取群成员…</p>
                   ))}
@@ -3760,7 +3767,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             </div>
           )}
 
-          {conversation.isGroup && (
+          {conversation.isGroup && !readOnly && (
             <details className="wa-edit">
               <summary>群组管理</summary>
               <div className="form">
@@ -3849,7 +3856,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                       key={label.id}
                       className={`label-chip ${active ? 'on' : ''}`}
                       style={{ borderColor: label.hexColor || undefined }}
-                      onClick={async () => {
+                      disabled={readOnly}
+                      onClick={readOnly ? undefined : async () => {
                         try {
                           if (active) await del(`/conversations/${conversation.id}/labels/${label.id}`);
                           else await post(`/conversations/${conversation.id}/labels`, { labelId: label.id });
@@ -3867,6 +3875,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             </div>
           )}
 
+          {!readOnly && (
           <details className="wa-edit" id="wa-note-details">
             <summary>编辑联系人资料</summary>
             <div className="form">
@@ -3909,6 +3918,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               </button>
             </div>
           </details>
+          )}
         </div>
       </Sheet>
 
@@ -3938,17 +3948,19 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                     <span className="wa-action-circle">📋</span>
                     <small>复制号码</small>
                   </button>
-                  <button
-                    onClick={() => {
-                      setMemberView(null);
-                      setText((prev) => `${prev}${prev ? ' ' : ''}@${memberView.lid || memberView.waId} `);
-                      taRef.current?.focus();
-                    }}
-                  >
-                    <span className="wa-action-circle">@</span>
-                    <small>提及</small>
-                  </button>
-                  {conversation.isGroup && (
+                  {!readOnly && (
+                    <button
+                      onClick={() => {
+                        setMemberView(null);
+                        setText((prev) => `${prev}${prev ? ' ' : ''}@${memberView.lid || memberView.waId} `);
+                        taRef.current?.focus();
+                      }}
+                    >
+                      <span className="wa-action-circle">@</span>
+                      <small>提及</small>
+                    </button>
+                  )}
+                  {conversation.isGroup && !readOnly && (
                     <>
                       <button onClick={() => { void groupAction(memberView.isAdmin ? 'demote' : 'promote', memberView.waId); setMemberView(null); }}>
                         <span className="wa-action-circle">🛡️</span>
