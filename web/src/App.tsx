@@ -273,7 +273,7 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsInfo>(DEFAULT_SETTINGS);
   const [tab, setTab] = useState<Tab>('chats');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  /** Minutes before an idle/left backup workspace is closed; 0 disables it. */
+  /** Minutes before an opened backup view closes itself; 0 disables it. */
   const [backupAutoClose, setBackupAutoClose] = useState(() => {
     const raw = localStorage.getItem(BACKUP_AUTOCLOSE_KEY);
     const n = Number(raw);
@@ -1249,47 +1249,22 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   }, [accounts]);
 
   // Privacy: a backup snapshot should not stay in front of the next person.
-  // While a backup is selected, leaving the backup page (settings or another
-  // tab) or hiding the window arms a timer; coming back to the backup page
-  // cancels it. When it fires and the backup is still not in view, the
-  // workspace switches back to a normal account (the backup itself is kept).
+  // Opening it arms a timer; when it fires (even while the operator is still
+  // looking at the backup), the workspace switches back to a normal account.
+  // Manual close uses the same fallback (selectAccount clears chat/search).
+  const exitBackup = useCallback(() => {
+    const archived = archivedAccountsRef.current;
+    const fallback = accountsRef.current.find((a) => !archived.some((b) => b.id === a.id));
+    selectAccount(fallback?.id ?? '');
+  }, [selectAccount]);
+
   useEffect(() => {
-    if (!readOnlyWorkspace || !backupAutoClose) return;
-    let timer: number | null = null;
-    let focused = true;
-    const viewing = () => focused && document.visibilityState === 'visible' && !settingsOpen && tab === 'chats';
-    const arm = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-      if (viewing()) return;
-      timer = window.setTimeout(() => {
-        timer = null;
-        if (viewing()) return;
-        const fallback = accountsRef.current.find((a) => !archivedAccountsRef.current.some((b) => b.id === a.id));
-        selectAccount(fallback?.id ?? '');
-      }, backupAutoClose * 60_000);
-    };
-    const onBlur = () => {
-      focused = false;
-      arm();
-    };
-    const onFocus = () => {
-      focused = true;
-      arm();
-    };
-    arm();
-    document.addEventListener('visibilitychange', arm);
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('focus', onFocus);
-    return () => {
-      if (timer !== null) window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', arm);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [readOnlyWorkspace, backupAutoClose, settingsOpen, tab, selectAccount]);
+    if (!readOnlyWorkspace || !backupAutoClose) return undefined;
+    const timer = window.setTimeout(() => {
+      exitBackup();
+    }, backupAutoClose * 60_000);
+    return () => window.clearTimeout(timer);
+  }, [readOnlyWorkspace, activeAccount, backupAutoClose, exitBackup]);
 
   // Desktop browsers need an explicit permission grant; the app used to be
   // silent until the operator found 设置 → 通知. Ask on the first click after
@@ -2534,6 +2509,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               syncing={syncing}
               canSimulate={canSimulate && !readOnlyWorkspace}
               readOnly={readOnlyWorkspace}
+              onExitBackup={exitBackup}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
@@ -2574,6 +2550,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               syncing={syncing}
               canSimulate={canSimulate && !readOnlyWorkspace}
               readOnly={readOnlyWorkspace}
+              onExitBackup={exitBackup}
               timeColor={settings.timeColor}
               onDeleteConversation={deleteLocalConversation}
               onDropFiles={queueFilesForConversation}
@@ -2639,6 +2616,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               onIncomingFilesConsumed={() => setIncomingFiles((cur) => (cur && cur.convId === activeConv.id ? null : cur))}
               registerBack={registerBack}
               readOnly={readOnlyWorkspace}
+              onExitBackup={exitBackup}
             />
           ) : (
             <div className="empty-chat">

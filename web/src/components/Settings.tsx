@@ -899,7 +899,7 @@ function BackupManager({
 
       <div className="settings-card">
         <div className="kv">
-          <span>离开备份后自动关闭</span>
+          <span>打开备份后自动关闭</span>
           <input
             type="number"
             min={0}
@@ -912,8 +912,9 @@ function BackupManager({
           <span className="muted">分钟</span>
         </div>
         <p className="field-hint">
-          打开备份账号后，如果切到别的窗口、浏览器标签或其他设置页，超过这个时间还没回到备份页面，就自动取消选择它，
-          避免备份数据一直显示在前台。备份本身不会被删除，随时可以再点开。填 0 表示不自动关闭。
+          打开备份账号后，超过这个分钟数会自动关闭备份视图并切回普通账号（即使一直停留在备份页面也会关闭），
+          避免备份数据一直显示在前台。备份本身不会被删除，随时可以再点开。填 0 表示不自动关闭；
+          也可以随时点「关闭备份」手动退出。
         </p>
       </div>
 

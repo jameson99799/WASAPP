@@ -46,6 +46,8 @@ interface Props {
   registerBack?: (handler: () => boolean) => () => void;
   /** Backup snapshot: hide send/sync/delete affordances. */
   readOnly?: boolean;
+  /** Leaves the read-only backup workspace and returns to a normal account. */
+  onExitBackup?: () => void;
 }
 
 type Filter = 'all' | 'unread' | 'groups' | 'archived';
@@ -55,6 +57,7 @@ export function ConversationList(props: Props) {
     conversations, accounts, activeAccount, activeId, query, searchResults,
     onAccountChange, onQuery, onSelect, onOpenHit, onOpenSettings, onSimulate, onSyncAll, syncing, canSimulate,
     timeColor, onCreatedConversation, onDeleteConversation, onDropFiles, registerBack, readOnly = false,
+    onExitBackup,
   } = props;
 
   // Re-render every 30s so the country clocks in the list stay current.
@@ -221,6 +224,13 @@ export function ConversationList(props: Props) {
           </button>
         </div>
       </header>
+
+      {readOnly && onExitBackup && (
+        <div className="backup-exit-bar" role="status">
+          <span>正在查看只读备份{accounts.find((a) => a.id === activeAccount)?.name ? `「${accounts.find((a) => a.id === activeAccount)?.name}」` : ''}</span>
+          <button type="button" className="btn-mini backup-exit-btn" onClick={onExitBackup}>关闭备份</button>
+        </div>
+      )}
 
       {accounts.length > 1 && (
         <div className="chips">

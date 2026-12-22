@@ -52,6 +52,8 @@ interface Props {
   registerBack?: (handler: () => boolean) => () => void;
   /** Backup snapshot view: read + media playback only, no sending or mutations. */
   readOnly?: boolean;
+  /** Leaves the read-only backup workspace and returns to a normal account. */
+  onExitBackup?: () => void;
 }
 
 interface SyncJobInfo {
@@ -132,7 +134,7 @@ function clipboardFiles(data: DataTransfer | null): File[] {
   return files;
 }
 
-export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, incomingFiles, onIncomingFilesConsumed, registerBack, readOnly = false }: Props) {
+export function Chat({ conversation, messages, messagesLoading, messagesError, templates, conversations, settings, typing, onBack, onSent, onReplaceMessage, onDiscardMessage, onMessageUpdated, onRefreshMessages, onConversationUpdated, onConversationDeleted, onPinToggle, onToast, onLoadEarlier, onOpenConversation, incomingFiles, onIncomingFilesConsumed, registerBack, readOnly = false, onExitBackup }: Props) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<string | null>(null);
   /**
@@ -2871,7 +2873,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       {readOnly && (
         <div className="backup-chat-banner" role="status">
           <span>备份只读</span>
-          这里显示的是服务器本地保存的备份内容，不能发送或修改消息；图片、视频、语音和文件仍可正常查看与保存。
+          <span className="backup-chat-banner-text">
+            这里显示的是服务器本地保存的备份内容，不能发送或修改消息；图片、视频、语音和文件仍可正常查看与保存。
+          </span>
+          {onExitBackup && (
+            <button type="button" className="btn-mini backup-exit-btn backup-exit-inline" onClick={onExitBackup}>关闭备份</button>
+          )}
         </div>
       )}
 
