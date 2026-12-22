@@ -166,6 +166,10 @@ public class KeepAliveService extends Service {
             public void onResponse(Call call, Response response) {
                 try (Response body = response) {
                     if (generation != wsGeneration || webAlive) return;
+                    if (response.code() == 401) {
+                        stopSelf();
+                        return;
+                    }
                     if (!response.isSuccessful() || response.body() == null) {
                         scheduleReconnect();
                         return;
@@ -216,6 +220,10 @@ public class KeepAliveService extends Service {
         public void onFailure(WebSocket webSocket, Throwable t, Response response) {
             if (webSocket != socket) return;
             socket = null;
+            if (response != null && response.code() == 401) {
+                stopSelf();
+                return;
+            }
             scheduleReconnect();
         }
 
@@ -248,7 +256,13 @@ public class KeepAliveService extends Service {
         Handler h = handler;
         if (h == null) return;
         h.removeCallbacks(pollTask);
-        if (!webAlive && running) h.postDelayed(pollTask, delayMs);
+        if (!webAlive && running) {
+            // Renew the 6h partial wake lock on each poll tick (acquire is a
+            // no-op while it is still held): after >6h in the background the
+            // first lock silently expired and Doze could starve the socket.
+            acquireWakeLock();
+            h.postDelayed(pollTask, delayMs);
+        }
     }
 
     /**
@@ -285,7 +299,9 @@ public class KeepAliveService extends Service {
             @Override
             public void onResponse(Call call, Response response) {
                 int count = 0;
+                boolean unauthorized = false;
                 try {
+                    if (response.code() == 401) unauthorized = true;
                     if (response.isSuccessful() && response.body() != null) {
                         String body = response.body().string();
                         if (!webAlive && running && generation == activityGeneration) {
@@ -320,6 +336,13 @@ public class KeepAliveService extends Service {
                     count = 0;
                 } finally {
                     response.close();
+                }
+                if (unauthorized) {
+                    // Revoked/expired session: retrying every 4s forever only
+                    // burns battery/traffic. Stop until the user logs in again.
+                    running = false;
+                    stopSelf();
+                    return;
                 }
                 schedulePoll(count >= 50 ? 300 : 4000);
             }
@@ -646,6 +669,13 @@ public class KeepAliveService extends Service {
 
     public static void stop(Context context) {
         webAlive = false;
+        // Clear persisted credentials too: otherwise BootReceiver restarts the
+        // service after a reboot and a logged-out phone keeps polling with the
+        // old 30-day token.
+        try {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .remove(KEY_TOKEN).remove(KEY_BASE).remove(KEY_MUTED).apply();
+        } catch (Exception ignored) { }
         context.stopService(new Intent(context, KeepAliveService.class));
     }
 }

@@ -708,14 +708,19 @@ async function statusRecipients(account, sessionId) {
         for (const c of contacts) {
             const number = String(c?.number ?? '').replace(/\D/g, '');
             const contactId = statusRecipientId(c?.id ?? c?.jid ?? c?.waId);
-            // One person, one recipient: with a phone number the LID form is
-            // redundant (and less reliable). A LID-only contact keeps its LID.
-            if (number)
+            const isLid = contactId.endsWith('@lid');
+            // whatsapp-web.js reports a @lid contact's `number` as the LID digits
+            // themselves when no phone is known. A number equal to the LID local part
+            // is not a phone (keep the @lid); a different number is a resolved phone.
+            const lidDigits = isLid ? contactId.replace(/@lid$/i, '').replace(/\D/g, '') : '';
+            const hasPhone = Boolean(number) && (!isLid || number !== lidDigits);
+            if (hasPhone)
                 offer(`${number}@c.us`);
-            if (!number || !contactId.endsWith('@lid'))
+            if (!hasPhone) {
                 offer(contactId);
-            if (!number && String(c?.lid ?? '').includes('@lid'))
-                offer(c.lid);
+                if (isLid && String(c?.lid ?? '').includes('@lid'))
+                    offer(c.lid);
+            }
         }
     }
     catch {
@@ -1196,7 +1201,7 @@ export const openWaProvider = {
         });
         return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
     },
-    async sendAlbum(account, chatId, items) {
+    async sendAlbum(account, chatId, items, clientId) {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
@@ -1208,7 +1213,7 @@ export const openWaProvider = {
         // An album is N uploads and regularly passes 30 s. The spec warns that a
         // client timeout followed by a retry sends the whole album twice, so use a
         // long timeout AND the Idempotency-Key postSend adds.
-        return postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-album`, { chatId, items }, 180_000);
+        return postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/send-album`, { chatId, items }, 180_000, clientId);
     },
     async pinMessage(account, chatId, messageId, durationSeconds) {
         const sessionId = String(account.config.sessionId ?? '');
@@ -1559,15 +1564,11 @@ export const openWaProvider = {
             throw new Error('账号尚未连接');
         await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/edit`, { chatId, messageId, body });
     },
-    async forwardMessage(account, fromChatId, toChatId, messageId) {
+    async forwardMessage(account, fromChatId, toChatId, messageId, clientId) {
         const sessionId = String(account.config.sessionId ?? '');
         if (!sessionId)
             throw new Error('账号尚未连接');
-        const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/forward`, {
-            fromChatId,
-            toChatId,
-            messageId,
-        });
+        const data = await postSend(account, `/sessions/${encodeURIComponent(sessionId)}/messages/forward`, { fromChatId, toChatId, messageId }, 30_000, clientId);
         return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
     },
     async setTyping(account, chatId, state) {

@@ -47,17 +47,13 @@ function sign(payload) {
     return createHmac('sha256', config.tokenSecret).update(payload).digest('base64url');
 }
 /**
- * Legacy stateless admin token: `v2.<randomSessionId>.<expiryMs>.<hmac>`.
- * Random per login (so tokens differ between devices and can't be computed),
- * time-limited (so a leaked token dies in 30 days), and detached from the
- * access key (so changing the key must not sign the operator out of the
- * session they are using to change it).
+ * Legacy stateless admin token helper retained for tests and diagnostics.
+ * New sessions are always session-backed (v3): a rowless token can no longer
+ * fall back to administrator access after a session row is deleted or never
+ * existed (that fallback let anyone holding a guessed TOKEN_SECRET forge admin).
  */
 export function issueToken() {
-    const sessionId = randomBytes(12).toString('base64url');
-    const exp = Date.now() + TOKEN_TTL_MS;
-    const sig = sign(`v2.${sessionId}.${exp}`);
-    return `v2.${sessionId}.${exp}.${sig}`;
+    return issueTokenFor('admin', null, null);
 }
 /**
  * Issue a session-backed token: `v3.<randomSessionId>.<expiryMs>.<hmac>`.
@@ -75,9 +71,10 @@ export function issueTokenFor(role, accountId = null, staffUserId = null) {
     return `v3.${sessionId}.${exp}.${sig}`;
 }
 /**
- * Validates the signature, expiry and session context. Rowless v2 tokens from
- * issueToken() retain legacy admin access; v2 tokens with rows honor their
- * role and revocation state. A v3 token always requires its session row.
+ * Validates the signature, expiry and session context. Both v2 and v3 tokens
+ * require an auth_sessions row: a rowless v2 token used to fall back to
+ * administrator access, so deleting/expiring its row could never revoke it
+ * (and a guessed TOKEN_SECRET could mint admin tokens). Fail closed.
  */
 export function authContext(token) {
     if (!verifyToken(token))
@@ -85,27 +82,48 @@ export function authContext(token) {
     const sessionId = String(token).split('.')[1];
     try {
         const row = getDb().prepare('SELECT role, account_id, revoked, staff_user_id FROM auth_sessions WHERE session_id = ?').get(sessionId);
-        if (row) {
-            // Revoked sessions no longer authorize requests or socket events.
-            if (row.revoked)
+        if (!row)
+            return null;
+        // Revoked sessions no longer authorize requests or socket events.
+        if (row.revoked)
+            return null;
+        if (row.role === 'staff') {
+            // The binding lives in staff_users so an unbound staff member can bind
+            // (or an admin can re-bind) without re-issuing the token.
+            const staff = row.staff_user_id
+                ? getDb().prepare('SELECT id, account_id FROM staff_users WHERE id = ?').get(row.staff_user_id)
+                : undefined;
+            if (!staff)
                 return null;
-            if (row.role === 'staff') {
-                // The binding lives in staff_users so an unbound staff member can bind
-                // (or an admin can re-bind) without re-issuing the token.
-                const staff = row.staff_user_id
-                    ? getDb().prepare('SELECT id, account_id FROM staff_users WHERE id = ?').get(row.staff_user_id)
-                    : undefined;
-                if (!staff)
-                    return null;
-                return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
-            }
-            return row.role === 'admin' ? { role: 'admin', accountId: row.account_id ?? null, staffUserId: null } : null;
+            return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
         }
+        return row.role === 'admin' ? { role: 'admin', accountId: row.account_id ?? null, staffUserId: null } : null;
     }
     catch {
         return null;
     }
-    return String(token).startsWith('v2.') ? { role: 'admin', accountId: null, staffUserId: null } : null;
+}
+/** Revokes the auth_sessions row behind one token (logout). */
+export function revokeSessionToken(token) {
+    if (!verifyToken(token))
+        return;
+    const sessionId = String(token).split('.')[1];
+    try {
+        getDb().prepare('UPDATE auth_sessions SET revoked = 1 WHERE session_id = ?').run(sessionId);
+    }
+    catch {
+        /* best effort */
+    }
+}
+/** Revokes every admin-role session (logout on all devices). */
+export function revokeAllAdminSessions() {
+    try {
+        const res = getDb().prepare("UPDATE auth_sessions SET revoked = 1 WHERE role = 'admin'").run();
+        return Number(res.changes ?? 0);
+    }
+    catch {
+        return 0;
+    }
 }
 /**
  * Short-lived ticket for URL-based reads (avatars, media downloads).
@@ -134,7 +152,9 @@ export function issueMediaTicket(token) {
         }
     }
     const exp = Date.now() + MEDIA_TICKET_TTL_MS;
-    const payload = `mt1.${exp}.${sessionId}.${legacy}`;
+    // `legacy` stays in the wire format for compatibility; rowless v2 tickets
+    // are rejected outright now (see mediaTicketContext).
+    const payload = `mt1.${exp}.${sessionId}.0`;
     return { ticket: `${payload}.${sign(payload)}`, expiresAt: exp };
 }
 export function mediaTicketContext(ticket) {
@@ -149,27 +169,27 @@ export function mediaTicketContext(ticket) {
         return null;
     if (!safeEqual(sig, sign(`mt1.${expRaw}.${sessionId}.${legacy}`)))
         return null;
+    if (legacy !== '0')
+        return null;
     try {
         const row = getDb().prepare('SELECT role, account_id, revoked, staff_user_id FROM auth_sessions WHERE session_id = ?').get(sessionId);
-        if (row) {
-            if (row.revoked)
+        if (!row)
+            return null;
+        if (row.revoked)
+            return null;
+        if (row.role === 'staff') {
+            const staff = row.staff_user_id
+                ? getDb().prepare('SELECT id, account_id FROM staff_users WHERE id = ?').get(row.staff_user_id)
+                : undefined;
+            if (!staff)
                 return null;
-            if (row.role === 'staff') {
-                const staff = row.staff_user_id
-                    ? getDb().prepare('SELECT id, account_id FROM staff_users WHERE id = ?').get(row.staff_user_id)
-                    : undefined;
-                if (!staff)
-                    return null;
-                return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
-            }
-            return row.role === 'admin' ? { role: 'admin', accountId: row.account_id ?? null, staffUserId: null } : null;
+            return { role: 'staff', accountId: staff.account_id || null, staffUserId: staff.id };
         }
+        return row.role === 'admin' ? { role: 'admin', accountId: row.account_id ?? null, staffUserId: null } : null;
     }
     catch {
         return null;
     }
-    // Rowless legacy v2 sessions keep their media access until the ticket expires.
-    return legacy === '1' ? { role: 'admin', accountId: null, staffUserId: null } : null;
 }
 export function tokenFromRequest(headers) {
     const header = Array.isArray(headers.authorization) ? headers.authorization[0] : headers.authorization;

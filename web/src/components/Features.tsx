@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { del, get, getApiBase, post, put } from '../api';
+import { del, get, getApiBase, getToken, post, put } from '../api';
 import { mediaTicketQuery } from '../mediaTicket';
 import type { Account, Conversation } from '../types';
 import { formatPhone } from '../contact';
@@ -522,8 +522,11 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
 
   async function subscribeChannel() {
     if (!inviteCode.trim() || !accountId) return;
+    // Accept a full https://whatsapp.com/channel/<code> link as well as a bare code.
+    const code = inviteCode.trim().replace(/^.*whatsapp\.com\/channel\//i, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+    if (!code) return;
     try {
-      await post('/channels/subscribe', { accountId, inviteCode });
+      await post('/channels/subscribe', { accountId, inviteCode: code });
       setInviteCode('');
       onToast('ok', '已关注频道');
       await load({ force: true });
@@ -829,14 +832,33 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
       return;
     }
     try {
-      const base64 = await readBase64(file);
-      await persistBulkContent(bulkMediaTargetRef.current, {
-        mediaBase64: base64,
-        mediaMime: file.type,
-        mediaName: file.name,
+      const target = bulkMediaTargetRef.current;
+      const current = bulkContents.find((c) => c.id === target.id) ?? target;
+      const form = new FormData();
+      form.append('accountId', accountId);
+      if (target.id) form.append('id', target.id);
+      form.append('body', current.body ?? '');
+      form.append('enabled', current.enabled === false ? 'false' : 'true');
+      form.append('file', file, file.name || 'media');
+      setBulkBusy(true);
+      const res = await fetch(`${getApiBase()}/api/bulk/contents/media`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${getToken()}` },
+        body: form,
+        signal: AbortSignal.timeout(120_000),
       });
+      let payload: any = null;
+      try {
+        payload = await res.json();
+      } catch {
+        /* empty body */
+      }
+      if (!res.ok) throw new Error(String(payload?.error ?? '媒体上传失败'));
+      await refreshBulkConfig();
     } catch (e: any) {
       onToast('err', e.message);
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -1375,10 +1397,10 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
             {loading && <p className="muted" role="status">正在读取动态…</p>}
             {myStatuses.length > 0 && (
               <button className="status-row" onClick={() => setStory({ key: 'me', items: myStatuses, index: 0 })}>
-                <Avatar name="我" size={46} src={myStatuses[myStatuses.length - 1]?.contactAvatar} />
+                <Avatar name="我" size={46} src={myStatuses[0]?.contactAvatar} />
                 <span className="status-row-main">
                   <strong>我的动态</strong>
-                  <span className="muted small">{statusTime(myStatuses[myStatuses.length - 1]?.timestamp)}</span>
+                  <span className="muted small">{statusTime(myStatuses[0]?.timestamp)}</span>
                 </span>
                 <span className="badge-soft">{myStatuses.length}</span>
               </button>
@@ -2385,10 +2407,22 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
                 onError={() => setStoryMediaError(true)}
               />
             )}
-            {storyItem.kind === 'voice' && <audio src={statusMediaUrl(storyItem)} autoPlay controls />}
+            {storyItem.kind === 'voice' && (
+              <audio
+                src={statusMediaUrl(storyItem)}
+                autoPlay
+                controls
+                onEnded={() =>
+                  setStory((prev) =>
+                    prev ? (prev.index + 1 < prev.items.length ? { ...prev, index: prev.index + 1 } : null) : null,
+                  )
+                }
+                onError={() => setStoryMediaError(true)}
+              />
+            )}
             {storyItem.kind === 'text' && <div className="story-text">{storyItem.text || '（无内容）'}</div>}
             {storyMediaError && storyItem.kind !== 'text' && (
-              <div className="story-text">{storyItem.caption || '该动态的媒体暂时无法加载'}</div>
+              <div className="story-text">{storyItem.caption || storyItem.text || '该动态的媒体暂时无法加载'}</div>
             )}
             <button className="story-zone left" onClick={() => setStory((prev) => (prev && prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev))} aria-label="上一条" />
             <button
@@ -2399,8 +2433,8 @@ function AccountFeatures({ accounts, conversations, activeAccount, onAccountChan
               aria-label="下一条"
             />
           </div>
-          {storyItem.caption && storyItem.kind !== 'text' && (
-            <div className="story-caption">{storyItem.caption}</div>
+          {(storyItem.caption || storyItem.text) && storyItem.kind !== 'text' && (
+            <div className="story-caption">{storyItem.caption || storyItem.text}</div>
           )}
         </div>,
         document.body,

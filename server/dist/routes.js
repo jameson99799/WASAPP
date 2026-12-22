@@ -1,14 +1,15 @@
+import { Readable } from 'node:stream';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getDb, uid } from './db.js';
-import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions } from './auth.js';
+import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions, revokeSessionToken, revokeAllAdminSessions } from './auth.js';
 import { accountDiagnostics, updateAccountSessionConfig, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, listAuditLog, recordAudit, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, upsertMessageReceipt, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
 import { providerFor } from './providers/index.js';
-import { listConfigs, listModels, streamTranslateText, testConfig, translateText } from './translation.js';
+import { assertAiEndpointUrl, listConfigs, listModels, streamTranslateText, testConfig, translateText } from './translation.js';
 import { config } from './config.js';
 const ERROR_STATUS = {
     NO_AI_CONFIG: 409,
@@ -260,13 +261,14 @@ export async function registerRoutes(app) {
             account_id = String(body.accountId ?? '').trim();
             if (account_id && !accountRow(account_id))
                 return reply.code(400).send({ error: '请选择要绑定的 WhatsApp 账号' });
-            if (account_id !== row.account_id) {
-                // A changed binding must not leave the old device scoped to the
-                // previous account; revoke its sessions so they log in again.
-                revokeStaffSessions(row.account_id, row.id);
-            }
         }
+        const loginKeyChanged = login_key !== row.login_key;
         getDb().prepare('UPDATE staff_users SET label = ?, login_key = ?, account_id = ? WHERE id = ?').run(label, login_key, account_id, row.id);
+        // Rotating a staff login key (or moving its binding) must revoke existing
+        // employee devices; otherwise a leaked key's sessions stay valid for 30 days.
+        if (loginKeyChanged || account_id !== row.account_id) {
+            revokeStaffSessions(account_id || row.account_id, row.id);
+        }
         recordAudit('staff.update', {
             actor: '管理员', role: 'admin', target: row.id,
             detail: { label, accountId: account_id, loginKeyChanged: login_key !== row.login_key },
@@ -309,6 +311,22 @@ export async function registerRoutes(app) {
         };
     });
     app.get('/api/me', async () => ({ ok: true }));
+    // Logout revokes the auth_sessions row so a copied/persisted token cannot
+    // keep reading mail (or reviving KeepAlive after logout) for 30 days.
+    app.post('/api/auth/logout', async (req) => {
+        const who = authOf(req);
+        revokeSessionToken(tokenFromRequest(req.headers));
+        recordAudit('logout', { actor: String(who.staffUserId ?? '管理员'), role: who.role });
+        return { ok: true };
+    });
+    // Admin: sign out every administrator device (e.g. a lost laptop).
+    app.post('/api/auth/logout-all', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        const revoked = revokeAllAdminSessions();
+        recordAudit('logout.all', { actor: '管理员', role: 'admin', detail: { revoked } });
+        return { ok: true, revoked };
+    });
     // Administrative audit trail (newest first). Staff never see it.
     app.get('/api/audit', async (req, reply) => {
         if (isStaff(req))
@@ -320,11 +338,15 @@ export async function registerRoutes(app) {
         const own = staffAccountId(req);
         if (own === null)
             return { accounts: 0, conversations: 0, unread: 0 };
-        const scope = own ? 'WHERE account_id = ?' : '';
-        const params = own ? [own] : [];
-        const accounts = db.prepare(`SELECT COUNT(*) AS n FROM accounts ${own ? 'WHERE id = ?' : ''}`).get(...params).n;
-        const conversations = db.prepare(`SELECT COUNT(*) AS n FROM conversations ${scope}`).get(...params).n;
-        const unread = db.prepare(`SELECT COALESCE(SUM(unread),0) AS n FROM conversations ${scope}`).get(...params).n;
+        const accounts = own
+            ? db.prepare('SELECT COUNT(*) AS n FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 0').get(own).n
+            : db.prepare('SELECT COUNT(*) AS n FROM accounts WHERE COALESCE(archived, 0) = 0').get().n;
+        const convWhere = own ? 'WHERE c.account_id = ?' : '';
+        const convParams = own ? [own] : [];
+        const conversations = db.prepare(`SELECT COUNT(*) AS n FROM conversations c JOIN accounts a ON a.id = c.account_id
+         WHERE COALESCE(a.archived, 0) = 0 ${own ? 'AND c.account_id = ?' : ''}`).get(...convParams).n;
+        const unread = db.prepare(`SELECT COALESCE(SUM(c.unread), 0) AS n FROM conversations c JOIN accounts a ON a.id = c.account_id
+         WHERE COALESCE(a.archived, 0) = 0 ${own ? 'AND c.account_id = ?' : ''}`).get(...convParams).n;
         return { accounts, conversations, unread };
     });
     // ---------- accounts ----------
@@ -599,7 +621,7 @@ export async function registerRoutes(app) {
         const row = getDb().prepare('SELECT id FROM accounts WHERE id = ? AND COALESCE(archived, 0) = 1').get(id);
         if (!row)
             return reply.code(404).send({ error: '归档账号不存在' });
-        return listConversations(id);
+        return listConversations(id, { includeArchived: true });
     });
     app.delete('/api/archive/:id', async (req, reply) => {
         if (isStaff(req))
@@ -881,7 +903,11 @@ export async function registerRoutes(app) {
     });
     app.get('/api/sync-all/status', async (req) => {
         const own = staffAccountId(req);
-        const job = getGlobalSyncJob();
+        const requested = String(req.query.accountId ?? '').trim();
+        if (own !== undefined && own && requested && requested !== own) {
+            return { running: false, total: 0, completed: 0, messages: 0 };
+        }
+        const job = getGlobalSyncJob(own || requested || undefined);
         return (own === undefined || (own && job?.accountId === own) ? job : null) ?? { running: false, total: 0, completed: 0, messages: 0 };
     });
     app.post('/api/sync-all/reset', async (req, reply) => {
@@ -1346,7 +1372,7 @@ export async function registerRoutes(app) {
             const body = (req.body ?? {});
             if (!body.conversationId)
                 return reply.code(400).send({ error: '缺少目标会话' });
-            return await forwardMessageById(req.params.id, String(body.conversationId));
+            return await forwardMessageById(req.params.id, String(body.conversationId), body.clientId ? String(body.clientId) : undefined);
         }
         catch (e) {
             return fail(reply, e);
@@ -1376,14 +1402,22 @@ export async function registerRoutes(app) {
         if (!body.text?.trim() || !body.target) {
             return reply.code(400).send({ error: '缺少原文或目标语言' });
         }
+        const extraCorsOrigins = String(process.env.CORS_ORIGINS ?? '').split(',').map((v) => v.trim()).filter(Boolean);
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+        const originAllowed = !origin ||
+            extraCorsOrigins.includes(origin) ||
+            /^(capacitor|ionic):\/\/localhost$/i.test(origin) ||
+            /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+        if (!originAllowed)
+            return reply.code(403).send({ error: 'origin not allowed' });
         reply.hijack();
-        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '*';
         reply.raw.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
+            'X-Content-Type-Options': 'nosniff',
             Connection: 'keep-alive',
             'X-Accel-Buffering': 'no',
-            'Access-Control-Allow-Origin': origin,
+            ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
             'Access-Control-Allow-Headers': 'content-type, authorization',
             'Access-Control-Allow-Methods': 'POST, OPTIONS',
             Vary: 'Origin',
@@ -1426,6 +1460,14 @@ export async function registerRoutes(app) {
         const body = (req.body ?? {});
         if (!body.name)
             return reply.code(400).send({ error: '缺少配置名称' });
+        if (body.url) {
+            try {
+                assertAiEndpointUrl(String(body.url));
+            }
+            catch (e) {
+                return reply.code(400).send({ error: e?.message ?? '接口地址不合法' });
+            }
+        }
         const id = uid('ai');
         const db = getDb();
         if (body.isDefault)
@@ -1441,6 +1483,14 @@ export async function registerRoutes(app) {
         if (!row)
             return reply.code(404).send({ error: '配置不存在' });
         const body = (req.body ?? {});
+        if (body.url !== undefined) {
+            try {
+                assertAiEndpointUrl(String(body.url));
+            }
+            catch (e) {
+                return reply.code(400).send({ error: e?.message ?? '接口地址不合法' });
+            }
+        }
         const db = getDb();
         if (body.isDefault)
             db.prepare('UPDATE ai_configs SET is_default = 0').run();
@@ -1606,6 +1656,10 @@ export async function registerRoutes(app) {
      * 去重：分类+内容 相同的跳过（库内已有或本批重复）。
      */
     app.post('/api/templates/import', async (req, reply) => {
+        const importer = authOf(req);
+        if (importer.role === 'staff' && !staffTemplatesSyncOn()) {
+            return reply.code(403).send({ error: '管理员未开启员工话术同步，请联系管理员' });
+        }
         const payload = (req.body ?? {});
         const items = [];
         const push = (title, category, body, bodyZh, lang, sort, source) => {
@@ -1740,6 +1794,9 @@ export async function registerRoutes(app) {
     });
     app.post('/api/templates/groups', async (req, reply) => {
         const auth = authOf(req);
+        if (auth.role === 'staff' && !staffTemplatesSyncOn()) {
+            return reply.code(403).send({ error: '管理员未开启员工话术同步，请联系管理员' });
+        }
         const name = String(req.body?.name ?? '').trim().slice(0, 24);
         if (!name)
             return reply.code(400).send({ error: '分组名称不能为空' });
@@ -1860,7 +1917,7 @@ export async function registerRoutes(app) {
         catch {
             return reply.code(400).send({ error: 'bad url' });
         }
-        if (!/^https?:$/i.test(target.protocol))
+        if (!/^https:$/i.test(target.protocol))
             return reply.code(400).send({ error: 'bad protocol' });
         const host = target.hostname.toLowerCase();
         const allowed = /(^|\.)whatsapp\.net$/i.test(host) ||
@@ -1884,7 +1941,10 @@ export async function registerRoutes(app) {
         if (existsSync(bin) && existsSync(meta)) {
             try {
                 const info = JSON.parse(readFileSync(meta, 'utf8'));
-                return reply.type(info.contentType || 'image/jpeg').header('Cache-Control', 'public, max-age=604800').send(readFileSync(bin));
+                const contentType = String(info.contentType || '');
+                if (/^image\/(jpeg|png|webp|gif);?/i.test(contentType) && !/svg/i.test(contentType)) {
+                    return reply.type(contentType).header('Cache-Control', 'private, max-age=604800').send(readFileSync(bin));
+                }
             }
             catch {
                 /* refetch */
@@ -1902,7 +1962,7 @@ export async function registerRoutes(app) {
                     /(^|\.)fbcdn\.net$/i.test(hopHost) ||
                     hopHost === 'graph.facebook.com' ||
                     hopHost === 'lookaside.fbsbx.com';
-                if (!/^https?:$/i.test(current.protocol) || !hopAllowed) {
+                if (!/^https:$/i.test(current.protocol) || !hopAllowed) {
                     throw Object.assign(new Error('host not allowed'), { forbidden: true });
                 }
                 res = await fetch(current, {
@@ -1926,10 +1986,39 @@ export async function registerRoutes(app) {
             }
             if (!res || !res.ok || (res.status >= 300 && res.status < 400))
                 throw new Error('avatar unavailable');
-            const bytes = Buffer.from(await res.arrayBuffer());
-            if (bytes.length > 6 * 1024 * 1024)
+            const contentType = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+            if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'].includes(contentType)) {
+                throw new Error('avatar not an image');
+            }
+            const declared = Number(res.headers.get('content-length') || 0);
+            if (declared > 6 * 1024 * 1024)
                 throw new Error('avatar too large');
-            const contentType = res.headers.get('content-type') || 'image/jpeg';
+            const reader = res.body?.getReader();
+            const chunks = [];
+            let totalBytes = 0;
+            if (reader) {
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done)
+                        break;
+                    totalBytes += value.byteLength;
+                    if (totalBytes > 6 * 1024 * 1024) {
+                        void reader.cancel().catch(() => { });
+                        throw new Error('avatar too large');
+                    }
+                    chunks.push(value);
+                }
+            }
+            const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+            if (bytes.length === 0)
+                throw new Error('avatar empty');
+            // Magic-byte check: never cache HTML/SVG (or an error page) as an image.
+            const isImage = (bytes[0] === 0xff && bytes[1] === 0xd8) ||
+                (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) ||
+                bytes.subarray(0, 4).toString('ascii') === 'GIF8' ||
+                (bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP');
+            if (!isImage)
+                throw new Error('avatar not an image');
             try {
                 writeFileSync(bin, bytes);
                 writeFileSync(meta, JSON.stringify({ contentType, at: Date.now() }));
@@ -1949,7 +2038,7 @@ export async function registerRoutes(app) {
                 avatarInFlight.set(key, pending);
             }
             const { bytes, contentType } = await pending;
-            return reply.type(contentType).header('Cache-Control', 'public, max-age=604800').send(bytes);
+            return reply.type(contentType).header('Cache-Control', 'private, max-age=604800').send(bytes);
         }
         catch (e) {
             return reply.code(e?.forbidden ? 403 : 404).send({ error: 'avatar unavailable' });
@@ -1957,10 +2046,19 @@ export async function registerRoutes(app) {
     });
     // ---------- settings ----------
     const defaultDraftLangs = ['contact', 'en', 'zh', 'pt', 'es', 'ar'];
-    function settingsPayload(staffScope = null) {
+    const maskSecret = (value) => (value ? `••••${value.slice(-4)}` : '');
+    function settingsPayload(staffUserId = null) {
+        const pref = (key, fallback) => {
+            if (staffUserId) {
+                const row = getDb().prepare('SELECT value FROM staff_settings WHERE staff_user_id = ? AND key = ?').get(staffUserId, key);
+                if (row?.value !== undefined)
+                    return row.value;
+            }
+            return getSetting(key, fallback);
+        };
         let draftLangs = defaultDraftLangs;
         try {
-            const raw = getSetting('draft_langs', '');
+            const raw = pref('draft_langs', '');
             if (raw) {
                 const parsed = JSON.parse(raw);
                 if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string'))
@@ -1970,34 +2068,52 @@ export async function registerRoutes(app) {
         catch {
             /* keep defaults */
         }
+        const rawAccessKey = currentAccessKey();
+        const rawGatewayKey = getSetting('gateway_api_key', '');
         const payload = {
             defaultLang: getSetting('default_lang', 'zh'),
-            autoTranslateInbound: getSetting('auto_translate_inbound', '1') === '1',
+            autoTranslateInbound: pref('auto_translate_inbound', '1') === '1',
             asrConfigId: getSetting('asr_config_id', ''),
             asrModel: getSetting('asr_model', 'whisper-1'),
-            autoLoadImages: getSetting('auto_load_images', '1') === '1',
-            autoLoadVideos: getSetting('auto_load_videos', '0') === '1',
-            autoLoadAudio: getSetting('auto_load_audio', '1') === '1',
+            autoLoadImages: pref('auto_load_images', '1') === '1',
+            autoLoadVideos: pref('auto_load_videos', '0') === '1',
+            autoLoadAudio: pref('auto_load_audio', '1') === '1',
             draftLangs,
-            timeColor: getSetting('time_color', '#667781'),
-            chatSyncLimit: Number(getSetting('chat_sync_limit', '500')) || 500,
-            translateHotkey: getSetting('translate_hotkey', 'F4'),
-            hotkeyRepeatSeconds: Number(getSetting('hotkey_repeat_seconds', '5')) || 5,
-            accessKey: currentAccessKey(),
+            timeColor: pref('time_color', '#667781'),
+            chatSyncLimit: Number(pref('chat_sync_limit', '500')) || 500,
+            translateHotkey: pref('translate_hotkey', 'F4'),
+            hotkeyRepeatSeconds: Number(pref('hotkey_repeat_seconds', '5')) || 5,
+            // Secrets are never shipped in the general settings payload; the admin
+            // UI fetches them explicitly via /api/settings/secrets (audited).
+            accessKey: '',
+            hasAccessKey: Boolean(rawAccessKey),
+            accessKeyHint: maskSecret(rawAccessKey),
             serverAddress: getSetting('server_address', config.publicBaseUrl || ''),
             publicBaseUrl: config.publicBaseUrl,
             gatewayBaseUrl: getSetting('gateway_base_url', ''),
-            gatewayApiKey: getSetting('gateway_api_key', ''),
+            gatewayApiKey: '',
+            hasGatewayApiKey: Boolean(rawGatewayKey),
+            gatewayApiKeyHint: maskSecret(rawGatewayKey),
             staffTemplatesSync: getSetting('staff_templates_sync', '1') === '1',
         };
-        if (staffScope) {
+        if (staffUserId !== null) {
             // Staff clients never see the admin's access key or server wiring.
-            const { accessKey: _a, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, gatewayBaseUrl: _f, gatewayApiKey: _g, staffTemplatesSync: _h, ...rest } = payload;
+            const { accessKey: _a, hasAccessKey: _hk, accessKeyHint: _akHint, serverAddress: _b, publicBaseUrl: _c, asrConfigId: _d, asrModel: _e, gatewayBaseUrl: _f, gatewayApiKey: _g, hasGatewayApiKey: _hg, gatewayApiKeyHint: _gkHint, staffTemplatesSync: _h, ...rest } = payload;
             return rest;
         }
         return payload;
     }
-    app.get('/api/settings', async (req) => settingsPayload(isStaff(req) ? 'staff' : null));
+    app.get('/api/settings', async (req) => settingsPayload(isStaff(req) ? (authOf(req).staffUserId ?? '') : null));
+    // Explicit reveal/copy action for the admin's credentials; every reveal is audited.
+    app.get('/api/settings/secrets', async (req, reply) => {
+        if (isStaff(req))
+            return denyStaff(reply);
+        recordAudit('settings.reveal-secrets', { actor: '管理员', role: 'admin' });
+        return {
+            accessKey: currentAccessKey(),
+            gatewayApiKey: getSetting('gateway_api_key', ''),
+        };
+    });
     const STAFF_SETTING_FIELDS = new Set([
         'autoTranslateInbound', 'autoLoadImages', 'autoLoadVideos', 'autoLoadAudio',
         'draftLangs', 'timeColor', 'chatSyncLimit', 'translateHotkey', 'hotkeyRepeatSeconds',
@@ -2014,11 +2130,21 @@ export async function registerRoutes(app) {
         }
         const body = (req.body ?? {});
         const db = getDb();
+        const staffId = staffScope ? (authOf(req).staffUserId ?? '') : '';
+        const setPref = (key, value) => {
+            if (staffId) {
+                db.prepare(`INSERT INTO staff_settings (staff_user_id, key, value, updated_at) VALUES (?,?,?,?)
+           ON CONFLICT(staff_user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(staffId, key, value, Date.now());
+            }
+            else {
+                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(key, value);
+            }
+        };
         if (typeof body.defaultLang === 'string' && body.defaultLang) {
             db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('default_lang', body.defaultLang);
         }
         if (typeof body.autoTranslateInbound === 'boolean') {
-            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('auto_translate_inbound', body.autoTranslateInbound ? '1' : '0');
+            setPref('auto_translate_inbound', body.autoTranslateInbound ? '1' : '0');
         }
         if (typeof body.asrConfigId === 'string') {
             db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('asr_config_id', body.asrConfigId);
@@ -2032,29 +2158,29 @@ export async function registerRoutes(app) {
             ['autoLoadAudio', 'auto_load_audio'],
         ]) {
             if (typeof body[field] === 'boolean') {
-                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run(key, body[field] ? '1' : '0');
+                setPref(key, body[field] ? '1' : '0');
             }
         }
         if (Array.isArray(body.draftLangs)) {
             const codes = body.draftLangs.filter((v) => typeof v === 'string' && v.length > 0);
-            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('draft_langs', JSON.stringify(codes));
+            setPref('draft_langs', JSON.stringify(codes));
         }
         if (typeof body.timeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.timeColor)) {
-            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('time_color', body.timeColor);
+            setPref('time_color', body.timeColor);
         }
         if (typeof body.chatSyncLimit === 'number' && Number.isFinite(body.chatSyncLimit)) {
             const limit = Math.max(1, Math.min(1000, Math.trunc(body.chatSyncLimit)));
-            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('chat_sync_limit', String(limit));
+            setPref('chat_sync_limit', String(limit));
         }
         if (typeof body.translateHotkey === 'string') {
             const key = body.translateHotkey.trim().toUpperCase();
             if (/^F([1-9]|1[0-2])$/.test(key) || key === '') {
-                db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('translate_hotkey', key || 'F4');
+                setPref('translate_hotkey', key || 'F4');
             }
         }
         if (typeof body.hotkeyRepeatSeconds === 'number' && Number.isFinite(body.hotkeyRepeatSeconds)) {
             const seconds = Math.max(1, Math.min(60, Math.trunc(body.hotkeyRepeatSeconds)));
-            db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)').run('hotkey_repeat_seconds', String(seconds));
+            setPref('hotkey_repeat_seconds', String(seconds));
         }
         if (typeof body.accessKey === 'string') {
             const key = body.accessKey.trim();
@@ -2100,15 +2226,17 @@ export async function registerRoutes(app) {
             role: staffScope ? 'staff' : 'admin',
             detail: { fields: Object.keys(body) },
         });
-        return settingsPayload(staffScope ? 'staff' : null);
+        return settingsPayload(staffScope ? (authOf(req).staffUserId ?? '') : null);
     });
     app.get('/api/accounts/:id/webhook-url', async (req, reply) => {
         if (isStaff(req))
             return denyStaff(reply);
         const { id } = req.params;
         const base = publicWebhookBase() || 'https://<你的域名>';
-        const secret = webhookSecret() ? `?secret=${encodeURIComponent(webhookSecret())}` : '';
-        return { url: `${base}/api/webhooks/openwa/${id}${secret}` };
+        // The secret now travels in the webhook body (OpenWA signs deliveries with
+        // X-OpenWA-Signature); never put it back into the URL where proxy/gateway
+        // logs and low-privilege diagnostic screens can see it.
+        return { url: `${base}/api/webhooks/openwa/${id}` };
     });
     // OpenWA 网关管理密钥（登录用户可见）：同机部署时直接读取网关的 data/.api-key，
     // 新增账号免 SSH。密钥长期不变；网关在别的机器上时返回带 SSH 命令的中文报错。
@@ -2140,7 +2268,7 @@ export async function registerRoutes(app) {
         const b = Buffer.from(expected);
         return a.length === b.length && timingSafeEqual(a, b);
     }
-    app.post('/api/webhooks/:provider/:accountId', async (req, reply) => {
+    app.post('/api/webhooks/:provider/:accountId', { bodyLimit: 4 * 1024 * 1024 }, async (req, reply) => {
         const { provider: providerName, accountId } = req.params;
         const account = accountRow(accountId);
         if (!account)
@@ -2349,6 +2477,12 @@ export async function registerRoutes(app) {
                 db.prepare('SELECT c.id FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.account_id = ? AND (ct.wa_id = ? OR ct.lid = ?)').get(accountId, bare, bare);
             if (!conv)
                 return { ok: true, ignored: true };
+            const changedAt = Number(data.changedAt ?? 0) || 0;
+            const existing = db.prepare('SELECT chat_updated_at FROM conversations WHERE id = ?').get(conv.id);
+            // Deliveries are at-least-once and unordered: an older snapshot must not
+            // overwrite a newer mute/archive state.
+            if (changedAt && Number(existing?.chat_updated_at ?? 0) > changedAt)
+                return { ok: true, ignored: true };
             // Gateways spell these differently (Baileys style muteEndTime, or plain
             // booleans). Accept all of them instead of silently ignoring the event.
             let muted;
@@ -2360,6 +2494,12 @@ export async function registerRoutes(app) {
                 // 0 / null mean "not muted"; a timestamp in the future means muted.
                 muted = Number(data.muteEndTime) > Date.now();
             }
+            let muteExpiration = 0;
+            const rawExpiration = Number(data.muteExpiration ?? data.muteEndTime ?? 0);
+            if (Number.isFinite(rawExpiration) && rawExpiration > 0)
+                muteExpiration = rawExpiration;
+            if (muted === true && muteExpiration > 0 && muteExpiration <= Date.now())
+                muted = false;
             let archived;
             if (typeof data.archived === 'boolean')
                 archived = data.archived;
@@ -2370,8 +2510,8 @@ export async function registerRoutes(app) {
             const sets = [];
             const params = [];
             if (muted !== undefined) {
-                sets.push('muted = ?');
-                params.push(muted ? 1 : 0);
+                sets.push('muted = ?', 'mute_expiration = ?');
+                params.push(muted ? 1 : 0, muted ? muteExpiration : 0);
             }
             if (archived !== undefined) {
                 sets.push('archived = ?');
@@ -2379,6 +2519,8 @@ export async function registerRoutes(app) {
             }
             if (sets.length === 0)
                 return { ok: true, ignored: true };
+            sets.push('chat_updated_at = MAX(chat_updated_at, ?)');
+            params.push(changedAt || Date.now());
             db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params, conv.id);
             broadcast({ type: 'conversation.updated', conversation: conversationDto(conv.id) });
             return { ok: true };
@@ -2611,13 +2753,16 @@ export async function registerRoutes(app) {
             return fail(reply, e);
         }
     });
-    app.post('/api/conversations/:id/album', { bodyLimit: 160 * 1024 * 1024 }, async (req, reply) => {
+    app.post('/api/conversations/:id/album', { bodyLimit: 60 * 1024 * 1024 }, async (req, reply) => {
         const dto = conversationDto(req.params.id);
         if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, staffAccountId(req)))
             return reply;
         try {
             let items = [];
             let caption = '';
+            let clientId = '';
+            const MAX_TOTAL = 40 * 1024 * 1024;
+            let totalBytes = 0;
             if (req.isMultipart()) {
                 for await (const part of req.parts()) {
                     if (part.type === 'file') {
@@ -2625,6 +2770,12 @@ export async function registerRoutes(app) {
                         if (buffer.length > 25 * 1024 * 1024) {
                             return reply.code(413).send({ error: `单张图片超过 25MB：${part.filename}` });
                         }
+                        if (!/^image\/(jpeg|png|webp|gif)$/i.test(part.mimetype || '')) {
+                            return reply.code(415).send({ error: `相册只支持 JPG/PNG/WebP/GIF：${part.filename}` });
+                        }
+                        totalBytes += buffer.length;
+                        if (totalBytes > MAX_TOTAL)
+                            return reply.code(413).send({ error: '相册总大小不能超过 40MB' });
                         items.push({
                             base64: buffer.toString('base64'),
                             mimetype: part.mimetype || 'image/jpeg',
@@ -2633,16 +2784,23 @@ export async function registerRoutes(app) {
                     else if (part.fieldname === 'caption') {
                         caption = String(part.value ?? '').trim();
                     }
+                    else if (part.fieldname === 'clientId') {
+                        clientId = String(part.value ?? '').trim();
+                    }
                 }
             }
             else {
                 const b = (req.body ?? {});
                 items = Array.isArray(b.items) ? b.items : [];
                 caption = String(b.caption ?? '').trim();
+                clientId = String(b.clientId ?? '').trim();
+                totalBytes = items.reduce((sum, item) => sum + Math.ceil(String(item?.base64 ?? '').length * 0.75), 0);
+                if (totalBytes > MAX_TOTAL)
+                    return reply.code(413).send({ error: '相册总大小不能超过 40MB' });
             }
             if (caption && items.length > 0 && !items[0].caption)
                 items[0].caption = caption;
-            return await sendAlbum(req.params.id, items);
+            return await sendAlbum(req.params.id, items, clientId || undefined);
         }
         catch (e) {
             return fail(reply, e);
@@ -3040,6 +3198,53 @@ export async function registerRoutes(app) {
                 mediaMime: body.mediaMime ? String(body.mediaMime) : undefined,
                 mediaName: body.mediaName ? String(body.mediaName) : undefined,
                 removeMedia: Boolean(body.removeMedia),
+            });
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    app.post('/api/bulk/contents/media', async (req, reply) => {
+        try {
+            if (!req.isMultipart())
+                return reply.code(400).send({ error: '请使用表单上传媒体' });
+            let mediaBuffer = null;
+            let mediaMime = '';
+            let mediaName = '';
+            let id = '';
+            let body = '';
+            let enabled = true;
+            let accountIdRaw = '';
+            for await (const part of req.parts()) {
+                if (part.type === 'file') {
+                    const buffer = await part.toBuffer();
+                    if (buffer.length > 25 * 1024 * 1024)
+                        return reply.code(413).send({ error: '群发媒体不能超过 25MB' });
+                    mediaBuffer = buffer;
+                    mediaMime = part.mimetype || '';
+                    mediaName = part.filename || '媒体';
+                }
+                else if (part.fieldname === 'accountId')
+                    accountIdRaw = String(part.value ?? '');
+                else if (part.fieldname === 'id')
+                    id = String(part.value ?? '');
+                else if (part.fieldname === 'body')
+                    body = String(part.value ?? '');
+                else if (part.fieldname === 'enabled')
+                    enabled = String(part.value ?? '1') !== 'false' && String(part.value ?? '1') !== '0';
+            }
+            if (!mediaBuffer)
+                return reply.code(400).send({ error: '缺少媒体文件' });
+            const accountId = scopedAccountId(req, reply, accountIdRaw);
+            if (accountId === STAFF_DENIED)
+                return reply;
+            return await saveBulkContent(accountId ?? '', {
+                id: id || undefined,
+                body,
+                enabled,
+                mediaBuffer,
+                mediaMime,
+                mediaName,
             });
         }
         catch (e) {
@@ -3460,7 +3665,10 @@ export async function registerRoutes(app) {
     /** Unsubscribe from someone else's channel (DELETE, not the owned-channel delete). */
     app.delete('/api/channels/:channelId/unsubscribe', async (req, reply) => {
         try {
-            return await deleteChannelById(String(req.query.accountId ?? ''), String(req.params.channelId));
+            const accountId = scopedAccountId(req, reply, req.query.accountId);
+            if (accountId === STAFF_DENIED)
+                return reply;
+            return await deleteChannelById(accountId ?? '', String(req.params.channelId));
         }
         catch (e) {
             return fail(reply, e);
@@ -3719,6 +3927,9 @@ export async function registerRoutes(app) {
     app.post('/api/dev/simulate', async (req, reply) => {
         if (isStaff(req))
             return denyStaff(reply);
+        if (process.env.NODE_ENV === 'production' && process.env.DEMO_MODE !== '1') {
+            return reply.code(403).send({ error: '演示模式未启用' });
+        }
         const body = (req.body ?? {});
         const accounts = listAccounts();
         // Only available while the demo (mock) account exists. It writes a fake
@@ -3744,24 +3955,51 @@ export async function registerRoutes(app) {
         if (isStaff(req))
             return denyStaff(reply);
         const db = getDb();
-        const tables = ['accounts', 'contacts', 'conversations', 'messages', 'templates', 'ai_configs', 'settings'];
-        const dump = {};
-        for (const table of tables) {
-            dump[table] = db.prepare(`SELECT * FROM ${table}`).all();
-        }
+        const tables = [
+            'accounts', 'contacts', 'conversations', 'messages', 'message_receipts',
+            'templates', 'template_groups', 'ai_configs', 'settings', 'translate_cache',
+            'sync_jobs', 'deleted_conversations', 'local_labels', 'conversation_local_labels',
+            'bulk_contents', 'bulk_variables', 'bulk_records', 'bulk_record_items',
+            'staff_users', 'auth_sessions', 'audit_log', 'schema_migrations',
+        ];
         const stamp = new Date().toISOString().slice(0, 10);
         reply.header('Content-Disposition', `attachment; filename="wa-crm-${stamp}.json"`);
-        return {
-            exportedAt: new Date().toISOString(),
-            version: 1,
-            warning: '包含 AI Key 与访问密钥，请勿外传',
-            tables: dump,
-        };
+        reply.type('application/json; charset=utf-8');
+        // Stream the JSON so a large message history never has to be materialised
+        // as one giant string in memory (systemd caps this service at 512 MB).
+        async function* generate() {
+            const header = { exportedAt: new Date().toISOString(), version: 2, warning: '包含 AI Key、访问密钥、Webhook 密钥及全部聊天记录，请勿外传', tables: {} };
+            yield `{"exportedAt":${JSON.stringify(header.exportedAt)},"version":2,"warning":${JSON.stringify(header.warning)},"tables":{`;
+            for (let i = 0; i < tables.length; i += 1) {
+                const table = tables[i];
+                yield `${i > 0 ? ',' : ''}${JSON.stringify(table)}:[`;
+                let first = true;
+                let buffer = '';
+                try {
+                    for (const row of db.prepare(`SELECT * FROM ${table}`).iterate()) {
+                        buffer += `${first ? '' : ','}${JSON.stringify(row)}`;
+                        first = false;
+                        if (buffer.length >= 64 * 1024) {
+                            yield buffer;
+                            buffer = '';
+                        }
+                    }
+                }
+                catch {
+                    /* table may not exist on very old databases */
+                }
+                if (buffer)
+                    yield buffer;
+                yield ']';
+            }
+            yield '}}';
+        }
+        return reply.send(Readable.from(generate()));
     });
     // ---------- health ----------
     app.get('/health', async () => ({ ok: true, ts: Date.now() }));
     app.get('/api/version', async () => ({
-        version: '0.9.110',
+        version: '0.9.111',
         apkUrl: 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk',
         repoUrl: 'https://github.com/jameson99799/WASAPP',
     }));

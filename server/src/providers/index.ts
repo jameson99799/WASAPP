@@ -64,7 +64,7 @@ export interface WhatsAppProvider {
   sendContact?(account: ProviderAccount, chatId: string, input: { name: string; number: string }): Promise<{ id?: string }>;
   sendPoll?(account: ProviderAccount, chatId: string, input: { name: string; options: string[]; allowMultipleAnswers?: boolean }): Promise<{ id?: string }>;
   sendSticker?(account: ProviderAccount, chatId: string, media: { base64: string; mimetype: string; filename?: string }): Promise<{ id?: string }>;
-  sendAlbum?(account: ProviderAccount, chatId: string, items: { base64: string; mimetype: string; caption?: string }[]): Promise<any>;
+  sendAlbum?(account: ProviderAccount, chatId: string, items: { base64: string; mimetype: string; caption?: string }[], clientId?: string): Promise<any>;
   pinMessage?(account: ProviderAccount, chatId: string, messageId: string, durationSeconds?: number): Promise<void>;
   unpinMessage?(account: ProviderAccount, chatId: string, messageId: string): Promise<void>;
   getReactions?(account: ProviderAccount, chatId: string, messageId: string): Promise<any[]>;
@@ -134,7 +134,7 @@ export interface WhatsAppProvider {
   createCallLink?(account: ProviderAccount, type: 'audio' | 'video', startTime: number): Promise<any>;
   deleteMessage?(account: ProviderAccount, chatId: string, messageId: string, forEveryone: boolean): Promise<void>;
   editMessage?(account: ProviderAccount, chatId: string, messageId: string, body: string): Promise<void>;
-  forwardMessage?(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string): Promise<{ id?: string }>;
+  forwardMessage?(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string, clientId?: string): Promise<{ id?: string }>;
   setTyping?(account: ProviderAccount, chatId: string, state: 'typing' | 'recording' | 'paused'): Promise<void>;
   archiveChat?(account: ProviderAccount, chatId: string, archive: boolean): Promise<void>;
   muteChat?(account: ProviderAccount, chatId: string, muteUntil: number | null): Promise<void>;

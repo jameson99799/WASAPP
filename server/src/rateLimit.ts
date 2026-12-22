@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import { verifyToken } from './auth.js';
 
 /**
  * Small in-process rate limiter for the CRM API.
@@ -16,6 +17,7 @@ import type { FastifyInstance } from 'fastify';
 export interface RateLimitOptions {
   max?: number;
   windowMs?: number;
+  /** @deprecated client IP comes from Fastify's trustProxy configuration now. */
   trustProxy?: boolean;
 }
 
@@ -68,18 +70,15 @@ export function createRateLimiter({ max = 1200, windowMs = 60_000 }: RateLimitOp
   };
 }
 
-function clientKey(headers: Record<string, unknown>, ip: string, trustProxy: boolean): string {
+function clientKey(headers: Record<string, unknown>, ip: string): string {
   const raw = headers.authorization;
   const value = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof value === 'string' && value.startsWith('Bearer ') && value.length > 12) {
-    return `t:${createHash('sha256').update(value).digest('hex').slice(0, 20)}`;
-  }
-  if (trustProxy) {
-    const forwarded = headers['x-forwarded-for'];
-    const first = String(Array.isArray(forwarded) ? forwarded[0] : forwarded ?? '')
-      .split(',')[0]
-      .trim();
-    if (first) return `i:${first}`;
+  // Only a genuinely signed token gets its own bucket. Hashing arbitrary
+  // `Bearer anything` values would let an anonymous client rotate fake tokens
+  // and bypass the per-IP limit entirely.
+  if (typeof value === 'string' && value.startsWith('Bearer ')) {
+    const token = value.slice(7);
+    if (verifyToken(token)) return `t:${createHash('sha256').update(token).digest('hex').slice(0, 20)}`;
   }
   return `i:${ip || 'unknown'}`;
 }
@@ -87,11 +86,10 @@ function clientKey(headers: Record<string, unknown>, ip: string, trustProxy: boo
 /** Installs the limiter as an onRequest hook. Static files and webhooks are exempt. */
 export function registerRateLimit(app: FastifyInstance, options: RateLimitOptions = {}): void {
   const limiter = createRateLimiter(options);
-  const trustProxy = Boolean(options.trustProxy);
   app.addHook('onRequest', async (req, reply) => {
     const url = req.raw.url ?? '';
     if (!url.startsWith('/api/') || url.startsWith('/api/webhooks/')) return;
-    const key = clientKey(req.headers as Record<string, unknown>, req.ip, trustProxy);
+    const key = clientKey(req.headers as Record<string, unknown>, req.ip);
     const result = limiter(key);
     reply.header('X-RateLimit-Limit', String(result.limit));
     reply.header('X-RateLimit-Remaining', String(result.remaining));

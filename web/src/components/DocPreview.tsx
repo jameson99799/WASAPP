@@ -68,40 +68,90 @@ function PdfView({ blob }: { blob: Blob }) {
   useEffect(() => {
     if (!pdf) return;
     let cancelled = false;
-    (async () => {
-      const host = hostRef.current;
-      if (!host) return;
-      host.innerHTML = '';
-      const baseWidth = Math.min(920, Math.max(320, host.clientWidth - 24 || 720));
-      const maxPages = Math.min(pdf.numPages, 80);
-      for (let n = 1; n <= maxPages; n += 1) {
+    const host = hostRef.current;
+    if (!host) return;
+    host.innerHTML = '';
+    let observer: IntersectionObserver | null = null;
+    const running = new Set<{ cancel?: () => void }>();
+    const renderPage = async (n: number, placeholder: HTMLElement) => {
+      if (cancelled) return;
+      let task: any = null;
+      try {
+        const page = await pdf.getPage(n);
         if (cancelled) return;
-        try {
-          const page = await pdf.getPage(n);
-          const unscaled = page.getViewport({ scale: 1 });
-          const viewport = page.getViewport({ scale: (baseWidth * zoom) / unscaled.width });
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const canvas = document.createElement('canvas');
-          canvas.className = 'doc-pdf-page';
-          canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-          canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-          canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
-          host.appendChild(canvas);
-          const ctx = canvas.getContext('2d');
-          if (!ctx) continue;
-          await page.render({
-            canvasContext: ctx,
-            viewport,
-            transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-          }).promise;
-        } catch {
-          /* one broken page must not hide the rest */
+        const unscaled = page.getViewport({ scale: 1 });
+        const baseWidth = Math.min(920, Math.max(320, host.clientWidth - 24 || 720));
+        const viewport = page.getViewport({ scale: (baseWidth * zoom) / unscaled.width });
+        // Chromium canvas area is limited; cap DPR for large zoomed pages so a
+        // 300% PDF never allocates a 100-megapixel bitmap.
+        const areaBudget = 16_000_000;
+        const wantDpr = Math.min(window.devicePixelRatio || 1, 2);
+        const maxDpr = Math.sqrt(areaBudget / Math.max(1, viewport.width * viewport.height));
+        const dpr = Math.max(1, Math.min(wantDpr, maxDpr));
+        const canvas = document.createElement('canvas');
+        canvas.className = 'doc-pdf-page';
+        canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+        canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+        canvas.style.width = `${Math.floor(viewport.width)}px`;
+        canvas.style.height = `${Math.floor(viewport.height)}px`;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        placeholder.replaceWith(canvas);
+        task = page.render({
+          canvasContext: ctx,
+          viewport,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+        });
+        running.add(task);
+        try { await task.promise; } catch { /* canceled/unrenderable page */ }
+        running.delete(task);
+      } catch {
+        running.delete(task);
+      }
+    };
+    (async () => {
+      try {
+        const first = await pdf.getPage(1);
+        if (cancelled) return;
+        const firstVp = first.getViewport({ scale: 1 });
+        const baseWidth = Math.min(920, Math.max(320, host.clientWidth - 24 || 720));
+        const estimate = Math.max(120, Math.round((baseWidth * zoom * firstVp.height) / firstVp.width));
+        const maxPages = Math.min(pdf.numPages, 80);
+        const placeholders: HTMLElement[] = [];
+        for (let n = 1; n <= maxPages; n += 1) {
+          const holder = document.createElement('div');
+          holder.className = 'doc-pdf-page doc-pdf-placeholder';
+          holder.dataset.page = String(n);
+          holder.style.width = `${Math.floor(baseWidth * zoom)}px`;
+          holder.style.height = `${estimate}px`;
+          holder.textContent = `第 ${n} 页`;
+          host.appendChild(holder);
+          placeholders.push(holder);
         }
+        observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const holder = entry.target as HTMLElement;
+              observer?.unobserve(holder);
+              void renderPage(Number(holder.dataset.page), holder);
+            }
+          },
+          { root: host.closest('.doc-preview-scroll'), rootMargin: '600px 0px' },
+        );
+        placeholders.forEach((holder) => observer?.observe(holder));
+      } catch {
+        /* one broken page must not hide the rest */
       }
     })();
     return () => {
       cancelled = true;
+      observer?.disconnect();
+      for (const task of running) {
+        try { task.cancel?.(); } catch { /* ignore */ }
+      }
+      running.clear();
+      host.innerHTML = '';
     };
   }, [pdf, zoom]);
 
@@ -145,16 +195,18 @@ function sanitizeHtml(html: string): string {
     for (const child of Array.from(node.children)) {
       const tag = child.tagName.toLowerCase();
       if (!ALLOWED_TAGS.has(tag)) {
-        // Keep the text of unknown wrappers, drop the element.
+        // Keep the text of unknown wrappers, drop the element, then recurse
+        // into the promoted children — they were never checked before.
         const frag = doc.createDocumentFragment();
         while (child.firstChild) frag.appendChild(child.firstChild);
         child.replaceWith(frag);
+        walk(node);
         continue;
       }
       for (const attr of Array.from(child.attributes)) {
         const name = attr.name.toLowerCase();
         const keep =
-          (tag === 'img' && name === 'src' && /^data:image\//i.test(attr.value)) ||
+          (tag === 'img' && name === 'src' && /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(attr.value)) ||
           (tag === 'a' && (name === 'href' || name === 'title')) ||
           ((tag === 'td' || tag === 'th') && (name === 'colspan' || name === 'rowspan'));
         if (!keep) child.removeAttribute(attr.name);
@@ -232,7 +284,7 @@ function SheetView({ blob }: { blob: Blob }) {
       try {
         const XLSX: any = await import('xlsx');
         const lib = XLSX.default ?? XLSX;
-        const wb = lib.read(await blob.arrayBuffer(), { type: 'array' });
+        const wb = lib.read(await blob.arrayBuffer(), { type: 'array', sheetRows: MAX_ROWS + 1 });
         const parsed = (wb.SheetNames as string[]).map((name: string) => {
           const ws = wb.Sheets[name];
           const all = lib.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }) as unknown[][];

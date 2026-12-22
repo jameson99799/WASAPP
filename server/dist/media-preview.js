@@ -33,14 +33,16 @@ function ffmpegCandidates() {
 function runFfmpeg(binary, args, timeoutMs) {
     return new Promise((resolve) => {
         let settled = false;
+        let timer;
+        let child;
         const finish = (ok) => {
             if (settled)
                 return;
             settled = true;
-            clearTimeout(timer);
+            if (timer)
+                clearTimeout(timer);
             resolve(ok);
         };
-        let child;
         try {
             child = spawn(binary, args, { stdio: ['ignore', 'ignore', 'ignore'] });
         }
@@ -48,9 +50,9 @@ function runFfmpeg(binary, args, timeoutMs) {
             finish(false);
             return;
         }
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
             try {
-                child.kill('SIGKILL');
+                child?.kill('SIGKILL');
             }
             catch {
                 /* already gone */

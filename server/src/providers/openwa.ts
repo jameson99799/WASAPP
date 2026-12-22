@@ -787,11 +787,17 @@ async function statusRecipients(account: ProviderAccount, sessionId: string): Pr
     for (const c of contacts) {
       const number = String(c?.number ?? '').replace(/\D/g, '');
       const contactId = statusRecipientId(c?.id ?? c?.jid ?? c?.waId);
-      // One person, one recipient: with a phone number the LID form is
-      // redundant (and less reliable). A LID-only contact keeps its LID.
-      if (number) offer(`${number}@c.us`);
-      if (!number || !contactId.endsWith('@lid')) offer(contactId);
-      if (!number && String(c?.lid ?? '').includes('@lid')) offer(c.lid);
+      const isLid = contactId.endsWith('@lid');
+      // whatsapp-web.js reports a @lid contact's `number` as the LID digits
+      // themselves when no phone is known. A number equal to the LID local part
+      // is not a phone (keep the @lid); a different number is a resolved phone.
+      const lidDigits = isLid ? contactId.replace(/@lid$/i, '').replace(/\D/g, '') : '';
+      const hasPhone = Boolean(number) && (!isLid || number !== lidDigits);
+      if (hasPhone) offer(`${number}@c.us`);
+      if (!hasPhone) {
+        offer(contactId);
+        if (isLid && String(c?.lid ?? '').includes('@lid')) offer(c.lid);
+      }
     }
   } catch {
     /* chats below still give us an audience */
@@ -1337,7 +1343,7 @@ export const openWaProvider: WhatsAppProvider = {
     return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
   },
 
-  async sendAlbum(account: ProviderAccount, chatId: string, items: { base64: string; mimetype: string; caption?: string }[]) {
+  async sendAlbum(account: ProviderAccount, chatId: string, items: { base64: string; mimetype: string; caption?: string }[], clientId?: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
     // OpenWA accepts 2–30 photos; validating here fails fast instead of after
@@ -1353,6 +1359,7 @@ export const openWaProvider: WhatsAppProvider = {
       `/sessions/${encodeURIComponent(sessionId)}/messages/send-album`,
       { chatId, items },
       180_000,
+      clientId,
     );
   },
 
@@ -1723,14 +1730,16 @@ export const openWaProvider: WhatsAppProvider = {
     await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/edit`, { chatId, messageId, body });
   },
 
-  async forwardMessage(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string) {
+  async forwardMessage(account: ProviderAccount, fromChatId: string, toChatId: string, messageId: string, clientId?: string) {
     const sessionId = String(account.config.sessionId ?? '');
     if (!sessionId) throw new Error('账号尚未连接');
-    const data = await postJson(account, `/sessions/${encodeURIComponent(sessionId)}/messages/forward`, {
-      fromChatId,
-      toChatId,
-      messageId,
-    });
+    const data = await postSend(
+      account,
+      `/sessions/${encodeURIComponent(sessionId)}/messages/forward`,
+      { fromChatId, toChatId, messageId },
+      30_000,
+      clientId,
+    );
     return { id: String(data?.messageId ?? data?.id ?? '') || undefined };
   },
 

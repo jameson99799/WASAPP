@@ -3388,3 +3388,17 @@ test('a long draft translation stays complete and readable on a phone and sends 
   const sent = await page.evaluate(() => [...document.querySelectorAll('.msg-row.out .bubble-text')].pop()?.textContent || '');
   assert.equal(sent, longTranslation, 'the sent message contains the full translation, not just the visible part');
 });
+
+test('the main send button sends the translated preview instead of the original', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', '原始中文草稿');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Recovered draft translation'), { timeout: 8000 });
+  const reqPromise = page.waitForRequest((r) => r.url().endsWith('/api/conversations/chat-a/messages') && r.method() === 'POST');
+  await page.click('.send-btn:not(.mic-btn)');
+  const req = await reqPromise;
+  const body = JSON.parse(String(req.postData() ?? '{}'));
+  assert.equal(body.sendText, 'Recovered draft translation', 'main send button must send the translated preview');
+  assert.equal(body.text, '原始中文草稿');
+});

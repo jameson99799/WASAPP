@@ -83,6 +83,9 @@
 | `MEDIA_CACHE_MAX_BYTES` | `4294967296`（4 GiB） | 媒体缓存总大小上限 |
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `5000` | HTTP 空闲连接保留时间（弱网可设 65000） |
 | `AUDIT_LOG_MAX_ROWS` | `20000` | 审计记录保留的最大行数 |
+| `BULK_RETENTION_DAYS` | `90` | 已完成群发记录/明细保留天数（`0` 表示永久保留） |
+| `TRUST_PROXY` | 未设置 | 位于 Nginx 后设为 `1`，按真实客户端 IP 做登录锁定与限流 |
+| `SEED_DEMO` | `0` | 仅本地演示设为 `1` 才写入演示账号 |
 
 ## 7. 备份
 

@@ -743,7 +743,7 @@ test('session config knobs are writable and only the documented fields are forwa
     payload: { maxReconnectAttempts: 999 },
   });
   assert.equal(response.statusCode, 400);
-  assert.match(JSON.parse(response.body).error, /0–100/);
+  assert.match(JSON.parse(response.body).error, /0–20/);
 });
 
 test('orphan gateway sessions can be deleted, the account session cannot', async () => {

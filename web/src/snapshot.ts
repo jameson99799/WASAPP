@@ -168,3 +168,45 @@ export function clearSnapshots(): void {
   try { localStorage.removeItem(WORKSPACE_KEY); } catch { /* ignore */ }
   try { localStorage.removeItem(MESSAGES_KEY); } catch { /* ignore */ }
 }
+
+/** Removes one deleted conversation from every local cache (list, messages, draft). */
+export function removeConversationFromSnapshots(conversationId: string): void {
+  if (!conversationId) return;
+  try {
+    const raw = localStorage.getItem(WORKSPACE_KEY);
+    if (raw) {
+      const data = JSON.parse(raw) as WorkspaceSnapshots;
+      if (data?.accounts && !Array.isArray(data.accounts)) {
+        let changed = false;
+        for (const [accountId, entry] of Object.entries(data.accounts)) {
+          if (!entry || !Array.isArray(entry.conversations)) continue;
+          const filtered = entry.conversations.filter((c) => c.id !== conversationId);
+          if (filtered.length !== entry.conversations.length) {
+            data.accounts[accountId] = { ...entry, conversations: filtered };
+            changed = true;
+          }
+        }
+        if (changed) localStorage.setItem(WORKSPACE_KEY, JSON.stringify(data));
+      }
+    }
+  } catch {
+    /* ignore malformed snapshot */
+  }
+  try {
+    const raw = localStorage.getItem(MESSAGES_KEY);
+    if (raw) {
+      const data = JSON.parse(raw) as MessageSnapshots;
+      if (data && Object.prototype.hasOwnProperty.call(data, conversationId)) {
+        delete data[conversationId];
+        localStorage.setItem(MESSAGES_KEY, JSON.stringify(data));
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    localStorage.removeItem(`wa_draft:${conversationId}`);
+  } catch {
+    /* ignore */
+  }
+}

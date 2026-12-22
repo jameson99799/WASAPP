@@ -22,6 +22,7 @@ interface Props {
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onLogout: () => void;
+  onLogoutAll?: () => void | Promise<void>;
   onToast: (kind: 'ok' | 'err', text: string) => void;
   registerBack?: (handler: () => boolean) => () => void;
 }
@@ -339,11 +340,16 @@ function ScriptImportExport({ templates, role, onToast, onChanged, syncOn }: {
 
   return (
     <div className="settings-card">
-      <div className="card-head">
-        <div className="card-title"><strong>员工话术同步</strong></div>
-        <button className="btn-mini" disabled={syncBusy} onClick={() => void toggleSync()}>{syncOn ? '开' : '关'}</button>
-      </div>
-      <p className="field-hint">{syncOn ? '开启：员工添加的话术自动同步到后台，且员工可看到管理员的话术。' : '关闭：员工看不到管理员的话术，也无法添加话术。'}</p>
+      {!isStaff && (
+        <>
+          <div className="card-head">
+            <div className="card-title"><strong>员工话术同步</strong></div>
+            <button className="btn-mini" disabled={syncBusy} onClick={() => void toggleSync()}>{syncOn ? '开' : '关'}</button>
+          </div>
+          <p className="field-hint">{syncOn ? '开启：员工添加的话术自动同步到后台，且员工可看到管理员的话术。' : '关闭：员工看不到管理员的话术，也无法添加话术。'}</p>
+        </>
+      )}
+      {isStaff && <p className="field-hint">话术同步由管理员控制。</p>}
       <div className="card-head">
         <div className="card-title"><strong>导出</strong></div>
         <span className="badge-soft">{templates.length} 条可导出</span>
@@ -415,6 +421,7 @@ function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 
       // Check inside first: a non-empty group opens the move-or-delete sheet.
       const detail = await get<TemplateGroup>(`/templates/groups/${encodeURIComponent(group.name)}`);
       if (detail.count > 0) {
+        setPicked(new Set());
         setMoveTo(groups.find((g) => g.name !== group.name)?.name ?? '');
         setDeleteTarget({ ...group, items: detail.items });
         return;
@@ -451,14 +458,17 @@ function TemplateGroupManager({ onToast, onChanged, syncOn }: { onToast: (kind: 
     if (ids.length === 0 || !moveTo) return;
     setBusy(true);
     try {
+      const total = deleteTarget.items?.length ?? deleteTarget.count ?? 0;
+      const movesAll = ids.length >= total;
       await post('/templates/groups/move', { from: deleteTarget.name, to: moveTo, ids });
-      // Every script moved out: delete the now-empty group.
-      await del(`/templates/groups/${encodeURIComponent(deleteTarget.name)}`);
+      // Only delete the group when every script moved out; a partial move
+      // leaves the remaining scripts in their group (DELETE would 400 anyway).
+      if (movesAll) await del(`/templates/groups/${encodeURIComponent(deleteTarget.name)}`);
       setDeleteTarget(null);
       setPicked(new Set());
       await load();
       await onChanged();
-      onToast('ok', `已移动 ${ids.length} 条话术并删除分组「${deleteTarget.name}」`);
+      onToast('ok', movesAll ? `已移动 ${ids.length} 条话术并删除分组「${deleteTarget.name}」` : `已移动 ${ids.length} 条话术到「${moveTo}」`);
     } catch (e: any) {
       onToast('err', e.message ?? '移动失败');
     } finally {
@@ -824,7 +834,7 @@ function StaffManager({ accounts, onToast }: { accounts: Account[]; onToast: (ki
   );
 }
 
-export function Settings({ accounts, aiConfigs, settings, templates, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onToast, registerBack }: Props) {
+export function Settings({ accounts, aiConfigs, settings, templates, role, activeAccount, onAccountChange, onStaffBound, onClose, onRefresh, onLogout, onLogoutAll, onToast, registerBack }: Props) {
   const isStaff = role === 'staff';
   const [tab, setTab] = useState<'ai' | 'accounts' | 'templates' | 'sync' | 'prefs' | 'staff' | 'backup'>(isStaff ? 'accounts' : 'ai');
 
@@ -854,17 +864,36 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   const [notifyPermission, setNotifyPermission] = useState<string>('');
   const [accessKeyForm, setAccessKeyForm] = useState('');
   const [serverAddressForm, setServerAddressForm] = useState(settings.serverAddress ?? '');
+  const [revealedSecrets, setRevealedSecrets] = useState<{ accessKey: string; gatewayApiKey: string } | null>(null);
   const serverAddress = settings.serverAddress || settings.publicBaseUrl || getApiBase() || window.location.origin;
+
+  async function revealSecrets(): Promise<{ accessKey: string; gatewayApiKey: string } | null> {
+    if (revealedSecrets) return revealedSecrets;
+    try {
+      const data = await get<{ accessKey: string; gatewayApiKey: string }>('/settings/secrets');
+      setRevealedSecrets({ accessKey: data.accessKey ?? '', gatewayApiKey: data.gatewayApiKey ?? '' });
+      return { accessKey: data.accessKey ?? '', gatewayApiKey: data.gatewayApiKey ?? '' };
+    } catch (e: any) {
+      onToast('err', e.message ?? '读取密钥失败');
+      return null;
+    }
+  }
 
   useEffect(() => {
     setGatewayBaseUrlForm(settings.gatewayBaseUrl ?? '');
-    setGatewayApiKeyForm(settings.gatewayApiKey ?? '');
-  }, [settings.gatewayBaseUrl, settings.gatewayApiKey]);
+  }, [settings.gatewayBaseUrl]);
 
   async function saveGatewayDefaults() {
     setGatewaySaving(true);
     try {
-      await put('/settings', { gatewayBaseUrl: gatewayBaseUrlForm.trim(), gatewayApiKey: gatewayApiKeyForm.trim() });
+      const payload: Record<string, string> = { gatewayBaseUrl: gatewayBaseUrlForm.trim() };
+      // The key is never sent back by /settings; only send it when the operator
+      // typed/read a new one, otherwise saving the URL would clear the key.
+      if (gatewayApiKeyDirty || gatewayApiKeyForm.trim()) payload.gatewayApiKey = gatewayApiKeyForm.trim();
+      await put('/settings', payload);
+      setGatewayApiKeyDirty(false);
+      setGatewayApiKeyForm('');
+      setRevealedSecrets((prev) => (prev ? { ...prev, gatewayApiKey: '' } : prev));
       await onRefresh();
       onToast('ok', '网关默认配置已保存，之后新增的 WhatsApp 账号都会自动使用它');
     } catch (e: any) {
@@ -901,7 +930,8 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   const [accForm, setAccForm] = useState({ name: '', provider: 'openwa', baseUrl: '', apiKey: '', phoneNumberId: '', accessToken: '', apiVersion: 'v21.0' });
   // 网关默认配置（管理员）：以后新增的 OpenWA 账号自动继承，无需重复填写。
   const [gatewayBaseUrlForm, setGatewayBaseUrlForm] = useState(settings.gatewayBaseUrl ?? '');
-  const [gatewayApiKeyForm, setGatewayApiKeyForm] = useState(settings.gatewayApiKey ?? '');
+  const [gatewayApiKeyForm, setGatewayApiKeyForm] = useState('');
+  const [gatewayApiKeyDirty, setGatewayApiKeyDirty] = useState(false);
   const [gatewaySaving, setGatewaySaving] = useState(false);
   // 员工自助绑定：未绑定员工在这里创建并绑定自己的 WhatsApp 账号。
   const [staffBindName, setStaffBindName] = useState('');
@@ -1178,8 +1208,10 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
   }, [settings.draftLangs]);
 
   useEffect(() => {
-    setAccessKeyForm(settings.accessKey ?? '');
-  }, [settings.accessKey]);
+    // Never prefill a secret (settings no longer carries it); the form stays
+    // blank until the operator explicitly reveals or types a new key.
+    setAccessKeyForm('');
+  }, [settings.hasAccessKey, settings.accessKeyHint]);
 
   useEffect(() => {
     setServerAddressForm(settings.serverAddress ?? '');
@@ -1381,6 +1413,7 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     try {
       const r = await get<{ key: string }>('/openwa-api-key');
       setGatewayApiKeyForm(r.key);
+      setGatewayApiKeyDirty(true);
       onToast('ok', '已读取网关密钥（该密钥由网关首次启动生成，长期有效），记得点保存');
     } catch (e: any) {
       onToast('err', e.message ?? '读取失败');
@@ -1531,6 +1564,8 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
     }
     try {
       await put('/settings', { accessKey: key });
+      setAccessKeyForm('');
+      setRevealedSecrets((prev) => (prev ? { ...prev, accessKey: key } : prev));
       await onRefresh();
       onToast('ok', '访问密钥已保存，新登录立即使用新密钥');
     } catch (e: any) {
@@ -1916,8 +1951,8 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                     className="input input-inline"
                     type="password"
                     value={gatewayApiKeyForm}
-                    onChange={(e) => setGatewayApiKeyForm(e.target.value)}
-                    placeholder="owa_k1_..."
+                    onChange={(e) => { setGatewayApiKeyForm(e.target.value); setGatewayApiKeyDirty(true); }}
+                    placeholder={settings.hasGatewayApiKey ? `已保存 ${settings.gatewayApiKeyHint || ''}（留空保持不变）` : 'owa_k1_...'}
                   />
                   <button className="icon-btn" onClick={() => void readGatewayKey()} title="读取网关密钥">
                     <IconCopy size={15} />
@@ -2247,9 +2282,19 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                 </div>
                 <div className="kv">
                   <span>当前访问密钥</span>
-                  <code className="wrap-code">{settings.accessKey || '未设置'}</code>
-                  <button className="icon-btn" title="复制访问密钥" onClick={() => copyText(settings.accessKey)}>
-                    <IconCopy size={15} />
+                  <code className="wrap-code">{revealedSecrets?.accessKey || settings.accessKeyHint || (settings.hasAccessKey === false ? '未设置' : '已隐藏')}</code>
+                  <button
+                    className="btn-mini"
+                    title="显式查看并复制访问密钥（会记录审计）"
+                    onClick={async () => {
+                      const s = await revealSecrets();
+                      if (s?.accessKey) {
+                        await copyText(s.accessKey);
+                        onToast('ok', '访问密钥已复制');
+                      }
+                    }}
+                  >
+                    显示并复制
                   </button>
                 </div>
                 <div className="kv">
@@ -2258,20 +2303,31 @@ export function Settings({ accounts, aiConfigs, settings, templates, role, activ
                     className="input input-inline"
                     value={accessKeyForm}
                     onChange={(e) => setAccessKeyForm(e.target.value)}
-                    placeholder="至少 6 位"
+                    placeholder="输入新密钥（至少 6 位）"
                   />
                   <button className="btn-mini" onClick={saveAccessKey}>保存</button>
                 </div>
                 <button
                   className="btn btn-ghost btn-block"
-                  onClick={() =>
-                    copyText(
-                      `服务器地址：${serverAddress}\n访问密钥：${settings.accessKey}`,
-                    )
-                  }
+                  onClick={async () => {
+                    const s = await revealSecrets();
+                    const key = s?.accessKey ?? '';
+                    if (!key) return;
+                    void copyText(`服务器地址：${serverAddress}\n访问密钥：${key}`);
+                  }}
                 >
                   复制手机登录信息
                 </button>
+                {onLogoutAll && (
+                  <button
+                    className="btn btn-ghost btn-block"
+                    onClick={() => {
+                      if (window.confirm('退出所有管理员设备的登录？当前页面也会退出，需要重新输入访问密钥。')) void onLogoutAll();
+                    }}
+                  >
+                    退出所有管理员设备
+                  </button>
+                )}
                 <p className="field-hint">
                   手机 APK 首次打开时填这两个值。保存新密钥后，下一次登录立即使用新密钥；当前已登录的页面不会被强制退出。
                 </p>

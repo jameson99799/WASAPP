@@ -5,6 +5,15 @@ data/
 *.db-wal
 *.db-shm
 .env
+.env.*
+!.env.example
+*.jks
+*.aab
+google-services.json
+**/google-services.json
+OpenWA/
+backups/
+*.log
 .DS_Store
 # Android build outputs (the project itself is committed)
 web/android/.gradle/

@@ -54,6 +54,24 @@ export function Login({ onLogin }: { onLogin: () => void }) {
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!key.trim()) return;
+    const target = server.trim().replace(/\/+$/, '');
+    // Refuse cleartext credentials to public hosts: LAN/loopback HTTP stays
+    // supported for self-hosted tests, but a public login must be HTTPS.
+    if (/^http:\/\//i.test(target)) {
+      try {
+        const host = new URL(target).hostname.toLowerCase();
+        const local =
+          host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' ||
+          /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || host.endsWith('.local');
+        if (!local) {
+          setError('公网服务器地址必须使用 HTTPS（http:// 仅允许本机或局域网地址），否则访问密钥和聊天内容会明文传输');
+          return;
+        }
+      } catch {
+        setError('服务器地址格式不正确');
+        return;
+      }
+    }
     setBusy(true);
     setError('');
     try {

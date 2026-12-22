@@ -1,6 +1,6 @@
-# OpenWA API 接入情况（快照 0.9.89）
+# OpenWA API 接入情况（快照 0.9.89；2026-12 更新至 0.9.111）
 
-> 2026-12 更新：OpenWA `main` 已到 **0.41.2**（NestJS 11 / Node 22）。客服台随后补上了 `GET /health`、`GET /sessions/stats/overview`、`GET/PATCH /sessions/:id/config`（诊断面板可读写会话配置）以及 `session.qr` webhook 事件。其余未接入项仍按本文快照看待：OpenWA 升级后请重新用官方规范比对 `server/src/providers/openwa.ts`。部署加固（会话级密钥、发送节流、媒体归档）见 [OPENWA-DEPLOYMENT.md](OPENWA-DEPLOYMENT.md)。
+> 2026-12 更新：OpenWA `main` 已到 **0.41.2**（NestJS 11 / Node 22）。客服台随后补上了 `GET /health`、`GET /sessions/stats/overview`、`GET/PATCH /sessions/:id/config`（诊断面板可读写会话配置）、`session.qr` 与 `status.received` webhook 事件。下文“仍未接入”表格中，`GET /sessions/:id/config`、`PATCH /sessions/:id/config`、`GET /sessions/stats/overview`、`GET /health` 已在 0.9.102+ 落地；其余未接入项仍按本文快照看待：OpenWA 升级后请重新用官方规范比对 `server/src/providers/openwa.ts`。部署加固见 [OPENWA-DEPLOYMENT.md](OPENWA-DEPLOYMENT.md)。
 
 对照对象：OpenWA 官方 API 规范 `06-api-specification`（REST 209 个端点，另有 Socket.IO 实时 API、Webhook 事件、MCP 与插件入口）。
 比对方法：`server/src` 中实际发出的网关路径 vs 规范端点（按 HTTP 方法计）。

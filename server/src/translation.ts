@@ -27,18 +27,29 @@ export async function assertPublicHttpUrl(rawUrl: string): Promise<string> {
   return rawUrl;
 }
 
-function assertNotPrivateIp(ip: string): void {
+export function assertNotPrivateIp(ip: string): void {
   if (ip.includes(':')) {
     const v6 = ip.toLowerCase();
+    // Normalise IPv4-mapped IPv6 (::ffff:172.16.0.1 etc.) before checking.
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v6);
+    if (mapped) {
+      assertNotPrivateIp(mapped[1]);
+      return;
+    }
     if (
       v6 === '::1' ||
       v6 === '::' ||
       v6.startsWith('fc') ||
       v6.startsWith('fd') ||
       v6.startsWith('fe80') ||
+      v6.startsWith('ff') ||
+      v6.startsWith('64:ff9b:') ||
       v6.startsWith('::ffff:127.') ||
       v6.startsWith('::ffff:10.') ||
-      v6.startsWith('::ffff:192.168.')
+      v6.startsWith('::ffff:192.168.') ||
+      v6.startsWith('::ffff:169.254.') ||
+      /^::ffff:172\.(1[6-9]|2\d|3[01])\./.test(v6) ||
+      /^::ffff:100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(v6)
     ) {
       throw new Error('不允许访问内网地址');
     }
@@ -56,10 +67,33 @@ function assertNotPrivateIp(ip: string): void {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 169 && b === 254) ||
-    (a === 100 && b >= 64 && b <= 127)
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
   ) {
     throw new Error('不允许访问内网地址');
   }
+}
+
+/**
+ * AI endpoints are configured by the administrator and self-hosted/LAN models
+ * (localhost relays) are a supported setup, so only block non-HTTP schemes and
+ * cloud-metadata endpoints here. The broader assertPublicHttpUrl stays for
+ * user-supplied URLs like avatar proxies.
+ */
+export function assertAiEndpointUrl(rawUrl: string): string {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error('URL 格式不正确');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('只支持 http/https 地址');
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (/^169\.254\./.test(host) || host.startsWith('fe80:') || host === 'metadata.google.internal' || host.endsWith('.metadata.google.internal')) {
+    throw new Error('不允许访问云元数据地址');
+  }
+  return rawUrl;
 }
 
 export const DEFAULT_PROMPT = [
@@ -353,6 +387,7 @@ async function requestTranslation(
 ): Promise<string> {
   // Cap generation length: relays + reasoning models otherwise happily burn
   // thousands of tokens on a one-line message, which is the main "slow" factor.
+  assertAiEndpointUrl(cfg.url);
   const maxTokens = translationMaxTokens(text);
   const buildBody = (withLimit: boolean) => ({
     model: cfg.model,
@@ -539,6 +574,7 @@ export async function detectLanguageByAi(text: string, configId?: string): Promi
   const cfg = pickConfig(configId);
   if (!cfg || !cfg.url || !cfg.model) return null;
   try {
+    assertAiEndpointUrl(cfg.url);
     const res = await withAiSlot(
       () =>
         fetch(chatUrl(cfg.url), {
@@ -676,6 +712,7 @@ export async function streamTranslateText(
     });
     let res: Response;
     try {
+      assertAiEndpointUrl(cfg.url);
       res = await fetch(chatUrl(cfg.url), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.api_key}` },
@@ -844,6 +881,7 @@ export async function transcribeAudio(input: {
   const stripped = model.includes(':') ? model.split(':')[0] : '';
   const candidates = [model, ...(stripped && stripped !== model ? [stripped] : [])];
 
+  assertAiEndpointUrl(cfg.url);
   let lastError: any = null;
   for (let i = 0; i < candidates.length; i += 1) {
     const usedModel = candidates[i];

@@ -85,18 +85,20 @@ SECRET=$(openssl rand -hex 24)
 WH=$(openssl rand -hex 24)
 cat > .env <<EOF
 PORT=18787
-HOST=0.0.0.0
+HOST=127.0.0.1
+TRUST_PROXY=1
 ACCESS_KEY=$ACCESS
 TOKEN_SECRET=$SECRET
 WEBHOOK_SECRET=$WH
 PUBLIC_BASE_URL=http://127.0.0.1:18787
 DATA_DIR=./data
+SEED_DEMO=0
 EOF
 echo "===== 登录密钥，请保存 ====="
 echo $ACCESS
 ```
 
-> IP 测试阶段 `HOST=0.0.0.0`；之后接 Nginx 时改成 `127.0.0.1`。
+> 接 Nginx 时保持 `HOST=127.0.0.1`、`TRUST_PROXY=1`，并把 Nginx 的 `X-Forwarded-For` 设为 `$remote_addr`（不要用 `$proxy_add_x_forwarded_for`）；同时确认防火墙没有放行 18787 直连，否则客户端可伪造来源 IP。
 
 ## 4. 先手动试运行
 

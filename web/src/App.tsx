@@ -12,13 +12,13 @@ import { Settings } from './components/Settings';
 import { Templates } from './components/Templates';
 import { Features } from './components/Features';
 import { Contacts } from './components/Contacts';
-import type { ContactListItem } from './types';
 import { clearMediaCache } from './components/MediaInline';
-import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
+import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, removeConversationFromSnapshots, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
 import { humanizeMessageText } from './messageText';
 import { usableName } from './contact';
 import { clearMediaTicket, ensureMediaTicket } from './mediaTicket';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
+import type { ContactListItem } from './types';
 
 type Tab = 'chats' | 'templates' | 'contacts' | 'features';
 
@@ -351,6 +351,7 @@ export default function App() {
   }, [token]);
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const syncAllTimerRef = useRef(0);
   const [searchResults, setSearchResults] = useState<SearchHit[]>([]);
   const [typing, setTyping] = useState<{ conversationId: string; at: number } | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -496,6 +497,7 @@ export default function App() {
     listRequestRef.current++;
     messagesCache.current.delete(id);
     messageRequests.current.delete(id);
+    removeConversationFromSnapshots(id);
     conversationsRef.current = conversationsRef.current.filter((c) => c.id !== id);
     setConversations((prev) => prev.filter((c) => c.id !== id));
     setSearchResults((prev) => prev.filter((hit) => hit.conversationId !== id));
@@ -533,6 +535,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       x.contact?.about !== y.contact?.about || x.contact?.verifiedName !== y.contact?.verifiedName ||
       x.contact?.isBusiness !== y.contact?.isBusiness || x.contact?.isMyContact !== y.contact?.isMyContact ||
       x.contact?.lid !== y.contact?.lid || x.contact?.username !== y.contact?.username ||
+      x.contact?.id !== y.contact?.id || x.contact?.waId !== y.contact?.waId ||
+      x.contact?.language !== y.contact?.language ||
       x.lastMessage?.text !== y.lastMessage?.text || x.lastMessage?.translation !== y.lastMessage?.translation ||
       x.lastMessage?.direction !== y.lastMessage?.direction || x.lastMessage?.createdAt !== y.lastMessage?.createdAt
     ) {
@@ -612,7 +616,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (current) {
       const exact = list.find((c) => c.id === current.id);
       if (exact) {
-        setActiveConv(exact);
+        // Keep the same object when only unrelated list rows changed; Chat
+        // is memoised around this prop and replacing it re-rendered every bubble.
+        setActiveConv((prev) => (prev && sameConversationList([prev], [exact]) ? prev : exact));
         // Use the list's last-message marker as a trigger: if it is newer than the chat pane,
         // pull the newest page immediately (covers missed websocket message.new frames).
         const listLast = exact.lastMessage?.createdAt ?? 0;
@@ -678,6 +684,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     }, wait);
   }, [refreshConversations]);
 
+  /** True only when the chat pane is actually on screen (not behind Settings). */
+  const isChatVisibleForRead = useCallback((conversationId: string) =>
+    !document.hidden && tabRef.current === 'chats' && !settingsOpenRef.current && activeRef.current?.id === conversationId,
+  []);
+
   const readReceiptTimer = useRef(0);
   /** Acknowledges the open chat shortly after it shows an inbound message, so
    *  the badge never climbs while the operator is looking at the conversation. */
@@ -685,12 +696,15 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (readReceiptTimer.current) window.clearTimeout(readReceiptTimer.current);
     readReceiptTimer.current = window.setTimeout(() => {
       readReceiptTimer.current = 0;
+      // Settings (or another tab/fullscreen overlay) may have covered the chat
+      // while the timer was pending: do not mark the customer as read unseen.
+      if (!isChatVisibleForRead(conversationId)) return;
       // Reading this chat clears its desktop notification, even if the toast
       // was never clicked (it used to linger and look like a repeat alert).
       dismissConversationNotifications(conversationId);
       void post(`/conversations/${conversationId}/read`).catch(() => {});
     }, 1200);
-  }, [dismissConversationNotifications]);
+  }, [dismissConversationNotifications, isChatVisibleForRead]);
 
   async function refreshConversationMessages(id: string) {
     if (deletedConversationIds.current.has(id)) return;
@@ -782,7 +796,6 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const requestId = ++listRequestRef.current;
     const refreshId = ++workspaceRefreshRef.current;
     const tokenAtStart = getToken();
     const current = () => refreshId === workspaceRefreshRef.current && tokenAtStart === getToken();
@@ -812,15 +825,13 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     }
     if (next) localStorage.setItem(ACTIVE_ACCOUNT_KEY, next);
     else localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
-    const convs = next
-      ? await get<Conversation[]>(`/conversations?accountId=${encodeURIComponent(next)}`)
-      : [];
-    if (current() && requestId === listRequestRef.current && next === accountRef.current) {
-      const nextConvs = convs.filter((c) => !deletedConversationIds.current.has(c.id));
-      if (next) conversationListCache.current.set(next, nextConvs);
-      setConversations((prev) => (sameConversationList(prev, nextConvs) ? prev : nextConvs));
-      listSnapshotAt.current = Date.now();
-      saveWorkspaceSnapshot(next, accountsRef.current, nextConvs);
+    // Reuse the single-flight list loader: the account effect also calls it on
+    // boot/switch, and a second raw GET here downloaded the whole list twice.
+    if (next) {
+      await refreshConversations(next);
+    } else if (current()) {
+      conversationsRef.current = [];
+      setConversations([]);
     }
     const results = await extras;
     if (current()) {
@@ -1004,10 +1015,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   useEffect(() => {
     const onUnauthorized = () => {
       setTokenState('');
-      clearWorkspace();
+      clearSessionArtifacts(true);
     };
     window.addEventListener('wa:unauthorized', onUnauthorized);
     return () => window.removeEventListener('wa:unauthorized', onUnauthorized);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 把静音会话清单同步给 Android 前台服务：进程被杀后由原生服务弹通知，
@@ -1169,7 +1181,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         if (evt.type === 'message.new' && msg.direction !== 'out') {
           // The chat is on screen, so acknowledge it right away: otherwise the
           // unread badge climbs while the operator is reading the conversation.
-          if (tabRef.current === 'chats' && !document.hidden && activeRef.current?.id === conversationId) {
+          if (isChatVisibleForRead(conversationId)) {
             scheduleReadReceipt(conversationId);
           }
           const conv = conversationsRef.current.find((c) => c.id === evt.conversationId);
@@ -1193,8 +1205,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           // A chat that is currently open and visible is being read right now
           // (the read receipt is scheduled above): never pop a notification for
           // it, even if the browser window is not the focused one.
-          const viewingChat =
-            !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === conversationId;
+          const viewingChat = isChatVisibleForRead(conversationId);
           if (!otherAccount && ((!document.hidden && document.hasFocus()) || viewingChat)) {
             debouncedRefreshList();
             return;
@@ -1223,8 +1234,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         const snapshot = (evt as any).conversation as Conversation | undefined;
         if (snapshot?.id) {
           if (Number(snapshot.unread) === 0) dismissConversationNotifications(snapshot.id);
-          const viewing =
-            !document.hidden && tabRef.current === 'chats' && activeRef.current?.id === snapshot.id;
+          const viewing = isChatVisibleForRead(snapshot.id);
           applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
         }
         debouncedRefreshList();
@@ -1558,11 +1568,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // A notification (or a deep link) may belong to another account. Switch the
     // whole workspace first so the list, contacts and features follow the chat.
     if (conv.accountId && conv.accountId !== accountRef.current) {
-      accountRef.current = conv.accountId;
-      localStorage.setItem(ACTIVE_ACCOUNT_KEY, conv.accountId);
-      setActiveAccount(conv.accountId);
-      setQuery('');
-      setSearchResults([]);
+      selectAccount(conv.accountId);
     }
     const requestId = ++openRequestRef.current;
     const tokenAtStart = getToken();
@@ -1668,7 +1674,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       const currentLastAt = Number(current.lastMessage?.createdAt ?? 0);
       // Never let a late/older confirmation move the preview backwards.
       if (current.lastMessage && incomingAt < currentLastAt && message.direction !== 'out') return list;
-      const viewing = !document.hidden && activeRef.current?.id === current.id;
+      const viewing = isChatVisibleForRead(current.id);
       const updated: Conversation = {
         ...current,
         lastMessage: {
@@ -1790,21 +1796,37 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     try {
       await post('/sync-all', { accountId });
       showToast('ok', `开始同步「${account.name}」的未完成会话…`);
+      if (syncAllTimerRef.current) window.clearInterval(syncAllTimerRef.current);
+      const tokenAtStart = getToken();
       const timer = window.setInterval(async () => {
+        if (getToken() !== tokenAtStart) {
+          window.clearInterval(timer);
+          syncAllTimerRef.current = 0;
+          setSyncing(false);
+          return;
+        }
         try {
-          const status = await get<any>('/sync-all/status');
+          const status = await get<any>(`/sync-all/status?accountId=${encodeURIComponent(accountId)}`);
           if (!status.running) {
             window.clearInterval(timer);
+            syncAllTimerRef.current = 0;
             setSyncing(false);
-            await refreshConversations();
             if (status.accountId && status.accountId !== accountId) return;
+            if (accountRef.current === accountId) await refreshConversations();
             showToast('ok', `同步完成：${status.completed ?? 0}/${status.total ?? 0} 个会话，${status.messages ?? 0} 条消息`);
             notify('同步完成', `${status.completed ?? 0} 个会话 / ${status.messages ?? 0} 条消息`);
           }
-        } catch {
-          /* keep polling */
+        } catch (e: any) {
+          // 401 clears the token and stops the loop on the next tick; other
+          // transient errors keep polling.
+          if (e?.code === 'UNAUTHORIZED' || /登录已失效/.test(String(e?.message ?? ''))) {
+            window.clearInterval(timer);
+            syncAllTimerRef.current = 0;
+            setSyncing(false);
+          }
         }
       }, 1500);
+      syncAllTimerRef.current = timer;
     } catch (e: any) {
       setSyncing(false);
       showToast('err', e.message);
@@ -1813,8 +1835,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
 
   function notify(title: string, body: string, opts?: { seed?: string; conversationId?: string }) {
     // With the foreground service alive, the native side raises the background
-    // notification from the same WS frame. Posting here too would duplicate it.
-    if (keepAliveRunning && document.hidden && opts?.conversationId) return;
+    // notification from the same WS frame. Posting here too would duplicate it
+    // (including incoming calls, which now use call:<id> seeds).
+    if (keepAliveRunning && document.hidden && (opts?.conversationId || opts?.seed?.startsWith('call:'))) return;
     // One alert per call/message: a duplicate WS frame, an activity-poll
     // catch-up, a reload or a second tab must not pop the same alert again.
     const dedupe = Boolean(opts?.seed);
@@ -1930,6 +1953,23 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       if (on) await plugin.start({ serverUrl: getApiBase(), token: getToken() }).catch(() => {});
       if (on) await refreshKeepAliveRunning();
       else await plugin.stop().catch(() => {});
+      if (on) {
+        // Android 13+ needs runtime POST_NOTIFICATIONS permission; without it
+        // both LocalNotifications and the foreground service silently drop
+        // every alert. Ask right after login (user gesture) and report refusal.
+        try {
+          const { LocalNotifications } = await import('@capacitor/local-notifications');
+          const state = await LocalNotifications.checkPermissions();
+          if (state.display !== 'granted') {
+            const asked = await LocalNotifications.requestPermissions();
+            if (asked.display !== 'granted') {
+              showToast('err', '未授予通知权限：请在系统设置 → 应用 → 通知中允许，否则收不到新消息提醒');
+            }
+          }
+        } catch {
+          /* plugin unavailable in browser */
+        }
+      }
     } catch {
       /* ignore */
     }
@@ -1941,6 +1981,13 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     openRequestRef.current++;
     if (listRefreshTimer.current) window.clearTimeout(listRefreshTimer.current);
     listRefreshTimer.current = null;
+    if (readReceiptTimer.current) window.clearTimeout(readReceiptTimer.current);
+    readReceiptTimer.current = 0;
+    if (messageSnapshotTimer.current) window.clearTimeout(messageSnapshotTimer.current);
+    messageSnapshotTimer.current = null;
+    if (syncAllTimerRef.current) window.clearInterval(syncAllTimerRef.current);
+    syncAllTimerRef.current = 0;
+    setSyncing(false);
     activeRef.current = null;
     accountRef.current = '';
     accountsRef.current = [];
@@ -1967,16 +2014,60 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     clearDesktopNotified();
     clearMediaCache();
     clearSnapshots();
+    // Shared-device hygiene: drafts and custom bulk numbers from the previous
+    // operator must not survive logout/401, nor should the old role/account keys.
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('wa_draft:') || key.startsWith('wa_bulk_custom:')) localStorage.removeItem(key);
+      }
+      localStorage.removeItem('wa_role');
+      localStorage.removeItem('wa_staff_account');
+      localStorage.removeItem('wa_active_account');
+      localStorage.removeItem('wa-crm-list-width');
+    } catch {
+      /* storage unavailable */
+    }
+    if (Capacitor.isNativePlatform()) {
+      void import('@capacitor/local-notifications')
+        .then(({ LocalNotifications }) => LocalNotifications.removeAllDeliveredNotifications())
+        .catch(() => {});
+    }
     setSettingsOpen(false);
     setTab('chats');
   }
 
-  function logout() {
-    void setKeepAlive(false).catch(() => {});
+  /** Everything that must disappear when the login ends (logout or 401). */
+  function clearSessionArtifacts(stopNative: boolean) {
+    if (stopNative) void setKeepAlive(false).catch(() => {});
     clearMediaTicket();
+    clearWorkspace();
+  }
+
+  function logout() {
+    const tokenNow = getToken();
+    // Revoke the server-side session before forgetting the token so a copy of
+    // an old token cannot keep reading media or revive KeepAlive.
+    if (tokenNow) {
+      const base = getApiBase();
+      void fetch(`${base}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenNow}`, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
+    clearSessionArtifacts(true);
     setToken(null);
     setTokenState('');
-    clearWorkspace();
+  }
+
+  /** Admin: revoke every administrator session (lost laptop / shared browser). */
+  async function logoutAllDevices() {
+    try {
+      await post('/auth/logout-all');
+      logout();
+    } catch (e: any) {
+      showToast('err', e.message);
+    }
   }
 
   const filtered = useMemo(() => {
@@ -2265,6 +2356,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           onClose={() => setSettingsOpen(false)}
           onRefresh={refreshAll}
           onLogout={logout}
+          onLogoutAll={logoutAllDevices}
           onToast={showToast}
           registerBack={registerBack}
         />

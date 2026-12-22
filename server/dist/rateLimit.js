@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { verifyToken } from './auth.js';
 const MAX_BUCKETS = 50_000;
 export function createRateLimiter({ max = 1200, windowMs = 60_000 } = {}) {
     const buckets = new Map();
@@ -35,31 +36,27 @@ export function createRateLimiter({ max = 1200, windowMs = 60_000 } = {}) {
         };
     };
 }
-function clientKey(headers, ip, trustProxy) {
+function clientKey(headers, ip) {
     const raw = headers.authorization;
     const value = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof value === 'string' && value.startsWith('Bearer ') && value.length > 12) {
-        return `t:${createHash('sha256').update(value).digest('hex').slice(0, 20)}`;
-    }
-    if (trustProxy) {
-        const forwarded = headers['x-forwarded-for'];
-        const first = String(Array.isArray(forwarded) ? forwarded[0] : forwarded ?? '')
-            .split(',')[0]
-            .trim();
-        if (first)
-            return `i:${first}`;
+    // Only a genuinely signed token gets its own bucket. Hashing arbitrary
+    // `Bearer anything` values would let an anonymous client rotate fake tokens
+    // and bypass the per-IP limit entirely.
+    if (typeof value === 'string' && value.startsWith('Bearer ')) {
+        const token = value.slice(7);
+        if (verifyToken(token))
+            return `t:${createHash('sha256').update(token).digest('hex').slice(0, 20)}`;
     }
     return `i:${ip || 'unknown'}`;
 }
 /** Installs the limiter as an onRequest hook. Static files and webhooks are exempt. */
 export function registerRateLimit(app, options = {}) {
     const limiter = createRateLimiter(options);
-    const trustProxy = Boolean(options.trustProxy);
     app.addHook('onRequest', async (req, reply) => {
         const url = req.raw.url ?? '';
         if (!url.startsWith('/api/') || url.startsWith('/api/webhooks/'))
             return;
-        const key = clientKey(req.headers, req.ip, trustProxy);
+        const key = clientKey(req.headers, req.ip);
         const result = limiter(key);
         reply.header('X-RateLimit-Limit', String(result.limit));
         reply.header('X-RateLimit-Remaining', String(result.remaining));

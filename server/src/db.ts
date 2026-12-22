@@ -205,6 +205,18 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
+CREATE TABLE IF NOT EXISTS staff_settings (
+  staff_user_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (staff_user_id, key)
+);
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at INTEGER NOT NULL
+);
 `;
 
 /**
@@ -299,6 +311,8 @@ function migrate(db: DatabaseSync): void {
   add('conversations', 'sync_total', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'sync_fetched', 'INTEGER NOT NULL DEFAULT 0');
   add('conversations', 'last_synced_at', 'INTEGER');
+  add('conversations', 'mute_expiration', 'INTEGER NOT NULL DEFAULT 0');
+  add('conversations', 'chat_updated_at', 'INTEGER NOT NULL DEFAULT 0');
   // v0.9.97: read watermark (highest inbound rowid already read) so background
   // catch-up polls can tell an unread new message from one already read.
   add('conversations', 'read_rowid', 'INTEGER NOT NULL DEFAULT 0');
@@ -350,6 +364,9 @@ function migrate(db: DatabaseSync): void {
     db.exec('CREATE INDEX IF NOT EXISTS idx_messages_account_chat ON messages(account_id, wa_chat_id, created_at)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_messages_account_created ON messages(account_id, created_at)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_conversations_account_last ON conversations(account_id, last_message_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_templates_owner ON templates(owner)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_staff_users_account ON staff_users(account_id)');
+    db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (1, 'baseline+2026-12', ?)").run(Date.now());
   } catch {
     /* index creation is best effort */
   }
@@ -427,10 +444,10 @@ function migrate(db: DatabaseSync): void {
 }
 
 function seedIfEmpty(db: DatabaseSync): void {
-  // Demo data (mock account + sample chats + sample scripts) keeps the local
-  // dev experience instant, but should never appear on a real deployment.
-  // Set SEED_DEMO=0 in .env for production.
-  if ((process.env.SEED_DEMO ?? '1') === '0') return;
+  // Demo data (mock account + sample chats + sample scripts) must be opted in:
+  // an accidental mock account also enables /api/dev/simulate. Set SEED_DEMO=1
+  // for local development/demo only.
+  if (process.env.SEED_DEMO !== '1') return;
   const row = db.prepare('SELECT COUNT(*) AS n FROM accounts').get() as { n: number };
   if (row.n > 0) return;
 

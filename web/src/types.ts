@@ -147,6 +147,10 @@ export interface SettingsInfo {
   /** Admin-only gateway defaults every new OpenWA account inherits. */
   gatewayBaseUrl?: string;
   gatewayApiKey?: string;
+  hasAccessKey?: boolean;
+  accessKeyHint?: string;
+  hasGatewayApiKey?: boolean;
+  gatewayApiKeyHint?: string;
   /** Admin switch: staff-added scripts sync into the admin's view. */
   staffTemplatesSync?: boolean;
 }

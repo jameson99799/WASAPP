@@ -33,7 +33,17 @@ function httpsOptions(): { cert: Buffer; key: Buffer } | undefined {
 }
 
 const tls = httpsOptions();
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 30 * 1024 * 1024, ...(tls ? { https: tls } : {}) });
+// Behind nginx the socket peer is 127.0.0.1 for every client: without
+// trustProxy req.ip is shared by everyone and five bad logins from anyone lock
+// every account out for 15 minutes. Only trust the proxy hop when the operator
+// explicitly declares the deployment (TRUST_PROXY=1 + nginx overwriting XFF).
+const trustProxy: string[] | false = process.env.TRUST_PROXY === '1' ? ['127.0.0.1', '::1'] : false;
+const app = Fastify({
+  logger: { level: process.env.LOG_LEVEL ?? 'info' },
+  bodyLimit: 30 * 1024 * 1024,
+  trustProxy,
+  ...(tls ? { https: tls } : {}),
+});
 // Node closes idle keep-alive connections after 5 s by default, which already
 // covers the 3–4 s activity/chat polls. Keeping sockets longer is opt-in: on
 // some proxy setups a long server idle timeout interacts badly with the proxy's
@@ -139,7 +149,6 @@ app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, 
 registerRateLimit(app, {
   max: Number(process.env.API_RATE_LIMIT_MAX) > 0 ? Number(process.env.API_RATE_LIMIT_MAX) : 1200,
   windowMs: Number(process.env.API_RATE_LIMIT_WINDOW_MS) > 0 ? Number(process.env.API_RATE_LIMIT_WINDOW_MS) : 60_000,
-  trustProxy: process.env.TRUST_PROXY === '1',
 });
 
 // Auth guard: everything under /api except login + webhooks needs a Bearer
@@ -259,7 +268,7 @@ app.addHook('onSend', async (_req, reply, payload) => {
         "media-src 'self' data: blob:",
         "style-src 'self' 'unsafe-inline'",
         "script-src 'self' 'wasm-unsafe-eval'",
-        "connect-src 'self' ws: wss: http: https:",
+        "connect-src 'self' ws: wss:",
         "font-src 'self' data:",
         "frame-ancestors 'self'",
         "base-uri 'self'",
@@ -272,24 +281,37 @@ app.addHook('onSend', async (_req, reply, payload) => {
 
 restoreSyncJobs();
 recoverInterruptedBulkRuns();
-// A default access key / token secret means anybody who reads the repo can
-// log in (or forge a token). Local development keeps working because the
-// default only binds to loopback in practice; a public interface refuses to
-// start with them instead of quietly exposing a known key.
+// Weak/default secrets mean anybody who reads the repo can log in or forge a
+// token. Never judge only by host: a loopback listener behind nginx is public.
+// Check length + known placeholder values for every non-dev deployment; local
+// development on loopback keeps working when both values are the built-in dev defaults.
 const loopbackHost = ['127.0.0.1', 'localhost', '::1'].includes(config.host);
-const defaultSecrets = [
-  config.accessKey === 'dev-key' ? 'ACCESS_KEY 仍是默认值 dev-key' : '',
-  config.tokenSecret === 'wa-crm-local-secret-change-me' ? 'TOKEN_SECRET 仍是默认值' : '',
-].filter(Boolean);
-if (!loopbackHost && defaultSecrets.length > 0) {
+const knownWeak = new Set([
+  'dev-key',
+  'change-me',
+  'please-change-me',
+  'change-me-to-a-random-string',
+  'wa-crm-local-secret-change-me',
+  'changeme',
+  'secret',
+]);
+const publicBase = String(config.publicBaseUrl ?? '');
+const publicExposed =
+  !loopbackHost ||
+  process.env.NODE_ENV === 'production' ||
+  process.env.TRUST_PROXY === '1' ||
+  Boolean(publicBase && !/^https?:\/\/(127\.|localhost|\[::1\])/i.test(publicBase));
+const weakAccess = config.accessKey.length < 16 || knownWeak.has(config.accessKey);
+const weakToken = config.tokenSecret.length < 32 || knownWeak.has(config.tokenSecret);
+if (publicExposed && (weakAccess || weakToken)) {
   app.log.error(
-    `拒绝启动：${defaultSecrets.join('；')}。请在 .env 或 systemd 环境变量里设置随机强密钥（ACCESS_KEY 至少 16 位，TOKEN_SECRET 至少 32 位），或设置 HOST=127.0.0.1 只允许本机访问。`,
+    `拒绝启动：访问密钥须至少 16 位、TOKEN_SECRET 须至少 32 位且不能使用示例/默认值（ACCESS_KEY=${weakAccess ? '太短或默认' : 'ok'}，TOKEN_SECRET=${weakToken ? '太短或默认' : 'ok'}）。请在 .env 或 systemd 环境变量里设置随机强密钥（openssl rand -hex 24），或仅在本地开发设置 ALLOW_DEV_SECRETS=1。`,
   );
   process.exit(1);
 }
 
 await app.listen({ port: config.port, host: config.host });
-app.log.info(`WA 客服台 API ready: ${tls ? 'https' : 'http'}://localhost:${config.port}  (access key: ${(config.accessKey ?? '').slice(0, 3)}***)`);
+app.log.info(`WA 客服台 API ready: ${tls ? 'https' : 'http'}://localhost:${config.port}`);
 void ensureWebhooks()
   .then((n) => {
     if (n > 0) app.log.info(`webhooks refreshed for ${n} OpenWA account(s)`);

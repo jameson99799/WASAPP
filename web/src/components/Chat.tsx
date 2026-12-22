@@ -15,7 +15,7 @@ import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind, cachedMediaPreview } from './MediaInline';
 import { MessageList } from './MessageList';
-import { DocPreview } from './DocPreview';
+
 import { useStableCallback } from '../useStableCallback';
 import {
   Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconLink, IconMic, IconPaperclip, IconPin, IconPlus, IconRefresh, IconSearch, IconSend, IconSpark, IconTrash, IconX,
@@ -71,6 +71,10 @@ interface PendingAttachment {
 }
 
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|heic|heif|avif)$/i;
+const EMPTY_PARTICIPANTS: GroupParticipant[] = [];
+const EMPTY_SENDER_MAP: Record<string, any> = {};
+// PDF/DOCX/XLSX preview pulls in mammoth/pdfjs/xlsx; load it only when opened.
+import { DocPreview } from './DocPreview';
 const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|avi|3gp)$/i;
 const AUDIO_EXT = /\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|flac|webm)$/i;
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
@@ -171,6 +175,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const [attachOpen, setAttachOpen] = useState(false);
   // Voice message recording (WhatsApp-style mic next to the input).
   const [recording, setRecording] = useState(false);
+  const recordingRef = useRef(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [sendingVoice, setSendingVoice] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -280,6 +285,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   });
   const highlightTimer = useRef<number | null>(null);
   const searchTimer = useRef<number | null>(null);
+  const searchSeqRef = useRef(0);
   /** Draft text + translated preview survives switching chats (and reloads). */
   const draftConvRef = useRef(conversation.id);
   const draftLoadedRef = useRef(false);
@@ -343,6 +349,8 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     };
   }
   const activeConvIdRef = useRef(conversation.id);
+  const textRef = useRef(text);
+  textRef.current = text;
 
   useEffect(() => {
     activeConvIdRef.current = conversation.id;
@@ -666,9 +674,17 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           // to 30 s, so a 5 s tick picks the retry up as soon as it starts.
           timer = window.setTimeout(() => void load(attempt + 1), d.refreshing ? 1600 : 5000);
         }
-      } catch {
-        if (!cancelled && attempt < 4) {
+      } catch (e: any) {
+        if (cancelled) return;
+        if (attempt < 4) {
           timer = window.setTimeout(() => void load(attempt + 1), 1800);
+        } else {
+          // Give up after retries but surface the error card with a Retry
+          // button instead of spinning "正在读取群成员…" forever.
+          setDetails((prev: any) => ({
+            ...(prev ?? { isGroup: true, participants: [], senderPhones: {}, senderAvatars: {} }),
+            error: String(e?.message ?? '群资料读取失败'),
+          }));
         }
       }
     };
@@ -855,22 +871,28 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   async function runChatSearch(query: string) {
     const q = query.trim();
     if (!q) {
+      searchSeqRef.current += 1;
       setSearchHits([]);
+      setSearchBusy(false);
       return;
     }
     const convId = conversation.id;
+    const seq = ++searchSeqRef.current;
     setSearchBusy(true);
     try {
       const hits = await get<Message[]>(
         `/conversations/${convId}/search?q=${encodeURIComponent(q)}`,
       );
-      // A slow response from the previous chat must not fill this chat's panel.
-      if (activeConvIdRef.current !== convId) return;
+      // A slow response from an older query or previous chat must not fill
+      // this panel with stale hits.
+      if (activeConvIdRef.current !== convId || seq !== searchSeqRef.current) return;
       setSearchHits(Array.isArray(hits) ? hits : []);
-    } catch {
-      if (activeConvIdRef.current === convId) setSearchHits([]);
+    } catch (e: any) {
+      if (activeConvIdRef.current === convId && seq === searchSeqRef.current) {
+        onToast('err', e?.message ?? '搜索失败，请重试');
+      }
     } finally {
-      setSearchBusy(false);
+      if (seq === searchSeqRef.current) setSearchBusy(false);
     }
   }
 
@@ -1291,13 +1313,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     setBusy('translate');
     setError('');
     const convId = conversation.id;
+    const sourceText = text;
     // Capture whether a translation was already on screen: `preview` is null in
     // this render, so reading it after the awaits would always be falsy.
     const hadPreview = Boolean(preview);
-    // The stream may outlive this conversation; every setPreview below must be
-    // ignored once the operator has switched chats, otherwise chat A's
-    // translation lands in chat B's composer.
-    const stillHere = () => activeConvIdRef.current === convId;
+    // The stream may outlive this conversation OR the draft may be edited while
+    // it runs; stale/partial output must never attach to newer text.
+    const stillHere = () => activeConvIdRef.current === convId && textRef.current === sourceText;
     const setPreviewSafe = (value: string) => {
       if (stillHere()) setPreview(value);
     };
@@ -1325,7 +1347,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         target,
         noCache: hadPreview,
       });
-      setPreviewSafe(result.text);
+      if (stillHere()) setPreview(result.text);
     };
     try {
       let streamed = false;
@@ -1349,6 +1371,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         let buffer = '';
         let finalText = '';
         let streamError = '';
+        let completed = false;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1364,7 +1387,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                 streamed = true;
                 setPreviewSafe(payload.partial);
               }
-              if (payload.done && typeof payload.text === 'string') finalText = payload.text;
+              if (payload.done && typeof payload.text === 'string') {
+                finalText = payload.text;
+                completed = true;
+              }
               if (payload.error) streamError = String(payload.error);
             } catch {
               /* ignore keepalive */
@@ -1372,7 +1398,10 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           }
         }
         if (streamError) throw new Error(streamError);
-        if (!streamed && !finalText) throw new Error('stream empty');
+        if (!finalText && !streamed) throw new Error('stream empty');
+        // A clean EOF without a `done` frame means a proxy cut the stream: a
+        // half translation must never be offered as the send-ready preview.
+        if (!finalText && !completed) throw new Error('译文未完成，请重试');
         if (finalText) setPreviewSafe(finalText);
       } catch (streamError: any) {
         // Android WebView / proxies can refuse or buffer SSE. Always fall back to the plain API.
@@ -1384,9 +1413,13 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       }
       if (hadPreview && stillHere()) onToast('ok', '已重新翻译');
     } catch (e: any) {
-      if (stillHere()) setError(e.message ?? '翻译失败');
+      if (activeConvIdRef.current === convId && textRef.current === sourceText) {
+        // Never leave a partial/stale translation sendable after a failure.
+        setPreview(null);
+        setError(e.message ?? '翻译失败');
+      }
     } finally {
-      setBusy(null);
+      if (activeConvIdRef.current === convId) setBusy(null);
     }
   }
 
@@ -1775,6 +1808,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     recorderRef.current = null;
     opusRecorderRef.current = null;
     opusStopRef.current = null;
+    recordingRef.current = false;
     setRecording(false);
     setRecordSeconds(0);
   }
@@ -1849,6 +1883,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       // Prefer the on-device Ogg/Opus encoder: the produced bytes are a real
       // WhatsApp voice note, and no gateway ffmpeg/transcoder is required.
       let opusStarted = false;
+      let pendingRec: any = null;
       try {
         const module: any = await import('opus-recorder');
         const Recorder = module.default ?? module;
@@ -1870,6 +1905,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               autoGainControl: true,
             },
           });
+          pendingRec = rec;
           opusDataRef.current = null;
           const stopped = new Promise<Blob | null>((resolve) => {
             rec.ondataavailable = (data: ArrayBuffer) => {
@@ -1880,18 +1916,30 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           // If the encoder worker cannot start (older WebView, blocked
           // WebAssembly, missing worker file), do not sit here forever:
           // fall through to MediaRecorder and let the server normalise it.
-          await Promise.race([
-            rec.start(),
-            new Promise((_, reject) => window.setTimeout(() => reject(new Error('encoder-start-timeout')), 4000)),
-          ]);
+          let startTimer = 0;
+          try {
+            await Promise.race([
+              rec.start(),
+              new Promise((_, reject) => {
+                startTimer = window.setTimeout(() => reject(new Error('encoder-start-timeout')), 4000);
+              }),
+            ]);
+          } finally {
+            window.clearTimeout(startTimer);
+          }
           opusRecorderRef.current = rec;
+          pendingRec = null;
           opusStopRef.current = stopped;
           opusStarted = true;
         }
       } catch {
-        // No WebAssembly/worker/support (or start timed out): release any
-        // half-started encoder and fall back to MediaRecorder — the server
-        // always normalises voice notes to WhatsApp's Ogg/Opus shape.
+        // No WebAssembly/worker/support (or start timed out): release the local
+        // recorder even though the ref was not assigned yet.
+        try {
+          pendingRec?.close?.();
+        } catch {
+          /* ignore */
+        }
         try {
           opusRecorderRef.current?.close?.();
         } catch {
@@ -1929,13 +1977,14 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
       recordStartAtRef.current = Date.now();
       setRecordSeconds(0);
+      recordingRef.current = true;
       setRecording(true);
       if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = window.setInterval(() => {
         const secs = Math.floor((Date.now() - recordStartAtRef.current) / 1000);
         setRecordSeconds(secs);
         // WhatsApp caps a voice note at 5 minutes: stop and send automatically.
-        if (secs >= 300) void finishVoiceRecording();
+        if (secs >= 300 && recordingRef.current) void finishVoiceRecording();
       }, 250);
     } catch (e: any) {
       const state = Capacitor.isNativePlatform() ? 'unknown' : await microphonePermissionState();
@@ -1947,7 +1996,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   async function finishVoiceRecording() {
     const opus = opusRecorderRef.current;
     const media = recorderRef.current;
-    if ((!opus && !media) || !recording) return;
+    if ((!opus && !media) || (!recording && !recordingRef.current)) return;
     const durationMs = Math.max(0, Date.now() - recordStartAtRef.current);
     let blob: Blob | null = null;
     let mime = '';
@@ -2316,6 +2365,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         for (const att of items) form.append('files', att.file, att.file.name || 'image');
         if (caption) form.append('caption', caption);
         if (reply) form.append('replyToWaId', reply.waMessageId);
+        // Stable across retries of this same pending batch: OpenWA replays the
+        // first album instead of sending every photo twice after a timeout.
+        form.append('clientId', `album-${items[0].id}`);
         await rawPostMedia(`/conversations/${conversation.id}/album`, form);
         sentAny = true;
       } else {
@@ -2332,7 +2384,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             form.append('file', att.file, att.file.name || 'file');
             // Idempotency-Key for the gateway: a retry of this upload replays the
             // first send instead of delivering the file twice.
-            form.append('clientId', `media-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${i}`);
+            form.append('clientId', att.id);
             if (!sentAny && caption) form.append('caption', caption);
             if (!sentAny && reply) form.append('replyToWaId', reply.waMessageId);
             await rawPostMedia(`/conversations/${conversation.id}/media`, form);
@@ -2598,7 +2650,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   const currentDraft = conversation.draftLang ?? '';
   const missingDraft = currentDraft && currentDraft !== 'contact' && !draftChoices.includes(currentDraft);
   const regionClock = region ? localTime(region.tz) : '';
-  const participants: GroupParticipant[] = details?.participants ?? [];
+  const participants: GroupParticipant[] = details?.participants ?? EMPTY_PARTICIPANTS;
   const presenceText = (() => {
     // The live presence.update websocket event is authoritative; the polled
     // snapshot can be up to 30s stale and used to stick as "正在输入…".
@@ -2704,6 +2756,16 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   };
   const receiptStatusLabel = (status: string) =>
     status === 'read' ? '已读' : status === 'played' ? '已播放' : status === 'delivered' ? '已送达' : status;
+
+  // Stable handler identities for the memoised message list: ordinary function
+  // declarations get a new identity every render, which defeated memo() and
+  // re-rendered every bubble on each composer keystroke.
+  const openSenderStable = useStableCallback(openSender);
+  const openMediaStable = useStableCallback(openMedia);
+  const transcribeStable = useStableCallback(transcribe);
+  const translateOneStable = useStableCallback(translateOne);
+  const showVoiceTranslationStable = useStableCallback(showVoiceTranslation);
+  const reactStable = useStableCallback(react);
 
   return (
     <section className="chat">
@@ -2873,20 +2935,20 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
           accountId={conversation.accountId}
           isGroup={conversation.isGroup}
           participants={participants}
-          senderPhones={details?.senderPhones ?? {}}
-          senderAvatars={details?.senderAvatars ?? {}}
+          senderPhones={details?.senderPhones ?? EMPTY_SENDER_MAP}
+          senderAvatars={details?.senderAvatars ?? EMPTY_SENDER_MAP}
           autoImages={settings.autoLoadImages}
           autoVideos={settings.autoLoadVideos}
           autoAudio={settings.autoLoadAudio}
           transcribing={transcribing}
           translating={translating}
           reactFor={reactFor}
-          onSenderClick={openSender}
-          onOpenMedia={openMedia}
-          onTranscribe={transcribe}
-          onTranslate={translateOne}
-          onVoiceTranslate={showVoiceTranslation}
-          onReact={react}
+          onSenderClick={openSenderStable}
+          onOpenMedia={openMediaStable}
+          onTranscribe={transcribeStable}
+          onTranslate={translateOneStable}
+          onVoiceTranslate={showVoiceTranslationStable}
+          onReact={reactStable}
           onReply={handleReply}
           onMenu={handleMenu}
           onTicks={handleTicks}
@@ -3126,7 +3188,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
               type="button"
               className="send-btn"
               disabled={sendingAttachments || sendingVoice || busy !== null || (pendingAttachments.length === 0 && !text.trim())}
-              onClick={() => void (pendingAttachments.length > 0 ? sendPendingAttachments() : doSend())}
+              onClick={() => void sendOrTranslate()}
               aria-label="发送"
               title={pendingAttachments.length > 0 ? '发送附件' : '发送'}
             >

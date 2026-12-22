@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { get, post } from '../api';
 import type { Account, ContactListItem, Conversation } from '../types';
 import { contactTitle, formatPhone } from '../contact';
@@ -61,6 +61,8 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
   const [contacts, setContacts] = useState<ContactListItem[]>(() => contactsCache.get(accountId)?.list ?? []);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const loadSeq = useRef(0);
   const [createOpen, setCreateOpen] = useState(false);
   const [groupForm, setGroupForm] = useState({ name: '', participants: '' });
   const [createError, setCreateError] = useState('');
@@ -164,7 +166,9 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
 
   async function load(syncDirectory = false, force = false) {
     if (!accountId) return;
+    const seq = ++loadSeq.current;
     setLoading(true);
+    setLoadError('');
     try {
       let list: ContactListItem[];
       if (syncDirectory) {
@@ -179,12 +183,14 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
         }
         list = await get<ContactListItem[]>(`/contacts?accountId=${encodeURIComponent(accountId)}`);
       }
+      if (seq !== loadSeq.current) return;
       contactsCache.set(accountId, { list, at: Date.now() });
       setContacts(list);
-    } catch {
-      /* keep the old list */
+      setLoadError('');
+    } catch (e: any) {
+      if (seq === loadSeq.current) setLoadError(e?.message ?? '联系人读取失败');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }
 
@@ -300,7 +306,14 @@ function AccountContacts({ accounts, onOpen, onOpenConversationFromCheck, onAcco
         ))}
 
         {loading && <p className="muted center" style={{ padding: 16 }}>正在读取联系人…</p>}
-        {filtered.length === 0 && !loading && (
+        {loadError && !loading && (
+          <div className="empty-list">
+            <p>联系人读取失败</p>
+            <p className="muted">{loadError}</p>
+            <button className="btn btn-ghost" onClick={() => load(false, true)}>重试</button>
+          </div>
+        )}
+        {filtered.length === 0 && !loading && !loadError && (
           <div className="empty-list">
             <p>还没有联系人</p>
             <p className="muted">点右上角刷新按钮，从 OpenWA 拉取通讯录</p>

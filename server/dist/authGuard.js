@@ -12,13 +12,15 @@ export function registerAuthGuard(app) {
         const url = req.raw.url ?? '';
         if (!url.startsWith('/api/'))
             return;
-        if (url.startsWith('/api/auth/login') ||
-            url.startsWith('/api/webhooks/') ||
-            url.startsWith('/api/public-config') ||
-            url.startsWith('/api/version')) {
+        const pathname = url.split('?')[0];
+        // Exact exceptions only: a startsWith('/api/auth/login') would silently
+        // exempt any future route such as /api/auth/login-as-admin.
+        if (pathname === '/api/auth/login' ||
+            pathname === '/api/public-config' ||
+            pathname === '/api/version' ||
+            /^\/api\/webhooks\/[^/]+\/[^/]+$/.test(pathname)) {
             return;
         }
-        const pathname = url.split('?')[0];
         const ticket = req.query?.ticket;
         const ticketAllowed = pathname === '/api/avatar' ||
             pathname === '/api/media-ticket' ||

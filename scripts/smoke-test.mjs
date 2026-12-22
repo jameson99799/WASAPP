@@ -23,18 +23,24 @@ check('accounts', Array.isArray(accounts) && accounts.length > 0, `${accounts.le
 const convs = await fetch(`${base}/api/conversations`, { headers }).then((r) => r.json());
 check('conversations', Array.isArray(convs), `${convs.length} conversation(s)`);
 
-if (convs[0]) {
-  const waChatId = `${convs[0].contact.waId}@c.us`;
-  const before = await fetch(`${base}/api/conversations/${convs[0].id}/messages`, { headers }).then((r) => r.json());
+const mockAccount = accounts.find((a) => a.provider === 'mock');
+const targetConv = mockAccount ? convs.find((c) => c.accountId === mockAccount.id) : undefined;
+if (!mockAccount) {
+  console.log('SKIP  mutating send checks (no mock account; refusing to message real customers without --allow-send)');
+} else if (!targetConv) {
+  console.log('SKIP  mutating send checks (mock account has no conversation)');
+} else {
+  const waChatId = `${targetConv.contact.waId}@c.us`;
+  const before = await fetch(`${base}/api/conversations/${targetConv.id}/messages`, { headers }).then((r) => r.json());
   const sim = await fetch(`${base}/api/dev/simulate`, {
-    method: 'POST', headers, body: JSON.stringify({ text: 'Smoke test message', waChatId, contactName: convs[0].contact.name }),
+    method: 'POST', headers, body: JSON.stringify({ text: 'Smoke test message', waChatId, contactName: targetConv.contact.name }),
   }).then((r) => r.json());
   check('simulate incoming', Boolean(sim.messageId));
   await new Promise((r) => setTimeout(r, 1500));
-  const after = await fetch(`${base}/api/conversations/${convs[0].id}/messages`, { headers }).then((r) => r.json());
+  const after = await fetch(`${base}/api/conversations/${targetConv.id}/messages`, { headers }).then((r) => r.json());
   check('message stored', after.length === before.length + 1, `${before.length} -> ${after.length}`);
 
-  const sent = await fetch(`${base}/api/conversations/${convs[0].id}/messages`, {
+  const sent = await fetch(`${base}/api/conversations/${targetConv.id}/messages`, {
     method: 'POST', headers, body: JSON.stringify({ text: 'Smoke test reply' }),
   }).then((r) => r.json());
   check('send message', sent.direction === 'out', sent.id ?? sent.error);

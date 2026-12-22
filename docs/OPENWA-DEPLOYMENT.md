@@ -71,10 +71,10 @@ MEDIA_CACHE_MAX_BYTES=4294967296
 ## 6. 备份
 
 ```bash
-cd ~/WASAPP/wa-crm
-node scripts/backup.mjs --media --keep 14
-# 放进 crontab：每天 03:00
-# 0 3 * * * cd /home/ubuntu/WASAPP/wa-crm && node scripts/backup.mjs --media --keep 14
+cd ~/WASAPP
+/opt/node24/bin/node scripts/backup.mjs --media --keep 14
+# 放进 crontab（每天 03:00；必须用 Node 24 的绝对路径）
+# 0 3 * * * /opt/node24/bin/node /home/ubuntu/WASAPP/scripts/backup.mjs --media --keep 14
 ```
 
 数据库用 SQLite `VACUUM INTO` 做一致性快照，备份后会执行 `quick_check`。
