@@ -2327,6 +2327,7 @@ export async function registerRoutes(app) {
             timeColor: pref('time_color', '#667781'),
             chatSyncLimit: Number(pref('chat_sync_limit', '500')) || 500,
             translateHotkey: pref('translate_hotkey', 'F4'),
+            editPreviewHotkey: pref('edit_preview_hotkey', 'F2'),
             hotkeyRepeatSeconds: Number(pref('hotkey_repeat_seconds', '5')) || 5,
             // Secrets are never shipped in the general settings payload; the admin
             // UI fetches them explicitly via /api/settings/secrets (audited).
@@ -2361,7 +2362,7 @@ export async function registerRoutes(app) {
     });
     const STAFF_SETTING_FIELDS = new Set([
         'autoTranslateInbound', 'autoLoadImages', 'autoLoadVideos', 'autoLoadAudio',
-        'draftLangs', 'timeColor', 'chatSyncLimit', 'translateHotkey', 'hotkeyRepeatSeconds',
+        'draftLangs', 'timeColor', 'chatSyncLimit', 'translateHotkey', 'editPreviewHotkey', 'hotkeyRepeatSeconds',
     ]);
     app.put('/api/settings', async (req, reply) => {
         const staffScope = isStaff(req);
@@ -2421,6 +2422,12 @@ export async function registerRoutes(app) {
             const key = body.translateHotkey.trim().toUpperCase();
             if (/^F([1-9]|1[0-2])$/.test(key) || key === '') {
                 setPref('translate_hotkey', key || 'F4');
+            }
+        }
+        if (typeof body.editPreviewHotkey === 'string') {
+            const key = body.editPreviewHotkey.trim().toUpperCase();
+            if (/^F([1-9]|1[0-2])$/.test(key) || key === '') {
+                setPref('edit_preview_hotkey', key || 'F2');
             }
         }
         if (typeof body.hotkeyRepeatSeconds === 'number' && Number.isFinite(body.hotkeyRepeatSeconds)) {
@@ -4329,8 +4336,8 @@ export async function registerRoutes(app) {
         }
         const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
         return {
-            version: '0.9.123',
-            versionCode: 171,
+            version: '0.9.124',
+            versionCode: 172,
             apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
             apkHosted: Boolean(file),
             ...(apkSize ? { apkSize, apkSha256 } : {}),

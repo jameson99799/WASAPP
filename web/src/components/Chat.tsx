@@ -1481,6 +1481,27 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     });
   }
 
+  // Configurable F1–F12 shortcut for the "编辑" preview button. Works while the
+  // textarea has focus and after clicking the translate button (focus on a
+  // button/body), but never steals keys from Settings, sheets or the viewer.
+  useEffect(() => {
+    if (!preview || busy !== null || readOnly) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!preview || busy !== null || readOnly || e.defaultPrevented || e.repeat) return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const hotkey = (settings.editPreviewHotkey || 'F2').trim().toUpperCase();
+      if (!/^F([1-9]|1[0-2])$/.test(hotkey)) return;
+      if (e.key.toUpperCase() !== hotkey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.settings-page, .sheet, .media-viewer')) return;
+      e.preventDefault();
+      editPreview();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preview, busy, readOnly, settings.editPreviewHotkey]);
+
   /**
    * Switches the draft translation language. Choosing "跟随对方" asks the
    * server to infer the customer's language from what they actually wrote
@@ -1797,6 +1818,12 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   }
 
   function onComposerKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    const editHotkey = (settings.editPreviewHotkey || 'F2').trim().toUpperCase();
+    if (preview && e.key.toUpperCase() === editHotkey && /^F([1-9]|1[0-2])$/.test(editHotkey)) {
+      e.preventDefault();
+      editPreview();
+      return;
+    }
     const hotkey = (settings.translateHotkey || '').toUpperCase();
     if (hotkey && e.key.toUpperCase() === hotkey && /^F\d/.test(e.key.toUpperCase())) {
       e.preventDefault();
@@ -3392,7 +3419,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                 className="btn-mini preview-edit-btn"
                 disabled={busy !== null || sendingAttachments}
                 onClick={editPreview}
-                title="把译文填入输入框，修改后再发送"
+                title={`编辑译文（${settings.editPreviewHotkey || 'F2'}）：把译文填入输入框，修改后再发送`}
                 aria-label="编辑译文"
               >
                 <IconEdit size={13} /> 编辑

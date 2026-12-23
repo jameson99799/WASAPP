@@ -133,6 +133,13 @@ test('staff cannot reach admin surfaces but can run its own account', async () =
   assert.equal(settings.json().serverAddress, undefined);
   assert.equal((await app.inject({ method: 'PUT', url: '/api/settings', payload: { accessKey: 'hacked' }, headers: h })).statusCode, 403);
   assert.equal((await app.inject({ method: 'PUT', url: '/api/settings', payload: { timeColor: '#123456' }, headers: h })).statusCode, 200);
+  // The configurable translation-edit shortcut defaults to F2 and is persisted per user.
+  assert.equal(settings.json().editPreviewHotkey, 'F2');
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/settings', payload: { editPreviewHotkey: 'F9' }, headers: h })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/settings', headers: h })).json().editPreviewHotkey, 'F9');
+  // Invalid values are ignored (keeps the saved F9).
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/settings', payload: { editPreviewHotkey: 'Ctrl+K' }, headers: h })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/settings', headers: h })).json().editPreviewHotkey, 'F9');
 });
 
 test('websocket fanout filters other accounts away from staff clients', async () => {

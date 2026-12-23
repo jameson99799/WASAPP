@@ -1494,3 +1494,16 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK **0.9.123 / code 171**，minSdk 26 / targetSdk 34，沿用原签名（V2，证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,613,402** 字节，SHA-256 `A8F6DAE94F4AB909C756A3B335184BC3C3865323B432BB611F614A8E8CB927F6`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
 - 未连接真实服务器/真机；部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测滚动和未读表现，安卓用新 APK 覆盖安装。
 
+## 21. 译文编辑快捷键设置（0.9.124）
+
+- **需求**：在设置里增加「译文编辑按钮」的快捷键，可选 F1–F12，可自定义，默认记住。
+- **实现**：
+  - `server/src/routes.ts`：`GET /api/settings` 新增 `editPreviewHotkey: pref('edit_preview_hotkey', 'F2')`；`STAFF_SETTING_FIELDS` 加入 `editPreviewHotkey`（员工可保存自己的偏好）；`PUT /api/settings` 校验 `^F([1-9]|1[0-2])$`（空值回落 F2），写入 `settings`/`staff_settings`，非法值忽略保持原值。
+  - `web/src/types.ts` / `web/src/App.tsx`：`SettingsInfo` 与 `DEFAULT_SETTINGS` 增加 `editPreviewHotkey: 'F2'`。
+  - `web/src/components/Settings.tsx`：设置 → 偏好新增「译文编辑快捷键」下拉（F1–F12，`aria-label="译文编辑快捷键"`），沿用 `updatePrefs` 乐观更新+串行 PUT 自动保存（刷新后由 `/api/settings` 取回）；提示文案说明默认 F2 及用法。
+  - `web/src/components/Chat.tsx`：新增窗口级 `keydown` 监听（仅在 `preview` 存在、非 `busy`、非只读时生效，忽略 `defaultPrevented`/重复/带 Ctrl/Alt/Meta，忽略来自 `.settings-page`/`.sheet`/`.media-viewer` 的按键），按配置快捷键执行 `editPreview()`；输入框 `onComposerKeyDown` 中预览存在且命中编辑快捷键时优先编辑并 `preventDefault`（与翻译快捷键冲突时编辑优先）。编辑按钮 `title` 同步显示当前快捷键。
+- **自动化验证**：`scripts/staff-access-regression.test.mjs` 验证员工默认 `F2`、PUT `F9` 后 GET 记住、非法值不改动；`scripts/ui-regression.test.mjs` 新增测试验证默认 F2 可把预览移入输入框、在设置里改成 F9 后自动保存、旧 F2 失效而 F9 生效、刷新后设置仍为 F9；既有编辑按钮桌面/360px 手机用例通过。
+- **验证结果**：服务端 **305/305**（分组 296 + `status-api-compat` 9）、翻译性能 **39/39**、浏览器 UI **170/170**、冒烟 **ALL PASS**。
+- APK **0.9.124 / code 172**，minSdk 26 / targetSdk 34，沿用原 V2 签名（证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,613,766** 字节，SHA-256 `93BDF2D18A800803118845BCC7676F89879D9718614628461F2A71FC58433EA2`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
+- **红线**：只允许 F1–F12；默认 F2 与翻译默认 F4 不冲突；设置自动持久化（管理员/员工各存其位）；不得在设置页/弹窗/查看器内触发；编辑后行为保持 0.9.123（填入输入框、清预览、聚焦、发送不再二次翻译）。
+

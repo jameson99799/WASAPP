@@ -256,7 +256,7 @@ const DEFAULT_SETTINGS: SettingsInfo = {
   defaultLang: 'zh', autoTranslateInbound: true, asrConfigId: '', asrModel: 'whisper-1',
   autoLoadImages: false, autoLoadVideos: false, autoLoadAudio: false,
   draftLangs: ['contact', 'en', 'zh', 'pt', 'es', 'ar'], timeColor: '#667781',
-  chatSyncLimit: 500, translateHotkey: 'F4', hotkeyRepeatSeconds: 5,
+  chatSyncLimit: 500, translateHotkey: 'F4', editPreviewHotkey: 'F2', hotkeyRepeatSeconds: 5,
   accessKey: '', serverAddress: '', publicBaseUrl: '',
 };
 

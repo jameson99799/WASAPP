@@ -370,7 +370,7 @@ const server = createServer(async (req, res) => {
       }
       result = { defaultLang: 'zh', autoTranslateInbound: false,
       autoLoadImages: false, autoLoadVideos: false, autoLoadAudio: false, draftLangs: ['en', 'zh'],
-      translateHotkey: 'F4', hotkeyRepeatSeconds: 5, timeColor: '#667781', chatSyncLimit: 500,
+      translateHotkey: 'F4', editPreviewHotkey: 'F2', hotkeyRepeatSeconds: 5, timeColor: '#667781', chatSyncLimit: 500,
       accessKey: '', serverAddress: '', publicBaseUrl: '', asrConfigId: '', asrModel: 'whisper-1',
       gatewayBaseUrl: state.staff ? '' : 'http://gateway.default/api', gatewayApiKey: state.staff ? '' : 'owa_k1_default',
       ...state.settings };
@@ -3166,6 +3166,48 @@ test('the edit button moves the translation preview into the composer on desktop
   assert.ok(layout.overflow <= 0, JSON.stringify(layout));
   await page.click('.preview-edit-btn');
   assert.equal(await page.$eval('.composer-input textarea', (el) => el.value), '编辑这段译文');
+});
+
+test('the edit-translation shortcut uses the saved preference and can be customized in settings', async (t) => {
+  const page = await pageFor(t);
+  scenario.streamReplies = { en: 'Shortcut preview text' };
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', '快捷键测试');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Shortcut preview text'), { timeout: 4000 });
+  await page.keyboard.press('F2');
+  assert.equal(await page.$eval('.composer-input textarea', (el) => el.value), 'Shortcut preview text');
+  assert.equal(await page.$('.preview-bar'), null, 'the default F2 shortcut moves the preview into the composer');
+  // Customize to F9 in Settings → 偏好 (auto-saved via PUT /settings).
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '偏好');
+  await page.waitForSelector('select[aria-label="译文编辑快捷键"]');
+  assert.equal(await page.$eval('select[aria-label="译文编辑快捷键"]', (el) => el.value), 'F2');
+  await page.select('select[aria-label="译文编辑快捷键"]', 'F9');
+  for (let i = 0; i < 60 && scenario.settings.editPreviewHotkey !== 'F9'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(scenario.settings.editPreviewHotkey, 'F9', 'the chosen shortcut is persisted');
+  await page.click('.settings-head button[aria-label="返回"]');
+  await page.waitForSelector('.composer-input textarea');
+  await page.click('.composer-input textarea');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyA');
+  await page.keyboard.up('Control');
+  await page.type('.composer-input textarea', '修改后的快捷键');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('Shortcut preview text'), { timeout: 4000 });
+  await page.keyboard.press('F2');
+  assert.ok(await page.$('.preview-bar'), 'the old F2 no longer edits after customization');
+  await page.keyboard.press('F9');
+  assert.equal(await page.$eval('.composer-input textarea', (el) => el.value), 'Shortcut preview text');
+  assert.equal(await page.$('.preview-bar'), null, 'the customized F9 shortcut edits the preview');
+  // Reload keeps the saved preference from the server (remembered by default).
+  await page.reload({ waitUntil: 'networkidle0' });
+  await rail(page, 0);
+  await clickText(page, '.settings-tabs button', '偏好');
+  await page.waitForSelector('select[aria-label="译文编辑快捷键"]');
+  assert.equal(await page.$eval('select[aria-label="译文编辑快捷键"]', (el) => el.value), 'F9');
 });
 
 test('a placeholder contact name falls back to the phone number in notifications', async (t) => {

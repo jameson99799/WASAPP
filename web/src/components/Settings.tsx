@@ -2668,6 +2668,18 @@ export function Settings({ accounts, aiConfigs, settings: serverSettings, templa
                   ))}
                 </select>
               </div>
+              <div className="kv"><span>译文编辑快捷键</span>
+                <select
+                  className="input input-inline"
+                  aria-label="译文编辑快捷键"
+                  value={settings.editPreviewHotkey || 'F2'}
+                  onChange={(e) => updatePrefs({ editPreviewHotkey: e.target.value })}
+                >
+                  {['F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'].map((k) => (
+                    <option key={k} value={k}>{k}</option>
+                  ))}
+                </select>
+              </div>
               <div className="kv"><span>重译时间窗口（秒）</span>
                 <input
                   type="number"
@@ -2679,7 +2691,7 @@ export function Settings({ accounts, aiConfigs, settings: serverSettings, templa
                 />
               </div>
               <p className="field-hint">
-                在输入框按快捷键立即翻译；{settings.hotkeyRepeatSeconds || 5} 秒内再按一次则忽略缓存、按原文重新翻译。Enter 发送译文（没有译文时发送原文），Shift+Enter 换行。
+                在输入框按快捷键立即翻译；{settings.hotkeyRepeatSeconds || 5} 秒内再按一次则忽略缓存、按原文重新翻译。译文预览出现后按「译文编辑快捷键」（默认 {settings.editPreviewHotkey || 'F2'}）可把译文填入输入框修改。Enter 发送译文（没有译文时发送原文），Shift+Enter 换行。
               </p>
               <div className="kv"><span>国家时间颜色</span>
                 <input

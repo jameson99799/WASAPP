@@ -218,6 +218,7 @@ export interface SettingsInfo {
   timeColor: string;
   chatSyncLimit: number;
   translateHotkey: string;
+  editPreviewHotkey: string;
   hotkeyRepeatSeconds: number;
   accessKey: string;
   serverAddress: string;
