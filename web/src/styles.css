@@ -805,6 +805,11 @@ ul { margin: 0; padding: 0; list-style: none; }
    * here turned every resize/observer correction into a long animation. */
   scroll-behavior: auto;
   overscroll-behavior: contain;
+  /* Keep manual scrolling on the compositor; the follow-pin and resize logic
+     are coalesced to one rAF write so they never fight a scroll gesture. */
+  will-change: scroll-position;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
 }
 .messages-content {
   display: flex;
@@ -1392,10 +1397,14 @@ ul { margin: 0; padding: 0; list-style: none; }
   color: var(--wa-text);
 }
 .preview-actions { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.preview-edit-btn { display: inline-flex; align-items: center; gap: 4px; }
 @media (max-width: 560px) {
   .preview-bar { flex-direction: column; align-items: stretch; gap: 6px; }
   .preview-text { max-height: 24dvh; }
   .preview-actions { justify-content: flex-start; }
+}
+@media (max-width: 380px) {
+  .preview-actions .btn-mini { padding: 0 8px; font-size: 12px; }
 }
 
 /* 拖拽文件到聊天区时的提示层 */

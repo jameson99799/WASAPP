@@ -748,6 +748,31 @@ test('message.new identifies its account and contact for background notification
   }
 });
 
+test('placeholder contact names fall back to the phone number in notification payloads', () => {
+  const f = fixture();
+  db.prepare('UPDATE contacts SET name = ?, is_my_contact = 0 WHERE id = ?').run('.', f.conv.contact_id);
+  const events = [];
+  const client = { readyState: 1, send: (data) => events.push(JSON.parse(data)) };
+  addClient(client);
+  try {
+    const message = service.ingest(
+      f.account.id,
+      { waChatId: f.jid, timestamp: 1700000000000, waMessageId: `notify-dot-${++serial}`, text: 'Dot name ping', type: 'text' },
+      { translate: false },
+    );
+    const digits = f.jid.replace(/\D/g, '');
+    const event = events.find((item) => item.type === 'message.new' && item.message?.id === message.id);
+    assert.ok(event, 'message.new was broadcast');
+    assert.equal(event.contactName, `+${digits}`);
+    const activity = service.listAccountActivity({ accountId: f.account.id, afterRow: 0, limit: 50 });
+    const item = activity.messages.find((entry) => entry.message.id === message.id);
+    assert.ok(item, 'activity includes the new inbound message');
+    assert.equal(item.contactName, `+${digits}`);
+  } finally {
+    client.readyState = 3;
+  }
+});
+
 test('quoted replies keep their reference and preview (inbound and outbound)', async () => {
   const f = fixture();
   const original = service.ingest(

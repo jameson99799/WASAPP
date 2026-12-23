@@ -18,7 +18,7 @@ import { MessageList } from './MessageList';
 
 import { useStableCallback } from '../useStableCallback';
 import {
-  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconLink, IconMic, IconPaperclip, IconPin, IconPlus, IconRefresh, IconSearch, IconSend, IconSpark, IconTrash, IconX,
+  Avatar, Field, IconBack, IconBook, IconCheck, IconChecks, IconCopy, IconEdit, IconLink, IconMic, IconPaperclip, IconPin, IconPlus, IconRefresh, IconSearch, IconSend, IconSpark, IconTrash, IconX,
   Sheet, Switch, timeOf,
 } from './ui';
 
@@ -340,6 +340,14 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   // Finger Y at touchstart: only an upward reading gesture (finger moving down)
   // detaches the view; a tap or a downward swipe towards the newest message must not.
   const touchStartYRef = useRef<number | null>(null);
+  const scrollRafRef = useRef(0);
+  const loadingEarlierRef = useRef(false);
+  const hasMoreEarlierRef = useRef(true);
+  const showJumpRef = useRef(false);
+  const pinRafRef = useRef(0);
+  loadingEarlierRef.current = loadingEarlier;
+  hasMoreEarlierRef.current = hasMoreEarlier;
+  showJumpRef.current = showJump;
   const taRef = useRef<HTMLTextAreaElement>(null);
   const typingSentRef = useRef(false);
   const lastHotkeyAt = useRef(0);
@@ -481,25 +489,34 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // "Near the bottom" used to be enough to re-pin, so scrolling up a little
     // while a video was still loading snapped back to the bottom. The jump
     // button (or scrolling back down) resumes following.
-    if (stickToBottomRef.current) pinToBottom('smooth');
+    if (stickToBottomRef.current) pinToBottom('auto');
   }, [messages.length, conversation.id, lastMessageId]);
 
   /**
    * Pins the view to the newest message and keeps it there while late layout
-   * (media, fonts, translation) grows the content. Without the follow-up
-   * passes a fast image load left the newest bubble below the fold.
+   * (media, fonts, translation) grows the content.
+   *
+   * Follow-mode pinning is instant and rAF-coalesced (mixing a synchronous
+   * scrollTop write with a smooth scroll animation and two timers made incoming
+   * messages and manual scrolling fight each other). Smooth is reserved for
+   * the explicit "jump to latest" button.
    */
   function pinToBottom(behavior: ScrollBehavior = 'auto') {
     const el = scrollRef.current;
     if (!el) return;
-    const apply = () => {
+    const pin = () => {
       if (stickToBottomRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     };
-    apply();
-    requestAnimationFrame(apply);
-    window.setTimeout(apply, 80);
-    window.setTimeout(apply, 320);
-    if (behavior === 'smooth') el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    if (behavior === 'smooth') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      return;
+    }
+    pin();
+    if (pinRafRef.current) cancelAnimationFrame(pinRafRef.current);
+    pinRafRef.current = requestAnimationFrame(() => {
+      pinRafRef.current = 0;
+      pin();
+    });
   }
 
   function scrollToLatest(behavior: ScrollBehavior = 'smooth') {
@@ -520,14 +537,24 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     // Observe the *content*, not the scroll container: an image or video that
     // finishes loading grows the content but not the container box, which is
     // exactly why opening a chat used to land above the newest message.
+    // Coalesce the adjustment to one write per frame so a page full of images
+    // loading while scrolling cannot thrash layout inside the observer.
+    let raf = 0;
     const observer = new ResizeObserver(() => {
       // Content growing (video metadata, images, translations) must only move
       // the viewport in follow mode. The old `|| distance < 140` yanked the
       // operator back down right after they scrolled up from a loading video.
-      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+      if (!stickToBottomRef.current || raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (stickToBottomRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      });
     });
     observer.observe(content);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
   }, [conversation.id]);
 
   useEffect(() => {
@@ -608,7 +635,9 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
     setTemplateVars('');
     setSyncJob(null);
     setHasMoreEarlier(true);
+    hasMoreEarlierRef.current = true;
     setShowJump(false);
+    showJumpRef.current = false;
     setUnreadAnchorId(null);
     setPinnedMessages([]);
     setPinnedHidden(false);
@@ -921,16 +950,19 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
 
   /** Loads one older page when the list is scrolled to the top. */
   async function loadEarlier() {
-    if (!onLoadEarlier || loadingEarlier || !hasMoreEarlier) return;
+    if (!onLoadEarlier || loadingEarlierRef.current || !hasMoreEarlierRef.current) return;
     const convId = conversation.id;
     const el = scrollRef.current;
     const before = el ? { height: el.scrollHeight, top: el.scrollTop } : null;
+    loadingEarlierRef.current = true;
     setLoadingEarlier(true);
     try {
       const res = await onLoadEarlier();
       // Switched chats while the page was loading: do not touch the new chat.
       if (activeConvIdRef.current !== convId) return;
-      setHasMoreEarlier(res.hasMore && res.added > 0);
+      const more = res.hasMore && res.added > 0;
+      hasMoreEarlierRef.current = more;
+      setHasMoreEarlier(more);
       // Keep the reader anchored to the message they were looking at.
       if (el && before) {
         requestAnimationFrame(() => {
@@ -938,31 +970,86 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
         });
       }
     } catch {
-      if (activeConvIdRef.current === convId) setHasMoreEarlier(false);
+      if (activeConvIdRef.current === convId) {
+        hasMoreEarlierRef.current = false;
+        setHasMoreEarlier(false);
+      }
     } finally {
+      loadingEarlierRef.current = false;
       setLoadingEarlier(false);
     }
   }
 
-  function onMessagesScroll() {
+  // Native passive scroll/wheel/touch listeners, rAF-throttled. React's
+  // per-event synthetic scroll callback ran on every scroll frame and read
+  // layout + called setState constantly, which showed up as choppy scrolling on
+  // long chats; one coalesced handler per animation frame keeps scrolling
+  // compositor-smooth while still updating the jump button and loading history.
+  useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const top = el.scrollTop;
-    // Any upward movement is the reader going into history: leave follow mode
-    // immediately, no matter how close to the bottom they started. Programmatic
-    // scrolling (open, send, jump-to-latest) only ever moves downwards, so it can
-    // never trigger this branch. A 3px jitter (finger/momentum) is ignored.
-    if (top < lastScrollTopRef.current - 3) {
-      stickToBottomRef.current = false;
-    }
-    lastScrollTopRef.current = top;
-    // Back at the very bottom (scrolling down to it, or after a layout shrink)
-    // resumes following new messages.
-    if (distance <= 24) stickToBottomRef.current = true;
-    setShowJump(distance > 400);
-    if (top < 120) void loadEarlier();
-  }
+    const onScroll = () => {
+      const node = scrollRef.current;
+      if (!node) return;
+      // Update direction/follow synchronously in the passive listener: a rAF
+      // ResizeObserver correction from a late image must never get a chance to
+      // snap the viewport back before an upward scroll is recorded.
+      const top = node.scrollTop;
+      if (top < lastScrollTopRef.current - 3) stickToBottomRef.current = false;
+      lastScrollTopRef.current = top;
+      if (scrollRafRef.current) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = 0;
+        const current = scrollRef.current;
+        if (!current) return;
+        const distance = current.scrollHeight - current.scrollTop - current.clientHeight;
+        // Back at the very bottom (scrolling down to it, or after a layout shrink)
+        // resumes following new messages.
+        if (distance <= 24) stickToBottomRef.current = true;
+        const show = distance > 400;
+        if (show !== showJumpRef.current) {
+          showJumpRef.current = show;
+          setShowJump(show);
+        }
+        if (current.scrollTop < 120) void loadEarlier();
+      });
+    };
+    const onWheel = (e: WheelEvent) => {
+      // A wheel tick upwards is explicit intent to read history.
+      if (e.deltaY < 0) stickToBottomRef.current = false;
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      const start = touchStartYRef.current;
+      if (start == null) return;
+      const y = e.touches[0]?.clientY ?? start;
+      // Finger moving down pulls the history down (content scrolls up).
+      if (y > start + 8) stickToBottomRef.current = false;
+    };
+    const onTouchEnd = () => {
+      touchStartYRef.current = null;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      if (scrollRafRef.current) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = 0;
+      }
+    };
+  }, [conversation.id]);
 
   async function runChatSearch(query: string) {
     const q = query.trim();
@@ -1363,6 +1450,33 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       ta?.focus();
       const pos = start + emoji.length;
       ta?.setSelectionRange(pos, pos);
+      grow();
+    });
+  }
+
+  /** Moves the translated preview into the composer so the operator can edit it
+   *  before sending (mobile + desktop; keeps reply/attachment state). */
+  function editPreview() {
+    if (!preview || busy !== null) return;
+    const translated = preview;
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
+    translateSeqRef.current += 1;
+    textRef.current = translated;
+    targetRef.current = draftTargetFor(conversationRef.current, translated);
+    setText(translated);
+    setPreview(null);
+    setError('');
+    updateMention(translated, translated.length);
+    requestAnimationFrame(() => {
+      const ta = taRef.current;
+      if (!ta) return;
+      ta.focus();
+      try {
+        ta.setSelectionRange(translated.length, translated.length);
+      } catch {
+        /* selection may be unsupported */
+      }
       grow();
     });
   }
@@ -3178,27 +3292,6 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
       <div
         className="messages"
         ref={scrollRef}
-        onScroll={onMessagesScroll}
-        onWheel={(e) => {
-          // A wheel tick upwards is explicit intent to read history.
-          if (e.deltaY < 0) stickToBottomRef.current = false;
-        }}
-        onTouchStart={(e) => {
-          touchStartYRef.current = e.touches[0]?.clientY ?? null;
-        }}
-        onTouchMove={(e) => {
-          const start = touchStartYRef.current;
-          if (start == null) return;
-          const y = e.touches[0]?.clientY ?? start;
-          // Finger moving down pulls the history down (content scrolls up).
-          if (y > start + 8) stickToBottomRef.current = false;
-        }}
-        onTouchEnd={() => {
-          touchStartYRef.current = null;
-        }}
-        onTouchCancel={() => {
-          touchStartYRef.current = null;
-        }}
       >
         <div className="messages-content" ref={contentRef}>
         {messagesError ? (
@@ -3294,6 +3387,15 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                 onClick={() => void (pendingAttachments.length > 0 ? sendPendingAttachments() : sendTranslated())}
               >
                 发送译文
+              </button>
+              <button
+                className="btn-mini preview-edit-btn"
+                disabled={busy !== null || sendingAttachments}
+                onClick={editPreview}
+                title="把译文填入输入框，修改后再发送"
+                aria-label="编辑译文"
+              >
+                <IconEdit size={13} /> 编辑
               </button>
               <button className="btn-mini" disabled={busy !== null} onClick={() => void doTranslate()}>
                 {busy === 'translate' ? '翻译中…' : '重新翻译'}

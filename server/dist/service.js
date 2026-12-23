@@ -1744,6 +1744,35 @@ export function ensureConversation(accountId, waChatId, contactName, isGroup = f
     db.prepare('INSERT INTO conversations (id, account_id, contact_id, wa_chat_id, target_lang, unread, pinned, is_group, last_message_at) VALUES (?,?,?,?,?,0,0,?,?)').run(convId, accountId, contactId, waChatId, getSetting('default_lang', 'zh'), isGroup ? 1 : 0, 0);
     return db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId);
 }
+/** Same rule as the web app: empty/literal/punctuation-only names are not a
+ *  usable identity and must never become a notification title. */
+function usableContactName(raw) {
+    const text = String(raw ?? '').trim();
+    if (!text)
+        return '';
+    if (/^(null|undefined|none|nan|群成员|\?+)$/i.test(text))
+        return '';
+    return /[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text) ? text : '';
+}
+/**
+ * Notification sender title for WS/HTTP fallbacks (native Android service and
+ * the web notification rely on `contactName`). A contact saved as "." or
+ * another placeholder falls back to the phone number, like WhatsApp Web.
+ */
+export function contactNotificationName(contact, isGroup = false) {
+    const name = usableContactName(contact?.name);
+    if (name)
+        return name;
+    if (isGroup)
+        return '群组';
+    const push = usableContactName(contact?.push_name ?? contact?.pushName);
+    const digits = String(contact?.wa_id ?? contact?.waId ?? '').replace(/\D/g, '');
+    if (digits)
+        return `+${digits}`;
+    if (push)
+        return push;
+    return null;
+}
 function dtoFrom(conv, contact, last) {
     return {
         id: conv.id,
@@ -2452,7 +2481,7 @@ export function ingest(accountId, event, opts = {}) {
             type: 'message.new',
             conversationId: conv.id,
             accountId: conv.account_id,
-            contactName: conversationSnapshot?.contact?.name ?? null,
+            contactName: contactNotificationName(conversationSnapshot?.contact, Boolean(conversationSnapshot?.isGroup)),
             isGroup: Boolean(conv.is_group),
             muted: Boolean(conversationSnapshot?.muted),
             message: messageDto(row),
@@ -3676,7 +3705,7 @@ export async function sendMediaMessage(accountId, conversationId, file) {
         type: 'message.new',
         conversationId: conv.id,
         accountId: conv.account_id,
-        contactName: conversationSnapshot?.contact?.name ?? null,
+        contactName: contactNotificationName(conversationSnapshot?.contact, Boolean(conversationSnapshot?.isGroup)),
         isGroup: Boolean(conv.is_group),
         muted: Boolean(conversationSnapshot?.muted),
         clientRef: file.clientId ?? null,
@@ -3788,11 +3817,15 @@ export async function markConversationRead(conversationId) {
     catch {
         /* the badge is cosmetic; never fail a read over it */
     }
+    // Acknowledge on the linked phone in the background: the local DB + WS badge
+    // are already updated, and waiting for the gateway used to keep the /read
+    // request (and the browser connection) busy for seconds.
     const account = accountRow(conv.account_id);
     if (account) {
-        const provider = await providerFor(toProviderAccount(account));
-        await provider
+        void providerFor(toProviderAccount(account))
+            .then((provider) => provider
             .markRead?.(toProviderAccount(account), conv.wa_chat_id, pending.map((row) => String(row.wa_message_id)))
+            .catch(() => { }))
             .catch(() => { });
     }
     return { ok: true };
@@ -4195,7 +4228,7 @@ export async function forwardMessageById(messageId, targetConversationId, client
             type: 'message.new',
             conversationId: target.id,
             accountId: target.account_id,
-            contactName: conversationSnapshot?.contact?.name ?? null,
+            contactName: contactNotificationName(conversationSnapshot?.contact, Boolean(conversationSnapshot?.isGroup)),
             isGroup: Boolean(target.is_group),
             muted: Boolean(conversationSnapshot?.muted),
             message: messageDto(row),
@@ -6053,7 +6086,7 @@ export function listAccountActivity(opts = {}) {
     const rows = db
         .prepare(`SELECT m.*, m.rowid AS _activity_rowid, m.rowid > COALESCE(c.read_rowid, 0) AS _activity_unread,
               c.is_group AS _conv_is_group, c.muted AS _conv_muted,
-              ct.name AS _contact_name
+              ct.name AS _contact_name, ct.wa_id AS _contact_wa_id, ct.push_name AS _contact_push_name
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
          JOIN accounts a ON a.id = m.account_id AND COALESCE(a.archived, 0) = 0
@@ -6068,7 +6101,7 @@ export function listAccountActivity(opts = {}) {
     const messages = rows.map((row) => ({
         conversationId: row.conversation_id,
         accountId: row.account_id,
-        contactName: String(row._contact_name ?? ''),
+        contactName: contactNotificationName({ name: row._contact_name, wa_id: row._contact_wa_id, push_name: row._contact_push_name }, Boolean(row._conv_is_group)) ?? '',
         isGroup: Boolean(row._conv_is_group),
         muted: Boolean(row._conv_muted),
         unread: Boolean(row._activity_unread),
@@ -7851,7 +7884,7 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
         type: 'message.new',
         conversationId: conv.id,
         accountId: conv.account_id,
-        contactName: conversationSnapshot?.contact?.name ?? null,
+        contactName: contactNotificationName(conversationSnapshot?.contact, Boolean(conversationSnapshot?.isGroup)),
         muted: Boolean(conversationSnapshot?.muted),
         clientRef: opts.clientId ?? null,
         message: messageDto(finalRow),

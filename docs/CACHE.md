@@ -148,3 +148,13 @@ SQLite 数据库只保存消息正文和元数据，**不保存图片/视频/文
 - **自动历史同步**：队列单并发（每会话完成后再等 1.5s 下一个），避免新会话爆发时抢占网关读取配额（每网关 750ms 间隔与 429 冷却保持）。
 - **红线**：补拉静默、单飞、节流、快车道；不因补拉制造未读/通知；`@lid`/`@c.us` 不合并的方言匹配策略不变；归档只读 preHandler 与备份不触网关不变；`OPENWA_READ_INTERVAL_MS` 节流、429 冷却、`withMediaSlot` 等媒体红线不变；同步历史/补漏只同步不提醒。
 - **验证**：服务端 304/304、翻译性能 39/39、浏览器 UI 165/165、冒烟 ALL PASS；新增与更新用例见 `docs/TROUBLESHOOTING.md` 19.4。
+
+## 11. 滚动渲染、已读收敛与通知名称（0.9.123）
+
+- **轮询与快照**：游标轮询回看 2 秒的重叠消息先做内容比较，相同不替换对象；`scheduleMessageSnapshot` 使用 `requestIdleCallback`（2s 超时兜底）延后 localStorage 读写，切会话/卸载取消；每 4 秒一次的重建与同步 1.8MB 快照写入不再发生。
+- **滚动调度**：消息区 passive 原生监听 + rAF 滚动处理；`pinToBottom` 跟随底部即时+单 rAF，只有跳转按钮用 smooth；ResizeObserver rAF 合并；`showJump` 仅阈值变化 setState。CSS `will-change: scroll-position` / `touch-action: pan-y`。
+- **已读收敛**：服务端 `/read` 本地清零+广播即返回，网关标记后台执行；前端 `sendReadReceipt` 300ms 防抖 + 失败 3 次重试；列表响应与 conversation.updated 对当前可见会话强制 unread=0 并重新确认；activity 的 `read:true` 消息不增加本地未读。
+- **通知名称**：`contactNotificationName` 对占位名回退 `+号码`（群回退群组），接入 `message.new` 广播与 activity；前端通知用 `contactTitle` 格式化回退；Android KeepAlive 名称缓存同样回退号码并只缓存可用名。
+- **译文编辑**：预览条新增编辑按钮（桌面/360px 手机不溢出），点击把译文填入输入框并聚焦修改，发送直接发送修改后的文本。
+- **红线**：不改变只读备份、归档账号、同步/补漏静默、媒体/翻译并发等既有红线；翻译预览未改动前发送仍走译文+原文双语保存；编辑后走普通发送。
+- **验证**：服务端 305/305、翻译 39/39、浏览器 UI 169/169、冒烟 ALL PASS，详见 `docs/TROUBLESHOOTING.md` 20.4。

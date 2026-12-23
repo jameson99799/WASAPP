@@ -1444,3 +1444,53 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK **0.9.122 / code 170**，minSdk 26 / targetSdk 34，沿用原签名（V2，证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,612,194** 字节，SHA-256 `E18850ED1F3E338EE74BFC44A6CB5559C96FB999EEC9F51C64AFCB5A95E1215E`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
 - 未连接真实服务器/真机；部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测，并观察 `journalctl -u wasapp-api | grep '\[slow\]'` 是否还有慢请求。
 
+## 20. 滚动卡顿、未读回弹、通知名称与译文编辑（0.9.123）
+
+### 20.1 现象与根因
+
+1. **滑动聊天消息卡顿、不连贯**：
+   - 打开会话的 4 秒游标轮询用 `after = newest.createdAt - 2000` 故意回看 2 秒，返回的总是包含最新消息；前端只比较对象引用，JSON 解析的新对象永远“不同”，于是每 4 秒都把重叠消息替换一次 → `setMessages` → `scheduleMessageSnapshot` 同步 `JSON.parse`/`stringify`/写入 localStorage 中最多约 1.8MB 的快照。滚动时每 4 秒出现一次明显卡顿。
+   - 滚动事件走 React 合成 `onScroll`，每个滚动事件都读 `scrollHeight/scrollTop/clientHeight` 并调用 `setShowJump`；消息区同时存在 `pinToBottom('smooth')` 的即时 `scrollTop` 写入 + rAF + 80/320ms 定时器 + 平滑动画混用，`ResizeObserver` 内容变化回调也直接同步写 `scrollTop`，正常消息到达/图片加载时会和手动滚动互相抢位置。
+2. **未读标消失约 3 秒后又出现**：
+   - `/read` 服务端在清零本地 `unread` 后还 `await` 网关 `markRead`（最长 20 秒），慢时请求长期占用连接；前端只有一次不可见的 fire-and-forget POST，失败后不会重试，下一次列表刷新又把服务端未读带回。
+   - `loadConversationList` 不校正当前可见会话的 `unread`；`conversation.updated` 快照在查看时虽本地显示 0 但不重新确认；用户正在看的会话消息到达后 1200ms 才发 `/read`，期间列表响应可能带回服务端瞬时的 `unread=1`。
+   - `/api/activity` 里服务端标明已读（`unread:false`）的消息仍被 `updateConversationPreview` 在本地 +1，造成幽灵未读。
+3. **个别客户通知不显示名称**：客户保存的名称是 `.` 这类纯标点占位名（截图里的 `+91 882 837 37 48` / 名称 `.`）。`message.new` 与 `/api/activity` 直接透传 `contacts.name`；桌面通知 `usableName('.')` 为假后落到「新消息」，安卓原生服务缓存过滤后标题退化为「WA 客服台」，没有像 WhatsApp Web 那样回退到手机号。
+4. **输入框译文不能直接改**：预览条只有「发送译文 / 重新翻译 / 取消」，想改一个词只能重新翻译原文，缺少把译文放回输入框编辑的入口。
+
+### 20.2 修复（0.9.123）
+
+- **滚动**（`web/src/App.tsx`、`web/src/components/Chat.tsx`、`web/src/styles.css`）：
+  - 游标轮询已有消息先做 `JSON.stringify` 等价比较，无变化不替换对象；`scheduleMessageSnapshot` 延迟后用 `requestIdleCallback`（不支持时立即）写入，并在切会话/卸载清理 idle handle。
+  - 消息区改用原生 `scroll`/`wheel`/`touchstart`/`touchmove`/`touchend`/`touchcancel` passive 监听，滚动逻辑 rAF 合并为每帧一次（向上滚动方向在 passive listener 内同步记录，避免 rAF 的图片布局校正把视口抢回底部），`showJump` 仅在布尔值变化时 setState；`loadEarlier` 用 ref 同步防重入。
+  - `MediaInline` 的自动加载只在该气泡首次可见时启动一次，不再因图片解码/布局使可见性抖动而 abort 后重复请求同一张预览图（修复了 `img-new` 被请求两次和滚动抖动）。
+  - `pinToBottom` 跟随模式改为即时 + 单次 rAF 校正，不再与 smooth 动画/定时器混用；仅「跳到最新消息」按钮使用平滑滚动；ResizeObserver 改为每帧最多一次 rAF 写入；`.messages` 增加 `will-change: scroll-position`、`touch-action: pan-y`、`-webkit-overflow-scrolling: touch`。
+- **未读**（`server/src/service.ts`、`web/src/App.tsx`）：
+  - `markConversationRead` 本地清零+广播后立即返回，网关 `markRead` 改为后台 fire-and-forget（失败吞掉）。
+  - 新增 `sendReadReceipt(conversationId, attempt, skipVisibility)`：立即/定时确认已读，失败按 700ms 递增重试最多 3 次；打开会话（skipVisibility=true）与可见聊天新消息（300ms 防抖）都使用它；成功后确保当前行 unread=0。
+  - `loadConversationList` 对当前可见且非归档的会话行强制 `unread:0` 并重新确认；`conversation.updated` 快照在可见聊天带 `unread>0` 时调度确认；`pollActivity` 传递 `read: item.unread === false`，`updateConversationPreview` 对服务端已读消息不增加未读；`scheduleReadReceipt` 延迟由 1200ms 降为 300ms。
+- **通知名称**（`server/src/service.ts`、`web/src/App.tsx`、`KeepAliveService.java`）：
+  - 服务端新增 `contactNotificationName(contact, isGroup)`：名称可用则用名称，占位名/空名对单聊回退 `+<waId 数字>`（无号码时用可用的 pushName），群聊回退「群组」；`message.new` 各处广播（入站、媒体发送、转发、文本发送）与 `/api/activity` 的 `contactName` 全部使用。
+  - 桌面通知在事件/本地会话联系人名称都不可用时使用 `contactTitle(conv.contact, conv.isGroup)`（格式化手机号），不再显示「新消息」/`.`。
+  - 安卓 `KeepAliveService` 刷新名称缓存时对占位名回退 `+号码`；只缓存 `usableName` 为真的 contactName。
+- **译文编辑**（`web/src/components/Chat.tsx`、`web/src/styles.css`）：
+  - 译文预览操作区新增「编辑」按钮（`IconEdit` + 文字，`aria-label="编辑译文"`，`title` 说明填入输入框修改），桌面/手机可见。
+  - 点击后 `editPreview()` 中止并作废旧翻译序号、把译文写入 `text`/`textRef`、清空 preview/error、更新 `targetRef` 与 mention、下一帧聚焦输入框并把光标放到末尾、自动增高；随后发送走普通 `doSend()`（直接发送修改后的译文，不会再次自动翻译）。
+  - 小屏（≤380px）缩小预览按钮内边距/字号，360px 下按钮和预览条不超出视口、无横向溢出。
+
+### 20.3 以后必须遵守的规则
+
+1. 轮询合并已有消息必须先比较内容，无变化不得触发 `setMessages` 或快照写入；消息快照写入必须异步/空闲调度，不能阻塞滚动帧。
+2. 消息区滚动监听必须 passive + rAF 合并；跟随底部只能 rAF 合并写入，不得与平滑滚动动画/多个定时器混用；图片/翻译布局变化也只能在 rAF 里校正且仅限跟随模式。
+3. 已读必须本地状态与服务器收敛：失败要重试；当前可见会话的任何列表/快照响应都不得显示未读角标，并要重新确认 `/read`；服务端 `/read` 不得阻塞等待网关；服务端已读消息不得在活动轮询里增加本地未读。
+4. 占位联系人名（`.`/纯标点/空/群成员等）的通知标题必须回退手机号（群聊回退群名/群组）；服务端广播、activity、安卓原生、桌面通知保持一致。
+5. 预览条编辑按钮必须同时支持桌面与 360px 手机且不横溢；编辑后填入原文位置、清空预览、聚焦输入框，发送时直接发送修改后的文本不再二次翻译。
+
+### 20.4 验证
+
+- 服务端：分组回归 **296/296** 通过 + `status-api-compat` **9/9** 通过（共 **305/305**）；`message-pipeline-regression.test.mjs` 新增「占位名 `.` 在 `message.new` 与 `/api/activity` 中回退 `+号码`」。
+- 翻译性能回归 **39/39**；浏览器 UI 回归 **169/169**（新增：失败 `/read` 重试且打开会话无未读回弹、陈旧列表响应不能把未读标放回当前可见会话、编辑译文按钮桌面/360px 手机可用且发送修改后文本、占位名通知回退手机号；媒体按可见加载、滚动不跳回、打开清零等既有用例全部通过）。
+- 冒烟 `scripts/smoke-test.mjs` **ALL PASS**。
+- APK **0.9.123 / code 171**，minSdk 26 / targetSdk 34，沿用原签名（V2，证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,613,402** 字节，SHA-256 `A8F6DAE94F4AB909C756A3B335184BC3C3865323B432BB611F614A8E8CB927F6`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
+- 未连接真实服务器/真机；部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测滚动和未读表现，安卓用新 APK 覆盖安装。
+

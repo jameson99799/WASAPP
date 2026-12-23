@@ -783,7 +783,11 @@ const server = createServer(async (req, res) => {
     else if (endpoint === '/labels' || endpoint.endsWith('/labels') || endpoint.endsWith('/pinned')) result = [];
     else if (endpoint.endsWith('/read')) {
       (state.readRequests ??= []).push(endpoint);
-      result = { ok: true };
+      if ((state.failReadTimes ?? 0) > 0) {
+        state.failReadTimes -= 1;
+        status = 502;
+        result = { error: 'Fixture read failed' };
+      } else result = { ok: true };
     }
     else if (endpoint.endsWith('/typing')) result = { ok: true };
     else { status = 404; result = { error: `Fixture route missing: ${endpoint}` }; }
@@ -3068,6 +3072,129 @@ test('opening a chat clears its unread badge before the message page arrives', a
   }, { timeout: 2000 });
   read.release.resolve();
   scenario.messageReads = [];
+});
+
+test('a failed read request is retried and the opened chat keeps no unread badge', async (t) => {
+  const page = await pageFor(t, { unreadChatA: 3 });
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'));
+    return Boolean(row?.querySelector('.badge'));
+  });
+  scenario.failReadTimes = 1;
+  scenario.readRequests = [];
+  await openChat(page, 'A');
+  await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'));
+    return Boolean(row) && !row.querySelector('.badge');
+  }, { timeout: 2000 });
+  for (let i = 0; i < 50; i += 1) {
+    const reads = (scenario.readRequests ?? []).filter((entry) => String(entry).includes('/chat-a/read')).length;
+    if (reads >= 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(
+    (scenario.readRequests ?? []).filter((entry) => String(entry).includes('/chat-a/read')).length >= 2,
+    'the failed /read is retried',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const badge = await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'));
+    return Boolean(row?.querySelector('.badge'));
+  });
+  assert.equal(badge, false, 'the retried read keeps the open chat at zero unread');
+  scenario.failReadTimes = 0;
+});
+
+test('a stale list response cannot put an unread badge back on the visible chat', async (t) => {
+  const page = await pageFor(t);
+  await openChat(page, 'A');
+  scenario.unreadIds = { 'chat-a': 2 };
+  scenario.readRequests = [];
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForResponse((res) => res.url().includes('/conversations?accountId=account-a'), { timeout: 5000 });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const badge = await page.evaluate(() => {
+    const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'));
+    return row?.querySelector('.badge')?.textContent ?? null;
+  });
+  assert.equal(badge, null, 'the open chat row is normalised to unread 0 from the list response');
+  assert.ok((scenario.readRequests ?? []).some((entry) => String(entry).includes('/chat-a/read')), 'the client re-acks the server');
+  scenario.unreadIds = null;
+});
+
+test('the edit button moves the translation preview into the composer on desktop and mobile', async (t) => {
+  const page = await pageFor(t);
+  scenario.streamReplies = { en: '编辑这段译文' };
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', '请翻译成中文');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('编辑这段译文'), { timeout: 4000 });
+  assert.ok(await page.$('.preview-edit-btn'), 'edit button is visible next to the preview');
+  await page.click('.preview-edit-btn');
+  assert.equal(await page.$eval('.composer-input textarea', (el) => el.value), '编辑这段译文');
+  assert.equal(await page.$('.preview-bar'), null, 'the preview closes after moving into the composer');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.type('.composer-input textarea', '，已手动修改');
+  const holdSend = { started: deferred(), release: deferred(), fail: false };
+  holdSend.release.resolve();
+  scenario.holdSend = holdSend;
+  await page.click('.send-btn');
+  await page.waitForFunction(
+    () => document.querySelector('.messages')?.textContent.includes('编辑这段译文，已手动修改'),
+    { timeout: 5000 },
+  );
+  const sent = scenario.messages['chat-a'].at(-1);
+  assert.equal(sent.text, '编辑这段译文，已手动修改');
+  // Mobile: 360px layout keeps the edit button reachable and inside the viewport.
+  await page.setViewport({ width: 360, height: 740, isMobile: true, hasTouch: true });
+  await page.waitForSelector('.conv', { timeout: 8000 });
+  await openChat(page, 'A');
+  await page.type('.composer-input textarea', '手机编辑测试');
+  await page.click('button[aria-label="翻译草稿"]');
+  await page.waitForFunction(() => document.querySelector('.preview-bar')?.textContent?.includes('编辑这段译文'), { timeout: 4000 });
+  const layout = await page.evaluate(() => {
+    const btn = document.querySelector('.preview-edit-btn');
+    const bar = document.querySelector('.preview-bar');
+    if (!btn || !bar) return null;
+    const b = btn.getBoundingClientRect();
+    const r = bar.getBoundingClientRect();
+    return { left: b.left, right: b.right, barRight: r.right, width: window.innerWidth, overflow: document.documentElement.scrollWidth - window.innerWidth };
+  });
+  assert.ok(layout, 'mobile preview bar with edit button renders');
+  assert.ok(layout.left >= 0 && layout.right <= layout.width, JSON.stringify(layout));
+  assert.ok(layout.barRight <= layout.width, JSON.stringify(layout));
+  assert.ok(layout.overflow <= 0, JSON.stringify(layout));
+  await page.click('.preview-edit-btn');
+  assert.equal(await page.$eval('.composer-input textarea', (el) => el.value), '编辑这段译文');
+});
+
+test('a placeholder contact name falls back to the phone number in notifications', async (t) => {
+  const page = await pageFor(t, { forceHidden: true });
+  scenario.extraConversation = {
+    ...structuredClone(conversations[0]),
+    id: 'chat-dot',
+    contact: { ...conversations[0].contact, id: 'contact-dot', name: '.', waId: '918828373748' },
+    lastMessage: { ...conversations[0].lastMessage, text: 'Dot chat' },
+  };
+  for (const socket of ws.clients) socket.send(JSON.stringify({ type: 'conversation.updated' }));
+  await page.waitForFunction(() => document.querySelector('.list-wrap')?.textContent.includes('+91 882 837 37 48'), { timeout: 5000 });
+  const msg = { ...message('chat-dot', 'Placeholder name alert', 'dot-msg-1'), createdAt: Date.now() };
+  scenario.messages['chat-dot'] = [msg];
+  for (const socket of ws.clients) {
+    socket.send(JSON.stringify({
+      type: 'message.new', conversationId: 'chat-dot', accountId: 'account-a', contactName: '.',
+      muted: false, message: msg,
+    }));
+  }
+  await page.waitForFunction(
+    () => (window.__notifLog || []).some((entry) => entry.includes('Placeholder name alert')),
+    { timeout: 5000 },
+  );
+  const entry = await page.evaluate(
+    () => (window.__notifLog || []).find((line) => line.includes('Placeholder name alert')) || '',
+  );
+  assert.match(entry.split('|')[0], /\+91 882 837 37 48/, `notification title used the phone fallback: ${entry}`);
+  assert.doesNotMatch(entry.split('|')[0], /^\.|^新消息/);
 });
 
 test('toggling mute flips the switch before the server answers', async (t) => {

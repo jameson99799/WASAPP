@@ -15,7 +15,7 @@ import { Contacts } from './components/Contacts';
 import { clearMediaCache } from './components/MediaInline';
 import { clearSnapshots, loadMessageSnapshot, loadWorkspaceSnapshot, removeConversationFromSnapshots, saveMessageSnapshot, saveWorkspaceSnapshot } from './snapshot';
 import { humanizeMessageText } from './messageText';
-import { usableName } from './contact';
+import { contactTitle, usableName } from './contact';
 import { clearMediaTicket, ensureMediaTicket } from './mediaTicket';
 import { Avatar, IconBook, IconChat, IconContact, IconSettings, IconSpark } from './components/ui';
 import type { ContactListItem } from './types';
@@ -507,6 +507,7 @@ export default function App() {
   const conversationListCache = useRef<Map<string, Conversation[]>>(new Map());
   const listRefreshTimer = useRef<number | null>(null);
   const messageSnapshotTimer = useRef<number | null>(null);
+  const messageSnapshotIdle = useRef<number | null>(null);
   const listSnapshotAt = useRef(0);
   const accountRef = useRef('');
   const accountsRef = useRef<Account[]>([]);
@@ -732,7 +733,25 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // Discard stale responses: with WS events, polling and manual refreshes all
     // calling in, an older response must never overwrite a newer list.
     if (requestId !== listRequestRef.current || getToken() !== tokenAtStart || filter !== accountRef.current) return list;
-    const nextList = list.filter((c) => !deletedConversationIds.current.has(c.id));
+    let nextList = list.filter((c) => !deletedConversationIds.current.has(c.id));
+    // The chat on screen is read the moment it is visible. A list response
+    // built just before our /read reached the server must never paint an unread
+    // badge back onto the open chat; normalize it locally and re-ack so the
+    // server converges.
+    const activeVisible = activeRef.current;
+    if (
+      activeVisible &&
+      !document.hidden &&
+      tabRef.current === 'chats' &&
+      !settingsOpenRef.current &&
+      !isArchivedWorkspace(activeVisible.accountId)
+    ) {
+      const activeRow = nextList.find((c) => c.id === activeVisible.id);
+      if (activeRow && Number(activeRow.unread) > 0) {
+        nextList = nextList.map((c) => (c.id === activeVisible.id ? { ...c, unread: 0 } : c));
+        sendReadReceipt(activeVisible.id, 0, false);
+      }
+    }
     conversationListCache.current.set(filter, nextList);
     // A sync storm fires this several times a second; a payload that changes
     // nothing must not re-render every row (hundreds on a busy account).
@@ -746,7 +765,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     }
     const current = activeRef.current;
     if (current) {
-      const exact = list.find((c) => c.id === current.id);
+      const exact = nextList.find((c) => c.id === current.id);
       if (exact) {
         // Keep the same object when only unrelated list rows changed; Chat
         // is memoised around this prop and replacing it re-rendered every bubble.
@@ -760,7 +779,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
       } else {
         // A duplicate conversation was merged: follow the surviving row with the same contact.
-        const twin = list.find(
+        const twin = nextList.find(
           (c) =>
             c.accountId === current.accountId &&
             c.isGroup === current.isGroup &&
@@ -773,11 +792,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           setActiveConv(twin);
           void refreshConversationMessages(twin.id).catch(() => {});
         } else {
-          setActiveConv((prev) => (prev ? list.find((c) => c.id === prev.id) ?? prev : prev));
+          setActiveConv((prev) => (prev ? nextList.find((c) => c.id === prev.id) ?? prev : prev));
         }
       }
     }
-    return list;
+    return nextList;
   }, []);
 
   /** Bounded per-conversation cache: keep the newest 800, evict whole
@@ -822,6 +841,42 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
   []);
 
   const readReceiptTimer = useRef(0);
+  const readRetryTimers = useRef<Map<string, number>>(new Map());
+  /**
+   * Sends the read acknowledgement and retries a failed POST while the chat is
+   * still open. The server clears its local unread/read_rowid synchronously;
+   * without a retry a single lost request left the row unread on the next list
+   * sync (the badge "came back" a few seconds after opening the chat).
+   */
+  function sendReadReceipt(conversationId: string, attempt = 0, skipVisibility = false) {
+    if (!conversationId || readOnlyRef.current) return;
+    if (isArchivedWorkspace(activeRef.current?.accountId)) return;
+    if (!skipVisibility && !isChatVisibleForRead(conversationId)) return;
+    if (attempt === 0) dismissConversationNotifications(conversationId);
+    const tokenAtStart = getToken();
+    void post(`/conversations/${conversationId}/read`)
+      .then(() => {
+        if (getToken() !== tokenAtStart) return;
+        const current = conversationsRef.current.find((c) => c.id === conversationId);
+        if (current && Number(current.unread) > 0 && (skipVisibility || isChatVisibleForRead(conversationId))) {
+          applyConversationUpdate({ ...current, unread: 0 });
+        }
+      })
+      .catch(() => {
+        if (getToken() !== tokenAtStart || attempt >= 3) return;
+        const stillVisible = skipVisibility
+          ? activeRef.current?.id === conversationId && !document.hidden
+          : isChatVisibleForRead(conversationId);
+        if (!stillVisible) return;
+        const existing = readRetryTimers.current.get(conversationId);
+        if (existing) window.clearTimeout(existing);
+        const timer = window.setTimeout(() => {
+          readRetryTimers.current.delete(conversationId);
+          sendReadReceipt(conversationId, attempt + 1, skipVisibility);
+        }, 700 * (attempt + 1));
+        readRetryTimers.current.set(conversationId, timer);
+      });
+  }
   /** Acknowledges the open chat shortly after it shows an inbound message, so
    *  the badge never climbs while the operator is looking at the conversation. */
   const scheduleReadReceipt = useCallback((conversationId: string) => {
@@ -829,16 +884,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     readReceiptTimer.current = window.setTimeout(() => {
       readReceiptTimer.current = 0;
       // Settings (or another tab/fullscreen overlay) may have covered the chat
-      // while the timer was pending: do not mark the customer as read unseen.
-      if (!isChatVisibleForRead(conversationId)) return;
-      // Backup snapshots are read-only; never write a read watermark into one.
-      if (isArchivedWorkspace(activeRef.current?.accountId)) return;
-      // Reading this chat clears its desktop notification, even if the toast
-      // was never clicked (it used to linger and look like a repeat alert).
-      dismissConversationNotifications(conversationId);
-      void post(`/conversations/${conversationId}/read`).catch(() => {});
-    }, 1200);
-  }, [dismissConversationNotifications, isChatVisibleForRead, isArchivedWorkspace]);
+      // while the timer was pending: sendReadReceipt re-checks visibility and
+      // never marks the customer as read unseen.
+      sendReadReceipt(conversationId);
+    }, 300);
+  }, [isChatVisibleForRead, isArchivedWorkspace]);
 
   async function refreshConversationMessages(id: string) {
     if (deletedConversationIds.current.has(id)) return;
@@ -1297,7 +1347,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           for (const message of added) {
             const existing = next.findIndex((m) => m.id === message.id);
             if (existing >= 0) {
-              if (next[existing] === message) continue;
+              const known = next[existing];
+              if (known === message || JSON.stringify(known) === JSON.stringify(message)) continue;
               next = next.slice();
               next[existing] = message;
               continue;
@@ -1580,7 +1631,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
         const conversationId = belongsToActive && active ? active.id : evt.conversationId;
         const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
-        if (evt.type === 'message.new') updateConversationPreview(scopedMessage);
+        if (evt.type === 'message.new') updateConversationPreview(scopedMessage, { bumpUnread: (evt as any).read !== true });
         else updateConversationLastMessagePreview(scopedMessage);
         if (belongsToActive || messagesCache.current.has(conversationId)) {
           updateConversationMessages(conversationId, (prev) => {
@@ -1650,8 +1701,8 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           }
           const contactName = usableName(evt.contactName)
             ? String(evt.contactName)
-            : usableName(conv?.contact.name)
-              ? String(conv?.contact.name)
+            : conv
+              ? (contactTitle(conv.contact, conv.isGroup) || '新消息')
               : '新消息';
           const account = accountsRef.current.find((a) => a.id === (evt.accountId ?? conv?.accountId));
           const title = accountsRef.current.length > 1 && account ? `${contactName} · ${account.name}` : contactName;
@@ -1675,6 +1726,11 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           if (Number(snapshot.unread) === 0) dismissConversationNotifications(snapshot.id);
           const viewing = isChatVisibleForRead(snapshot.id);
           applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
+          // A message arrived while the chat is visibly open: the broadcast
+          // still carries the server's transient unread count. Acknowledge it
+          // promptly so the badge cannot flash back and the next list response
+          // reads 0 from the server.
+          if (viewing && Number(snapshot.unread) > 0) scheduleReadReceipt(snapshot.id);
         }
         // Older servers/events without a row payload still reconcile; a known
         // row was fully applied above, an unknown row needs one fetch.
@@ -1903,6 +1959,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             isGroup: Boolean(item.isGroup),
             muted: Boolean(item.muted),
             unread: item.unread,
+            read: item.unread === false,
             silent: backlog || item.unread === false,
             message,
           });
@@ -2057,7 +2114,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     // message page downloads (that used to be several seconds on a phone link).
     if (conv.unread > 0 && !isArchivedWorkspace(conv.accountId)) {
       applyConversationUpdate({ ...conv, unread: 0 });
-      void post(`/conversations/${conv.id}/read`).catch(() => {});
+      sendReadReceipt(conv.id, 0, true);
     }
     try {
       // 80 recent messages is the first paint window; older pages load on
@@ -2116,7 +2173,21 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (messageSnapshotTimer.current) window.clearTimeout(messageSnapshotTimer.current);
     messageSnapshotTimer.current = window.setTimeout(() => {
       messageSnapshotTimer.current = null;
-      saveMessageSnapshot(id, list);
+      // localStorage holds up to ~1.8 MB of recent chats; parsing and
+      // re-serializing that synchronously every time a message changes caused
+      // visible frame drops while scrolling a long chat. Defer it to idle time.
+      const run = () => {
+        messageSnapshotIdle.current = null;
+        saveMessageSnapshot(id, list);
+      };
+      const ric = (window as any).requestIdleCallback as ((cb: () => void, opts?: { timeout: number }) => number) | undefined;
+      if (typeof ric === 'function') {
+        const cic = (window as any).cancelIdleCallback as ((handle: number) => void) | undefined;
+        if (messageSnapshotIdle.current != null && typeof cic === 'function') cic(messageSnapshotIdle.current);
+        messageSnapshotIdle.current = ric(run, { timeout: 2000 });
+      } else {
+        run();
+      }
     }, 1200);
   }
 
@@ -2127,7 +2198,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
    * keep-alive service owns notifications; without this the list stayed on the
    * previous message for up to a minute even though the send had succeeded.
    */
-  function updateConversationPreview(message: Message) {
+  function updateConversationPreview(message: Message, opts: { bumpUnread?: boolean } = {}) {
     const apply = (list: Conversation[]) => {
       const index = list.findIndex((c) => c.id === message.conversationId);
       if (index < 0) return list;
@@ -2149,8 +2220,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         // Incoming message on a chat the operator is not looking at: bump the
         // badge here, together with the notification, instead of waiting for a
         // full list download (that wait is why the badge lagged on a phone).
+        // A message the server already reports as read (read on another
+        // device / silent backlog) must not raise a phantom unread badge.
         unread:
-          message.direction === 'in' && !viewing
+          message.direction === 'in' && !viewing && opts.bumpUnread !== false
             ? Math.max(0, Number(current.unread) || 0) + 1
             : current.unread,
       };
@@ -2451,6 +2524,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     readReceiptTimer.current = 0;
     if (messageSnapshotTimer.current) window.clearTimeout(messageSnapshotTimer.current);
     messageSnapshotTimer.current = null;
+    if (messageSnapshotIdle.current != null) {
+      (window as any).cancelIdleCallback?.(messageSnapshotIdle.current);
+      messageSnapshotIdle.current = null;
+    }
     if (syncAllTimerRef.current) window.clearInterval(syncAllTimerRef.current);
     syncAllTimerRef.current = 0;
     setSyncing(false);

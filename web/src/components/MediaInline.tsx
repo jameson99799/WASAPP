@@ -344,6 +344,8 @@ export function MediaInline({ message, auto, onOpen, order = 0 }: Props) {
   // 播放中的音频/视频滚出可视区后自动暂停（也覆盖切换会话/向上翻历史）。
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const loadStartedRef = useRef(false);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -374,10 +376,15 @@ export function MediaInline({ message, auto, onOpen, order = 0 }: Props) {
   }, [visible]);
 
   useEffect(() => {
-    if (!auto || !visible) { setLoading(false); return; }
-    if (media) return;
+    if (!auto || !visible) return;
+    if (media || loadStartedRef.current) return;
     if (!wantedImage && !wantedVideo && !wantedAudio) return;
+    // Start once, while the bubble first becomes visible. Do not abort/restart
+    // when a late image layout briefly toggles visibility: that used to fire a
+    // second preview request for the same picture and made scrolling jittery.
+    loadStartedRef.current = true;
     const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
     // Pictures ask for the downscaled preview; the original is only downloaded
     // when the operator opens the viewer. Video and voice notes still need their
@@ -387,9 +394,13 @@ export function MediaInline({ message, auto, onOpen, order = 0 }: Props) {
       .then((entry) => { if (!controller.signal.aborted) setMedia(entry); })
       .catch((e: any) => { if (!controller.signal.aborted) setError(e?.message ?? '媒体不可用'); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
+    // Visibility is intentionally only a start condition; unmount aborts below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [message.id, auto, visible]);
+
+  useEffect(() => () => {
+    loadAbortRef.current?.abort();
+  }, []);
 
   // Hold the blob URL for as long as this bubble renders it.
   useEffect(() => {

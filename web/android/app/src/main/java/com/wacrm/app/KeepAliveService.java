@@ -415,7 +415,7 @@ public class KeepAliveService extends Service {
                 while (recentIds.size() > 128) recentIds.removeLast();
             }
         }
-        if (contactName != null && !contactName.isEmpty()) {
+        if (contactName != null && usableName(contactName)) {
             synchronized (nameCache) { nameCache.put(conversationId, contactName); }
         }
         // JSON null 会被 optString 读成字面量 "null"，必须显式排除。
@@ -513,6 +513,12 @@ public class KeepAliveService extends Service {
                         if (conv == null) continue;
                         JSONObject contact = conv.optJSONObject("contact");
                         String name = contact == null ? "" : contact.optString("name", "");
+                        if (!usableName(name) && contact != null) {
+                            // Placeholder names like "." fall back to the phone number,
+                            // matching what the chat list / web notification shows.
+                            String digits = contact.optString("waId", "").replaceAll("[^0-9]", "");
+                            if (!digits.isEmpty()) name = "+" + digits;
+                        }
                         if (usableName(name)) names.put(conv.optString("id", ""), name);
                     }
                     synchronized (nameCache) {
