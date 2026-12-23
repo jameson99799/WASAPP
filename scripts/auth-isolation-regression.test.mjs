@@ -124,6 +124,7 @@ test('unbound staff cannot read or mutate foreign conversations or account contr
     ['POST', `/api/accounts/${accountB.id}/connect`],
     ['GET', `/api/accounts/${accountB.id}/qr`],
     ['POST', `/api/accounts/${accountB.id}/pairing-code`, { phoneNumber: '15550000001' }],
+    ['POST', `/api/conversations/${convB.id}/sync-latest`],
     ['POST', `/api/accounts/${accountB.id}/sync-history`],
     ['POST', `/api/accounts/${accountB.id}/logout`],
     ['POST', '/api/messages/private-message/react', { emoji: 'x' }],

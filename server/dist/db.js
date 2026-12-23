@@ -250,6 +250,16 @@ export function getDb() {
         return instance;
     const db = new DatabaseSync(path.join(config.dataDir, 'wa-crm.db'));
     db.exec('PRAGMA busy_timeout = 3000');
+    // WAL + NORMAL avoids an fsync on every single autocommit write (each webhook
+    // message runs several), while still being crash-safe against an app crash
+    // (only an OS/power loss can roll back the last transaction). This noticeably
+    // shortens message ingest on cloud disks.
+    try {
+        db.exec('PRAGMA synchronous = NORMAL');
+    }
+    catch {
+        /* default FULL still works */
+    }
     db.exec(SCHEMA);
     migrate(db);
     instance = db;

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, createReadStream, s
 import path from 'node:path';
 import { getDb, uid } from './db.js';
 import { checkAccessKey, currentAccessKey, issueTokenFor, issueWsTicket, issueMediaTicket, webhookSecret, authContextFromRequest, tokenFromRequest, revokeStaffSessions, revokeSessionToken, revokeAllAdminSessions } from './auth.js';
-import { accountDiagnostics, updateAccountSessionConfig, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, startManualBackupJob, getBackupJob, listBackupJobs, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, listAuditLog, recordAudit, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, upsertMessageReceipt, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
+import { accountDiagnostics, updateAccountSessionConfig, accountPairingCode, accountQr, accountRow, addConversationLabel, blockContact, checkNumber, clearConversationMessages, connectAccount, conversationDto, healStaleAccountStatuses, forceKillAccount, invalidateGroupDetails, parseReactionsJson, reactionSummary, detectContactLanguage, createAccount, createConversationForContact, createGroupConversation, createCallLink, createChannel, cancelBulk, clickButton, convertVideo, convertVoice, demoteChannelAdmin, deleteChannelById, deleteContact, deleteGroupPicture, deleteLabel, deleteProfilePicture, dedupeAccountConversations, getBlockedContacts, getBulkStatus, getChannel, getOpenwaApiKey, getGroupJoinInfo, getLabel, getLabelChats, joinGroup, listProviderTemplates, pinChat, rejectCall, revokeGroupInvite, searchGlobal, sendBulk, sendProviderTemplate, setGroupPicture, setMemberLabel, setPresence, transferChannelOwner, updateContact, updateProfilePicture, upsertLabel, votePoll, archiveAccount, startManualBackupJob, getBackupJob, listBackupJobs, restoreAccount, deleteGatewaySessionForAccount, stopAccountSession, testAccountWebhook, deleteAccountWebhook, listAccountWebhookFailures, redriveAccountWebhookFailures, listArchivedAccounts, listAuditLog, recordAudit, purgeArchivedAccount, deleteConversationChat, deleteMessageById, deleteStatus, deleteChannel, editMessageById, forwardMessageById, getConversationDetails, getConversationLabels, getContactAvatar, getConversationPresence, getChannels, getChannelMessages, getCatalog, getCatalogProducts, getCatalogProduct, getGlobalSyncJob, getGroupInvite, getGroupRequests, getGroupSettings, getStatuses, getStatusMedia, groupRequestAction, muteChannel, getStoredProfile, sendProduct, sendStatusMedia, subscribeChannel, updateProfile, getMessageMedia, getMessageMediaPreview, getMessageReactions, getMessageReceipts, upsertMessageReceipt, getSetting, publicWebhookBase, logoutAccount, getSyncJob, ingest, leaveGroup, listAccounts, listContacts, listConversations, listLabels, listLocalLabels, listLocalLabelConversations, createLocalLabel, updateLocalLabel, deleteLocalLabel, getConversationLocalLabels, addConversationLocalLabel, removeConversationLocalLabel, listMessages, listAccountActivity, listSyncJobs, manageGroupParticipants, markConversationRead, mediaEtag, messageDto, pinMessageById, reactToMessage, refreshAccountDirectory, refreshAccountStatus, refreshConversationContact, removeConversationLabel, resetAllSyncStatuses, searchMessages, searchInConversation, listMessagesBefore, listMessagesAfter, listPinnedMessages, sendAlbum, sendContactCard, sendLocation, sendMediaMessage, sendMessage, sendPoll, sendSticker, sendStatusText, sendTyping, setConversationFlags, starMessageById, startFullConversationSync, startGlobalSync, subscribeConversationPresence, syncAccountHistory, syncConversationHistory, catchUpConversationLatest, toProviderAccount, transcribeMessage, translateConversationMessages, translateMessage, updateAccountConfig, applyAccountStatus, resetAccountStatusHistory, updateGroupInfo, updateGroupSettings, } from './service.js';
 import { broadcast } from './ws.js';
 import { diagnoseOpenwaMedia } from './openwa-media.js';
 import { getBulkActive, getBulkConfig, getBulkRecord, listBulkRecords, saveBulkContent, saveBulkVariables, deleteBulkContent, startBulkRun, stopBulkRun, } from './service.js';
@@ -24,8 +24,10 @@ const ERROR_STATUS = {
 /**
  * Finds our row for a WhatsApp message id. Falls back to a suffix match because
  * OpenWA/WhatsApp ids come in both `true_<chat>_<hash>` and bare `<hash>` forms.
+ * When the event names its chat, the suffix scan stays inside that chat's rows
+ * (indexed by account+chat) instead of scanning the whole account.
  */
-function findMessageByWaId(db, accountId, waId) {
+function findMessageByWaId(db, accountId, waId, rawChatId = '') {
     if (!waId)
         return null;
     const exact = db
@@ -36,9 +38,23 @@ function findMessageByWaId(db, accountId, waId) {
     const short = waId.split('_').pop() ?? '';
     if (short.length < 5)
         return null;
+    const bare = db
+        .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+        .get(accountId, short);
+    if (bare)
+        return bare;
+    const chatId = String(rawChatId ?? '').trim().replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/i, '@c.us');
+    const pattern = `%${short.replace(/[\\%_]/g, (ch) => `\\${ch}`)}`;
+    if (chatId) {
+        const scoped = db
+            .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_chat_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+            .get(accountId, chatId, pattern);
+        if (scoped)
+            return scoped;
+    }
     return (db
         .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
-        .get(accountId, `%${short.replace(/[\\%_]/g, (ch) => `\\${ch}`)}`) ?? null);
+        .get(accountId, pattern) ?? null);
 }
 function fail(reply, error) {
     const code = String(error?.code ?? '');
@@ -977,6 +993,21 @@ export async function registerRoutes(app) {
         try {
             const body = (req.body ?? {});
             return await syncConversationHistory(req.params.id, Number(body.limit) || 100);
+        }
+        catch (e) {
+            return fail(reply, e);
+        }
+    });
+    // Lightweight newest-page catch-up for an open chat (fast lane, throttled).
+    // Keeps missed/late live messages appearing within seconds without running a
+    // full history walk; silent like history sync (no unread/notification).
+    app.post('/api/conversations/:id/sync-latest', async (req, reply) => {
+        const own = staffAccountId(req);
+        const dto = conversationDto(req.params.id);
+        if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own))
+            return reply;
+        try {
+            return await catchUpConversationLatest(req.params.id);
         }
         catch (e) {
             return fail(reply, e);
@@ -2535,7 +2566,7 @@ export async function registerRoutes(app) {
             if (!waId)
                 return { ok: true, ignored: true };
             const db = getDb();
-            const row = findMessageByWaId(db, accountId, waId);
+            const row = findMessageByWaId(db, accountId, waId, String(data.chatId ?? ''));
             if (row && body !== undefined) {
                 db.prepare('UPDATE messages SET text = ?, translation = NULL WHERE id = ?').run(body, row.id);
                 const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id);
@@ -2551,7 +2582,7 @@ export async function registerRoutes(app) {
             if (!waId)
                 return { ok: true, ignored: true };
             const db = getDb();
-            const row = findMessageByWaId(db, accountId, waId);
+            const row = findMessageByWaId(db, accountId, waId, String(payload.data?.chatId ?? ''));
             if (row) {
                 // OpenWA sends either the post-apply { senderId: emoji } snapshot
                 // (data.reactions) or a single change (data.senderId + data.reaction).
@@ -2656,11 +2687,24 @@ export async function registerRoutes(app) {
                 .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
                 .get(accountId, waId);
             if (!row && waId) {
-                const short = likeEscape(waId.split('_').pop() ?? '');
-                if (short.length >= 5) {
+                const shortRaw = waId.split('_').pop() ?? '';
+                if (shortRaw.length >= 5) {
                     row = db
-                        .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
-                        .get(accountId, `%${short}`);
+                        .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+                        .get(accountId, shortRaw);
+                }
+                if (!row) {
+                    const short = likeEscape(shortRaw);
+                    if (short.length >= 5) {
+                        const chatId = String(data.chatId ?? '').trim().replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/i, '@c.us');
+                        row = chatId
+                            ? db
+                                .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_chat_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+                                .get(accountId, chatId, `%${short}`)
+                            : db
+                                .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+                                .get(accountId, `%${short}`);
+                    }
                 }
             }
             if (row) {
@@ -2747,7 +2791,7 @@ export async function registerRoutes(app) {
             if (!waId || !['delivered', 'read', 'played'].includes(requested))
                 return { ok: true, ignored: true };
             const db = getDb();
-            const row = findMessageByWaId(db, accountId, waId);
+            const row = findMessageByWaId(db, accountId, waId, String(data.chatId ?? ''));
             if (!row)
                 return { ok: true, ignored: true };
             const conv = db.prepare('SELECT is_group FROM conversations WHERE id = ?').get(row.conversation_id);
@@ -4285,8 +4329,8 @@ export async function registerRoutes(app) {
         }
         const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
         return {
-            version: '0.9.121',
-            versionCode: 169,
+            version: '0.9.122',
+            versionCode: 170,
             apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
             apkHosted: Boolean(file),
             ...(apkSize ? { apkSize, apkSha256 } : {}),

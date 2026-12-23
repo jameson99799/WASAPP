@@ -643,6 +643,7 @@ export async function listMessagesPage(
   limit = 100,
   offset = 0,
   after = '',
+  opts: { fast?: boolean; timeoutMs?: number; retries?: number } = {},
 ): Promise<{ messages: any[]; total: number }> {
   const qs = new URLSearchParams({
     chatId,
@@ -654,7 +655,13 @@ export async function listMessagesPage(
   // message arriving mid-sync cannot shift the walk and make it skip or repeat
   // rows the way `offset` does.
   if (after) qs.set('after', after);
-  const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`);
+  const data = await apiGet(
+    account,
+    `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`,
+    opts.timeoutMs ?? 30_000,
+    opts.retries ?? 5,
+    opts.fast ? 'fast' : 'sync',
+  );
   return {
     messages: asArray(data, 'messages'),
     total: Number(data?.total ?? 0) || 0,

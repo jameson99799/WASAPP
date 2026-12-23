@@ -431,6 +431,21 @@ const server = createServer(async (req, res) => {
           : { ok: true };
       }
     }
+    else if (/^\/conversations\/[^/]+\/sync-latest$/.test(endpoint) && req.method === 'POST') {
+      const id = endpoint.split('/')[2];
+      (state.catchUpCalls ??= []).push(id);
+      let inserted = 0;
+      if (state.catchUpMessage && state.catchUpMessage.conversationId === id) {
+        const missed = state.catchUpMessage;
+        state.catchUpMessage = null;
+        const rows = state.messages[id] ?? (state.messages[id] = []);
+        if (!rows.some((m) => m.id === missed.id)) {
+          rows.push(missed);
+          inserted = 1;
+        }
+      }
+      result = { inserted };
+    }
     else if (/^\/conversations\/[^/]+\/detect-language$/.test(endpoint) && req.method === 'POST') {
       const id = endpoint.split('/')[2];
       (state.langDetectCalls ??= []).push({ id, force: Boolean(input?.force) });
@@ -1989,11 +2004,11 @@ test('a pinned chat keeps the server order when a new message arrives', async (t
   assert.deepEqual(await order(), ['Customer B', 'Customer A'], 'and the list refresh does not move it back');
 });
 
-test('an incoming message bumps the unread badge before any list response lands', async (t) => {
+test('an incoming message bumps the unread badge locally without a full list download', async (t) => {
   const page = await pageFor(t);
   await openChat(page, 'B');
-  scenario.holdList = { started: deferred(), release: deferred() };
-  t.after(() => scenario.holdList?.release.resolve());
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const listRequestsBefore = scenario.conversationListRequests ?? 0;
   const incoming = { ...message('chat-a', 'Badge without a fetch', 'chat-a-badge'), createdAt: Date.now() };
   scenario.messages['chat-a'].push(incoming);
   scenario.unreadIds = { 'chat-a': 1 };
@@ -2001,8 +2016,6 @@ test('an incoming message bumps the unread badge before any list response lands'
     socket.send(JSON.stringify({ type: 'message.new', conversationId: 'chat-a', message: incoming,
       accountId: 'account-a', contactName: 'Customer A' }));
   }
-  // The list request that follows is held open: only local state can show this.
-  await scenario.holdList.started.promise;
   await page.waitForFunction(() => {
     const row = [...document.querySelectorAll('.conv')].find((el) => el.textContent.includes('Customer A'));
     return Boolean(row?.querySelector('.badge'));
@@ -2010,9 +2023,22 @@ test('an incoming message bumps the unread badge before any list response lands'
   const row = await page.evaluate(() => [...document.querySelectorAll('.conv')]
     .find((el) => el.textContent.includes('Customer A'))?.textContent || '');
   assert.match(row, /Badge without a fetch/, 'the row preview is patched locally too');
-  scenario.holdList.release.resolve();
-  scenario.holdList = null;
+  // Wait past the old 1.5s debounced full-list refresh window.
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.equal(scenario.conversationListRequests ?? 0, listRequestsBefore,
+    'a known conversation is patched locally instead of downloading the whole list per message');
   scenario.unreadIds = null;
+});
+
+test('opening a chat pulls the newest gateway page when a message was missed', async (t) => {
+  const page = await pageFor(t);
+  scenario.catchUpMessage = { ...message('chat-a', 'Missed on WhatsApp Web', 'catchup-missed-1'), createdAt: 9000 };
+  await openChat(page, 'A');
+  await page.waitForFunction(
+    () => document.querySelector('.messages')?.textContent.includes('Missed on WhatsApp Web'),
+    { timeout: 5000 },
+  );
+  assert.ok((scenario.catchUpCalls ?? []).includes('chat-a'), 'opening the chat requested the newest gateway page');
 });
 
 test('finished bulk task releases the send button and refreshes saved records', async (t) => {
@@ -4240,6 +4266,7 @@ test('a read-only backup workspace stops live polling until the operator returns
   const snapshot = () => ({
     conversations: scenario.conversationListRequests ?? 0,
     activity: scenario.activityRequests ?? 0,
+    catchUps: (scenario.catchUpCalls ?? []).length,
     backupMessageGets: (scenario.messageGetRequests ?? []).filter((entry) => entry.id.startsWith('bk-')).length,
   });
   const before = snapshot();
@@ -4248,6 +4275,7 @@ test('a read-only backup workspace stops live polling until the operator returns
   const after = snapshot();
   assert.equal(after.conversations, before.conversations, 'a backup workspace must not re-fetch the live conversation list');
   assert.equal(after.activity, before.activity, 'a backup workspace must not poll live activity');
+  assert.equal(after.catchUps, 0, 'a backup workspace must never ask the gateway for catch-up');
   assert.equal(after.backupMessageGets, before.backupMessageGets, 'a backup chat must not poll stored messages');
   assert.equal(await page.$('.composer textarea'), null, 'the backup stays read-only');
   assert.ok(await page.evaluate(() => document.querySelector('.messages').textContent.includes('History A')));

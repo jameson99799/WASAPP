@@ -578,7 +578,7 @@ export async function listMessagesForChat(account, sessionId, chatId, limit = 50
     return page.messages;
 }
 /** Reads one page of persisted history plus the total row count. */
-export async function listMessagesPage(account, sessionId, chatId, limit = 100, offset = 0, after = '') {
+export async function listMessagesPage(account, sessionId, chatId, limit = 100, offset = 0, after = '', opts = {}) {
     const qs = new URLSearchParams({
         chatId,
         limit: String(Math.min(Math.max(limit, 1), 100)),
@@ -590,7 +590,7 @@ export async function listMessagesPage(account, sessionId, chatId, limit = 100, 
     // rows the way `offset` does.
     if (after)
         qs.set('after', after);
-    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`);
+    const data = await apiGet(account, `/sessions/${encodeURIComponent(sessionId)}/messages?${qs}`, opts.timeoutMs ?? 30_000, opts.retries ?? 5, opts.fast ? 'fast' : 'sync');
     return {
         messages: asArray(data, 'messages'),
         total: Number(data?.total ?? 0) || 0,

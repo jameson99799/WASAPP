@@ -40,6 +40,7 @@ const gateway = createServer((req, res) => {
   let status = 200;
   if (endpoint === 'chats') result = state.chats ?? [];
   else if (endpoint === 'messages') {
+    state.messageReads = (state.messageReads ?? 0) + 1;
     state.onMessages?.(url.searchParams.get('chatId'));
     const rows = state.messages?.[url.searchParams.get('chatId')] ?? [];
     result = { messages: url.searchParams.get('after') ? [] : rows, total: rows.length };
@@ -124,6 +125,45 @@ test('history sync preserves a live message received during the gateway request'
   state.onMessages = () => { store(account.id, phone, 1_750_000_000_000, 'live-during-sync'); state.onMessages = null; };
   await service.syncAccountHistory(account.id);
   assert.equal(service.listConversations(account.id)[0].lastMessageAt, 1_750_000_000_000);
+});
+
+test('newest-page catch-up pulls missed and phone-sent messages silently and is throttled per chat', async () => {
+  const { account, state } = fixture();
+  const conv = service.ensureConversation(account.id, phone, 'Catch-up contact');
+  store(account.id, phone, 1_700_000_000_000, 'catchup-local');
+  state.messages = { [phone]: [
+    { id: 'catchup-missed', timestamp: 1_750_000_000, body: 'Missed by webhook' },
+    { id: 'catchup-phone-sent', timestamp: 1_760_000_000, body: 'Sent from WhatsApp Web', fromMe: true },
+    { id: 'catchup-local', timestamp: 1_700_000_000, body: 'catchup-local' },
+  ] };
+  const first = await service.catchUpConversationLatest(conv.id);
+  assert.equal(first.inserted, 2);
+  assert.equal(state.messageReads, 1, 'one fast newest-page read');
+  const rows = service.listMessages(conv.id);
+  assert.deepEqual(rows.map((m) => m.text), ['catchup-local', 'Missed by webhook', 'Sent from WhatsApp Web']);
+  assert.equal(rows.find((m) => m.text === 'Sent from WhatsApp Web').direction, 'out');
+  const dto = service.conversationDto(conv.id);
+  assert.equal(dto.unread, 0, 'catch-up is silent: never creates unread');
+  assert.equal(dto.lastMessageAt, 1_760_000_000_000);
+  const throttled = await service.catchUpConversationLatest(conv.id);
+  assert.equal(throttled.skipped, true);
+  assert.equal(throttled.inserted, 0);
+  assert.equal(state.messageReads, 1, 'a throttled catch-up does not touch the gateway');
+  state.messages[phone].push({ id: 'catchup-second', timestamp: 1_770_000_000, body: 'Second missed message' });
+  const forced = await service.catchUpConversationLatest(conv.id, { force: true });
+  assert.equal(forced.inserted, 1);
+  assert.equal(state.messageReads, 2);
+  assert.equal(service.listMessages(conv.id).at(-1).text, 'Second missed message');
+});
+
+test('the sync-latest route returns the catch-up result for its conversation', async () => {
+  const { account, state } = fixture();
+  const conv = service.ensureConversation(account.id, phone, 'Route contact');
+  state.messages = { [phone]: [{ id: 'route-missed', timestamp: 1_750_000_000, body: 'Route catch-up' }] };
+  const response = await app.inject({ method: 'POST', url: `/api/conversations/${conv.id}/sync-latest` });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().inserted, 1);
+  assert.equal(service.listMessages(conv.id)[0].text, 'Route catch-up');
 });
 
 test('partial profile-picture batches retry omitted ids and keep completed pictures', async () => {

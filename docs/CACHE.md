@@ -138,3 +138,13 @@ SQLite 数据库只保存消息正文和元数据，**不保存图片/视频/文
 - **草稿流优先**：`doTranslate` 先把 `/api/translate/stream` 请求发出后再启动语言检测（检测失败 catch 时也会补启）；首轮默认语言流式结果立即显示，检测到新语言仍 `noCache:false` 重启并复用新语言缓存；自动模式不触发 AI 检测。
 - **缓存/提示词不变**：默认提示词、`cacheKey`、`translate_cache` 表与 24h 联系人语言检测节流（`language_checked_at`）保持不变；A/B 测速显示提示词差异在噪声内，单条草稿延迟瓶颈是模型/中转发一次请求（本地约 1.2–1.8s，波动时 4–6s）。
 - **验证**：服务端 301/301、翻译性能 39/39、浏览器 UI 回归 164/164、冒烟 ALL PASS；`scripts/translation-performance-regression.test.mjs` 新增共享任务提升用例；`scripts/ui-regression.test.mjs` 新增自动模式 0 次检测、打开会话与草稿共享检测、F4 二次重译流式+失败保旧预览。
+
+## 10. 消息收取与对话打开速度（0.9.122）
+
+- **主动补拉兜底**：`POST /api/conversations/:id/sync-latest` → `catchUpConversationLatest` 只读网关最新一页（100 条，`fast` 快车道、8s 超时、0 重试），每会话单飞 + 3s 节流（`LATEST_CATCH_UP_INTERVAL_MS`），按 `history:true, silent:true` 静默入库，新增才广播 `history.synced`（不制造未读/提醒）；前端打开会话 `force:true` 触发，WS 重连/回到前台/可见聊天轮询也会在 4–8s 间隔兜底；只读备份、归档账号、非 OpenWA/无 sessionId 不触网。
+- **入库去重索引化**：`findMessageRow` 用唯一索引精确/短 ID 匹配，后缀 `LIKE` 只限该会话 `conversation_id`（`idx_messages_conv`），新会话跳过；`routes.ts` ack/receipt/edit/reaction 同样先短 ID 精确并按 chatId 限定；不再每条消息扫描并排序全账号 `messages`。
+- **SQLite 写入**：WAL + `PRAGMA synchronous=NORMAL`，减少 webhook 每条消息多次 autocommit 的 fsync；缓存/翻译链路不变。
+- **前端列表与轮询**：已知会话 `message.new`/`message.updated`/`conversation.updated` 本地补丁预览/未读/最新译文，不下载全量会话列表；未知会话与无快照事件仍补拉；新增 45s 低频列表对账。打开会话仍先读本地 80 条并显示缓存，补拉并行且不阻塞首屏。
+- **自动历史同步**：队列单并发（每会话完成后再等 1.5s 下一个），避免新会话爆发时抢占网关读取配额（每网关 750ms 间隔与 429 冷却保持）。
+- **红线**：补拉静默、单飞、节流、快车道；不因补拉制造未读/通知；`@lid`/`@c.us` 不合并的方言匹配策略不变；归档只读 preHandler 与备份不触网关不变；`OPENWA_READ_INTERVAL_MS` 节流、429 冷却、`withMediaSlot` 等媒体红线不变；同步历史/补漏只同步不提醒。
+- **验证**：服务端 304/304、翻译性能 39/39、浏览器 UI 165/165、冒烟 ALL PASS；新增与更新用例见 `docs/TROUBLESHOOTING.md` 19.4。

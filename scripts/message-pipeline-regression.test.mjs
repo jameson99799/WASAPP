@@ -133,6 +133,21 @@ function ingest(f, input) {
   return service.ingest(f.account.id, { waChatId: f.jid, timestamp: 1700000000000, waMessageId: `wa-${++serial}`, ...input }, { silent: true, translate: false });
 }
 
+test('short message-id dedupe stays inside the message conversation', () => {
+  const a = fixture();
+  const b = fixture();
+  ingest(a, { waMessageId: 'ABCDEF12345', text: 'first chat copy' });
+  // The same bare suffix in a different chat is a different message; the old
+  // account-wide suffix scan wrongly dropped it (and scanned every message).
+  const other = ingest(b, { waMessageId: `true_${b.jid}_ABCDEF12345`, text: 'second chat copy' });
+  assert.ok(other, 'a different conversation keeps its message');
+  assert.equal(service.listMessages(b.conv.id).length, 1);
+  // Within the same conversation the long/short forms still dedupe.
+  const dup = ingest(b, { waMessageId: 'true_other-chat_ABCDEF12345', text: 'duplicate in same chat' });
+  assert.equal(dup, null);
+  assert.equal(service.listMessages(b.conv.id).length, 1);
+});
+
 test('force translating text calls the AI again even if the old translation was cached', async () => {
   const f = fixture(); const m = ingest(f, { text: 'A unique business sentence', type: 'text' });
   const first = await service.translateMessage(m.id);

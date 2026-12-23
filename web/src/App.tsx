@@ -929,6 +929,43 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     if (id) await refreshConversationMessages(id);
   }, []);
 
+  // Lightweight gateway catch-up for the conversation currently on screen:
+  // pulls only the newest gateway page (fast lane, throttled server-side) so a
+  // late/lost webhook or a message sent from WhatsApp Web/phone still lands
+  // within seconds. Silent: history ingestion never creates unread/notifies.
+  const latestCatchUpAtRef = useRef<Map<string, number>>(new Map());
+  const latestCatchUpBusyRef = useRef<Set<string>>(new Set());
+  function updateConversationLastMessagePreview(message: Message) {
+    const apply = (list: Conversation[]) => {
+      const index = list.findIndex((c) => c.id === message.conversationId);
+      if (index < 0) return list;
+      const current = list[index];
+      const last = current.lastMessage;
+      if (!last) return list;
+      if (last.createdAt && message.createdAt && last.createdAt !== message.createdAt) return list;
+      if (
+        last.text === message.text &&
+        (last.translation ?? null) === (message.translation ?? null) &&
+        last.direction === message.direction
+      ) return list;
+      const updated: Conversation = {
+        ...current,
+        lastMessage: {
+          ...last,
+          text: message.text,
+          translation: message.translation ?? null,
+          direction: message.direction,
+        },
+      };
+      const next = list.slice();
+      next[index] = updated;
+      return next;
+    };
+    const nextRef = apply(conversationsRef.current);
+    if (nextRef !== conversationsRef.current) conversationsRef.current = nextRef;
+    setConversations((prev) => apply(prev));
+  }
+
   const refreshAll = useCallback(async () => {
     const refreshId = ++workspaceRefreshRef.current;
     const tokenAtStart = getToken();
@@ -1149,6 +1186,41 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
    *  that the socket is still carrying events. */
   const lastWsFrameRef = useRef(0);
   const lastFullPollRef = useRef(0);
+  async function syncConversationLatest(id?: string | null, opts: { force?: boolean } = {}) {
+    const conversationId = String(id ?? '');
+    if (!conversationId || readOnlyRef.current) return;
+    const conv = conversationsRef.current.find((c) => c.id === conversationId)
+      ?? (activeRef.current?.id === conversationId ? activeRef.current : null);
+    if (!conv || isArchivedWorkspace(conv.accountId)) return;
+    const now = Date.now();
+    const last = latestCatchUpAtRef.current.get(conversationId) ?? 0;
+    // A healthy socket means webhooks are arriving instantly, so a periodic
+    // 8s reconcile is plenty; when the socket goes silent, catch up on every
+    // 4s active-chat tick alongside the local cursor poll.
+    const interval = opts.force ? 0 : (now - lastWsFrameRef.current > 8000 ? 4000 : 8000);
+    if (!opts.force && now - last < interval) return;
+    if (latestCatchUpBusyRef.current.has(conversationId)) return;
+    latestCatchUpBusyRef.current.add(conversationId);
+    latestCatchUpAtRef.current.set(conversationId, now);
+    if (latestCatchUpAtRef.current.size > 200) {
+      for (const [key, at] of latestCatchUpAtRef.current) {
+        if (now - at > 5 * 60_000) latestCatchUpAtRef.current.delete(key);
+      }
+    }
+    try {
+      const result = await post<{ inserted?: number }>(`/conversations/${conversationId}/sync-latest`, {});
+      if (Number(result?.inserted) > 0) {
+        if (activeRef.current?.id === conversationId) {
+          void refreshActiveMessages(conversationId).catch(() => {});
+        }
+        void refreshConversations(undefined, { fresh: true }).catch(() => {});
+      }
+    } catch {
+      /* best-effort: live webhook + local polling still work */
+    } finally {
+      latestCatchUpBusyRef.current.delete(conversationId);
+    }
+  }
   useEffect(() => {
     if (!activeConv) return;
     let cancelled = false;
@@ -1166,6 +1238,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       if (readOnlyRef.current) return;
       if (document.hidden || busy) return;
       const conversationId = activeConv.id;
+      // Best-effort newest-page catch-up (self-throttled; no await so the local
+      // cursor poll and rendering are never held hostage by the gateway).
+      void syncConversationLatest(conversationId);
       const current = messagesRef.current;
       // Pending rows are client-side bubbles with a local clock and a temp id;
       // using one as the cursor could skip real messages (its createdAt may be
@@ -1496,11 +1571,17 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         const msg: Message = evt.message;
         const active = activeRef.current;
         const target = conversationsRef.current.find((c) => c.id === evt.conversationId);
+        const knownConversation = Boolean(target);
+        const msgAccount = String(evt.accountId ?? target?.accountId ?? '');
+        // A message on another account is invisible in the current workspace,
+        // so notify even when the window is focused.
+        const otherAccount = Boolean(msgAccount) && msgAccount !== accountRef.current;
         const belongsToActive =
           Boolean(active) && (active!.id === evt.conversationId || (target ? sameConversation(active!, target) : false));
         const conversationId = belongsToActive && active ? active.id : evt.conversationId;
         const scopedMessage = msg.conversationId === conversationId ? msg : { ...msg, conversationId };
         if (evt.type === 'message.new') updateConversationPreview(scopedMessage);
+        else updateConversationLastMessagePreview(scopedMessage);
         if (belongsToActive || messagesCache.current.has(conversationId)) {
           updateConversationMessages(conversationId, (prev) => {
             if (evt.type === 'message.updated') {
@@ -1533,6 +1614,12 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
           });
         }
+        // The preview/unread changes were already applied locally above (and
+        // the server follows with a full conversation.updated snapshot), so a
+        // full conversation-list download is only needed when this is a brand
+        // new/unknown conversation. Avoiding one list fetch per message keeps
+        // slow links and big inboxes responsive.
+        const needsListFetch = !knownConversation && !otherAccount;
         if (evt.type === 'message.new' && msg.direction !== 'out') {
           // The chat is on screen, so acknowledge it right away: otherwise the
           // unread badge climbs while the operator is reading the conversation.
@@ -1544,25 +1631,21 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
           // another device is respected even before the list refresh lands.
           const muted = Boolean((evt as any).muted ?? conv?.muted);
           if (muted) {
-            debouncedRefreshList();
+            if (needsListFetch) debouncedRefreshList();
             return;
           }
           // Catch-up/backlog or already-read rows from the HTTP poll update the
           // list and chat but must not alert again.
           if ((evt as any).silent) {
-            debouncedRefreshList();
+            if (needsListFetch) debouncedRefreshList();
             return;
           }
-          const msgAccount = String(evt.accountId ?? conv?.accountId ?? '');
-          // A message on another account is invisible in the current
-          // workspace, so notify even when the window is focused.
-          const otherAccount = Boolean(msgAccount) && msgAccount !== accountRef.current;
           // A chat that is currently open and visible is being read right now
           // (the read receipt is scheduled above): never pop a notification for
           // it, even if the browser window is not the focused one.
           const viewingChat = isChatVisibleForRead(conversationId);
           if (!otherAccount && ((!document.hidden && document.hasFocus()) || viewingChat)) {
-            debouncedRefreshList();
+            if (needsListFetch) debouncedRefreshList();
             return;
           }
           const contactName = usableName(evt.contactName)
@@ -1578,7 +1661,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             { seed: msg.id, conversationId: evt.conversationId },
           );
         }
-        debouncedRefreshList();
+        if (needsListFetch) debouncedRefreshList();
       } else if (evt.type === 'conversation.deleted') {
         discardConversation(String(evt.conversationId));
       } else if (evt.type === 'conversation.updated') {
@@ -1587,12 +1670,15 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         // after the next list download. While this chat is the one on screen
         // it cannot be unread, so never flash a badge on it.
         const snapshot = (evt as any).conversation as Conversation | undefined;
+        const knownRow = Boolean(snapshot?.id) && conversationsRef.current.some((c) => c.id === snapshot!.id);
         if (snapshot?.id) {
           if (Number(snapshot.unread) === 0) dismissConversationNotifications(snapshot.id);
           const viewing = isChatVisibleForRead(snapshot.id);
           applyConversationUpdate(viewing ? { ...snapshot, unread: 0 } : snapshot);
         }
-        debouncedRefreshList();
+        // Older servers/events without a row payload still reconcile; a known
+        // row was fully applied above, an unknown row needs one fetch.
+        if (!snapshot?.id || (!knownRow && snapshot.accountId === accountRef.current)) debouncedRefreshList();
       } else if (evt.type === 'history.synced' || evt.type === 'messages.translated') {
         debouncedRefreshList();
         const evtConv = String((evt as any).conversationId ?? '');
@@ -1711,6 +1797,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         if (!readOnlyRef.current) {
           void refreshConversations().catch(() => {});
           void refreshActiveMessages().catch(() => {});
+          void syncConversationLatest(activeRef.current?.id);
         }
       };
       ws.onmessage = (event) => {
@@ -1840,6 +1927,13 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       void pollActivity();
     };
     const activityTimer = window.setInterval(() => void pollActivity(), 3000);
+    // Low-frequency safety net for a single lost conversation.updated frame:
+    // per-message events patch the list locally now, so a full list download
+    // every 45s is enough instead of one per incoming message.
+    const listReconcileTimer = window.setInterval(() => {
+      if (closed || readOnlyRef.current || document.hidden) return;
+      void refreshConversations().catch(() => {});
+    }, 45_000);
 
     // Keep NAT/proxy timeouts from silently dropping the idle socket, and use
     // the pong as a liveness probe. 5 s ping + 12 s silence threshold: a
@@ -1872,6 +1966,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       if (!readOnlyRef.current) {
         void refreshConversations().catch(() => {});
         void pollActivity();
+        void syncConversationLatest(activeRef.current?.id);
       }
       // Back from the background: a socket that stayed OPEN but went silent is
       // dead (the phone suspended the WebView). Rebuild it now instead of
@@ -1909,6 +2004,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       clearConnectTimer();
       window.clearInterval(ping);
       window.clearInterval(activityTimer);
+      window.clearInterval(listReconcileTimer);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
       document.removeEventListener('visibilitychange', wake);
@@ -1953,6 +2049,10 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     messagesRef.current = cached ?? [];
     setMessages(cached ?? []);
     setMessageLoad({ id: conv.id, loading: true, error: '' });
+    // Pull the newest gateway page in parallel with the local load: if a
+    // webhook was late/missed (or the message was sent from WhatsApp Web /
+    // the phone), the chat fills in without a manual "同步历史".
+    void syncConversationLatest(conv.id, { force: true });
     // The unread badge must clear the moment the chat opens, not after the
     // message page downloads (that used to be several seconds on a phone link).
     if (conv.unread > 0 && !isArchivedWorkspace(conv.accountId)) {

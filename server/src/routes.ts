@@ -163,6 +163,7 @@ getMessageMediaPreview,
   subscribeConversationPresence,
   syncAccountHistory,
   syncConversationHistory,
+  catchUpConversationLatest,
   toProviderAccount,
   transcribeMessage,
   translateConversationMessages,
@@ -205,8 +206,10 @@ const ERROR_STATUS: Record<string, number> = {
 /**
  * Finds our row for a WhatsApp message id. Falls back to a suffix match because
  * OpenWA/WhatsApp ids come in both `true_<chat>_<hash>` and bare `<hash>` forms.
+ * When the event names its chat, the suffix scan stays inside that chat's rows
+ * (indexed by account+chat) instead of scanning the whole account.
  */
-function findMessageByWaId(db: any, accountId: string, waId: string): any {
+function findMessageByWaId(db: any, accountId: string, waId: string, rawChatId = ''): any {
   if (!waId) return null;
   const exact = db
     .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
@@ -214,12 +217,26 @@ function findMessageByWaId(db: any, accountId: string, waId: string): any {
   if (exact) return exact;
   const short = waId.split('_').pop() ?? '';
   if (short.length < 5) return null;
+  const bare = db
+    .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+    .get(accountId, short);
+  if (bare) return bare;
+  const chatId = String(rawChatId ?? '').trim().replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/i, '@c.us');
+  const pattern = `%${short.replace(/[\\%_]/g, (ch: string) => `\\${ch}`)}`;
+  if (chatId) {
+    const scoped = db
+      .prepare(
+        "SELECT * FROM messages WHERE account_id = ? AND wa_chat_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(accountId, chatId, pattern);
+    if (scoped) return scoped;
+  }
   return (
     db
       .prepare(
         "SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1",
       )
-      .get(accountId, `%${short.replace(/[\\%_]/g, (ch: string) => `\\${ch}`)}`) ?? null
+      .get(accountId, pattern) ?? null
   );
 }
 
@@ -1133,6 +1150,20 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     try {
       const body = (req.body ?? {}) as any;
       return await syncConversationHistory((req.params as any).id, Number(body.limit) || 100);
+    } catch (e) {
+      return fail(reply, e);
+    }
+  });
+
+  // Lightweight newest-page catch-up for an open chat (fast lane, throttled).
+  // Keeps missed/late live messages appearing within seconds without running a
+  // full history walk; silent like history sync (no unread/notification).
+  app.post('/api/conversations/:id/sync-latest', async (req, reply) => {
+    const own = staffAccountId(req);
+    const dto = conversationDto((req.params as any).id);
+    if (!scopedConversation(reply, dto ? { account_id: dto.accountId } : null, own)) return reply;
+    try {
+      return await catchUpConversationLatest((req.params as any).id);
     } catch (e) {
       return fail(reply, e);
     }
@@ -2644,7 +2675,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const body = typeof data.body === 'string' ? data.body : undefined;
       if (!waId) return { ok: true, ignored: true };
       const db = getDb();
-      const row = findMessageByWaId(db, accountId, waId);
+      const row = findMessageByWaId(db, accountId, waId, String(data.chatId ?? ''));
       if (row && body !== undefined) {
         db.prepare('UPDATE messages SET text = ?, translation = NULL WHERE id = ?').run(body, row.id);
         const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as any;
@@ -2660,7 +2691,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const reaction = String(data.reaction ?? '').trim();
       if (!waId) return { ok: true, ignored: true };
       const db = getDb();
-      const row = findMessageByWaId(db, accountId, waId);
+      const row = findMessageByWaId(db, accountId, waId, String(payload.data?.chatId ?? ''));
       if (row) {
         // OpenWA sends either the post-apply { senderId: emoji } snapshot
         // (data.reactions) or a single change (data.senderId + data.reaction).
@@ -2763,11 +2794,24 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
         .get(accountId, waId) as any;
       if (!row && waId) {
-        const short = likeEscape(waId.split('_').pop() ?? '');
-        if (short.length >= 5) {
+        const shortRaw = waId.split('_').pop() ?? '';
+        if (shortRaw.length >= 5) {
           row = db
-            .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
-            .get(accountId, `%${short}`) as any;
+            .prepare('SELECT * FROM messages WHERE account_id = ? AND wa_message_id = ?')
+            .get(accountId, shortRaw) as any;
+        }
+        if (!row) {
+          const short = likeEscape(shortRaw);
+          if (short.length >= 5) {
+            const chatId = String(data.chatId ?? '').trim().replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/i, '@c.us');
+            row = chatId
+              ? db
+                  .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_chat_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+                  .get(accountId, chatId, `%${short}`) as any
+              : db
+                  .prepare("SELECT * FROM messages WHERE account_id = ? AND wa_message_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 1")
+                  .get(accountId, `%${short}`) as any;
+          }
         }
       }
       if (row) {
@@ -2845,7 +2889,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const requested = String(data.status ?? '').toLowerCase();
       if (!waId || !['delivered', 'read', 'played'].includes(requested)) return { ok: true, ignored: true };
       const db = getDb();
-      const row = findMessageByWaId(db, accountId, waId);
+      const row = findMessageByWaId(db, accountId, waId, String(data.chatId ?? ''));
       if (!row) return { ok: true, ignored: true };
       const conv = db.prepare('SELECT is_group FROM conversations WHERE id = ?').get(row.conversation_id) as { is_group?: number } | undefined;
       const next = requested === 'delivered' ? 'delivered' : 'read';
@@ -4294,8 +4338,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const fallbackUrl = String(process.env.APK_URL ?? '').trim() || 'https://github.com/jameson99799/WASAPP/raw/main/wa-crm-debug.apk';
     return {
-      version: '0.9.121',
-      versionCode: 169,
+      version: '0.9.122',
+      versionCode: 170,
       apkUrl: file && base ? `${base.replace(/\/+$/, '')}/api/mobile/app.apk` : fallbackUrl,
       apkHosted: Boolean(file),
       ...(apkSize ? { apkSize, apkSha256 } : {}),

@@ -1399,3 +1399,48 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK **0.9.121 / code 169**，minSdk 26 / targetSdk 34，沿用原签名（V2，证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,611,598** 字节，SHA-256 `317CDE1011349447FC28C12A3A40EDB0260A0F62890A6219C4242B256774283A`；包内 18 个网页资源与 `web/dist` 原始文件哈希一致、无 `.br/.gz`（共 20 个 public 文件，含 `cordova.js`/`cordova_plugins.js`）。
 - 未连接真实服务器/真机；单条草稿的真实延迟仍受线上 AI 配置/模型与中转影响，部署后需 Ctrl+F5 在 `https://wa.sunseasteel.com` 实测。
 
+## 19. 消息收取慢、WhatsApp 网页版已打开但工作台没加载出来（0.9.122）
+
+### 19.1 现象与根因
+
+- 用户反馈：会出现消息收取比较慢的情况；在 WhatsApp 网页版已经打开某个对话并看到消息，工作台里对应对话还没加载出来。消息速度和对话速度是最重要的。
+- 代码侧根因：
+  1. **工作台只等 webhook，不主动补拉**：实时消息依赖 OpenWA webhook；webhook 迟到/丢失、网关重试、断线重连，或消息是在 WhatsApp 网页版/手机上发出的（不一定产生与 CRM 存储格式一致的 webhook），工作台打开会话时只读本地 SQLite（`GET /conversations/:id/messages`），没有任何从网关数据库补拉最新一页的路径，只能等人工「同步历史/同步全部」。所以会出现「WhatsApp 网页版已有，工作台没有」。
+  2. **每条新消息的后缀去重全表扫描**：`findMessageRow` 精确 ID 未命中后执行 `WHERE account_id = ? AND wa_message_id LIKE '%hash' ORDER BY created_at DESC LIMIT 1`，没有可用索引，等于每条新消息（入站、出站、同步）都扫描并排序整个账号的所有消息；消息量越大越慢，Node 单线程同步阻塞会拖慢 webhook 响应和所有接口。`routes.ts` 的 ack/receipt/edit 兜底也是同样的全表扫描。
+  3. **SQLite 每条写入都 fsync**：WAL 模式未设 `synchronous=NORMAL`（默认 FULL），webhook 一条消息会多次自动提交，云盘上每条都等落盘。
+  4. **前端每条消息触发整个会话列表下载**：`message.new`/`message.updated`/`conversation.updated` 即使已本地更新预览/角标/消息，仍 `debouncedRefreshList()` 拉取全部会话（最多 2000 条）；账号会话多或弱网时，列表请求与打开会话、发消息、WS 抢连接，拖慢对话切换。
+  5. **多个新会话并行全量历史同步**：`scheduleAutoSync` 对新会话 1.5 秒后直接启动全量历史遍历（最多 10000 条、每页 100、每页间隔 750ms），多个新联系人同时来消息时互相抢占网关读取通道。
+- 说明：本次无法直接登录生产服务器查看 `journalctl` / 网关日志，以上基于 0.9.121 线上版本代码与本地隔离复现；线上 webhook 本身若被网关/网络延迟，第 1 条主动补拉可兜底。
+
+### 19.2 修复（0.9.122）
+
+- **服务端 `providers/openwa.ts`**：`listMessagesPage` 新增选项 `{ fast?: boolean; timeoutMs?: number; retries?: number }`，补拉走交互快车道（`fast`）并设置 8 秒超时、0 重试，仍受每网关 750ms 间隔与 429 冷却约束。
+- **服务端 `service.ts`**：
+  - 新增 `catchUpConversationLatest(conversationId, { force?, limit? })`：每会话单飞 + 3 秒节流（`LATEST_CATCH_UP_INTERVAL_MS` 可调）；跳过归档/非 OpenWA/无 sessionId；兼容 `historyChatCandidates` 的 `@lid`/`@c.us` 方言（找到有数据的候选即停）；只读最新一页（默认 100 条），按旧→新顺序 `ingest(..., { silent: true, translate: false, history: true })` 静默入库；更新 `last_synced_at`；有新消息才广播 `history.synced`；网关异常在内部吞掉返回 `{ inserted: 0 }`，不让打开会话报错或转圈。
+  - `findMessageRow(accountId, waMessageId, conversationId?)`：精确 ID（唯一索引 `idx_messages_wa`）→ 短 ID 精确（同一唯一索引）→ 仅在 `conversation_id` 内 `LIKE '%hash'`（走 `idx_messages_conv` 范围，不再按账号全表扫描+排序）；新建会话没有本地会话行时直接返回未命中。`ingest` 复用已有的 `existingConversation` 查询结果；发送/转发/相册/媒体发送都传入所属会话 id。
+  - `scheduleAutoSync` 增加队列，同一时刻只运行一个后台全量历史同步，结束后间隔 1.5 秒再跑下一个。
+- **服务端 `routes.ts`**：
+  - 新增 `POST /api/conversations/:id/sync-latest`（`scopedConversation` + `staffAccountId` 作用域；归档账号仍被 `preHandler` 403 拦截；返回 `{ inserted, skipped? }`）。
+  - `findMessageByWaId` 增加短 ID 精确匹配与可选 `rawChatId`（传入时只在该会话内做后缀匹配；`message.edited`/`reaction`/`receipt` 传 `data.chatId`）；`message.ack`/`message.failed` 同样先短 ID 精确，再按 chatId 限定范围，无 chatId 时保留原兜底。
+- **服务端 `db.ts`**：连接初始化设置 `PRAGMA synchronous = NORMAL`（WAL + NORMAL，应用崩溃仍安全，仅断电可能丢最后一个事务）。
+- **前端 `App.tsx`**：
+  - 新增 `syncConversationLatest(id, { force? })`：只对当前工作区普通账号会话生效（`readOnlyRef`/归档工作区直接跳过；不创建未读/不提醒）；前端节流（WS 正常 8 秒、静默 >8 秒 4 秒）；`POST /conversations/:id/sync-latest` 返回 `inserted > 0` 时刷新当前消息与列表。打开会话（`force: true`，与本地 80 条首屏加载并行）、WS `onopen` 重连、`wake`（focus/visibility/pageshow）、可见聊天 4 秒轮询 tick 都会触发；服务端仍有单飞与 3 秒节流。
+  - `handleRealtimeEvent`：已知会话的 `message.new` 直接本地更新预览/未读/排序/消息，不再拉全量列表；`message.updated` 若是最新消息本地更新预览文本/译文；`conversation.updated` 携带完整快照且会话已存在时只本地应用，只有未知会话/无快照/其他旧事件才 `debouncedRefreshList()`；新增 45 秒低频列表对账定时器兜底；`activity` 轮询/WS 断线逻辑保持不变。
+  - 只读备份工作区仍不轮询消息/activity/WS 补漏，也不发 `sync-latest`。
+
+### 19.3 以后必须遵守的规则
+
+1. 打开会话/查看会话必须有网关最新页兜底，但只走最新一页快车道、单飞+节流；不能因此做全量历史遍历或阻塞本地首屏；补拉必须静默（不制造未读、不提醒），并保持网关 `@lid`/`@c.us` 方言兼容与 429/超时/无 session 安全返回；只读备份绝不触发。
+2. 消息 ID 兜底匹配不能按账号全表 `LIKE` 扫描：必须先用唯一索引精确/短 ID 精确；后缀匹配限定在所属会话（或事件给出的 chatId）内；新会话跳过。
+3. 已存在的会话不能因每条消息/译文更新重新下载完整会话列表；本地预览、未读角标、排序必须即时正确，未知会话才补拉列表，并保留低频对账兜底。
+4. 自动历史同步必须排队单并发，不能多个新会话同时抢占网关读取通道。
+5. SQLite 维持 WAL + `synchronous=NORMAL`；不要改回每条写入 fsync，也不要把写操作放回读请求路径。
+
+### 19.4 验证
+
+- 服务端新增用例：`history-avatar-regression.test.mjs`（补拉缺失/手机发出消息静默入库、无未读、单飞/节流、`force` 再拉、路由 `sync-latest`）、`message-pipeline-regression.test.mjs`（短 ID 去重限于同会话，跨会话不误删）、`auth-isolation-regression.test.mjs`（员工不能访问外账号 `sync-latest`）。
+- 浏览器回归更新/新增：打开会话触发 `sync-latest` 并显示补拉消息、已知会话消息本地更新不下载列表、只读备份不发 `sync-latest` 且列表/activity/消息请求不增长。
+- 验证结果：服务端 **304/304**（分组回归 295 通过 + `status-api-compat` 9/9）、翻译性能回归 **39/39**、浏览器 UI 回归 **165/165**、`scripts/smoke-test.mjs` **ALL PASS**。
+- APK **0.9.122 / code 170**，minSdk 26 / targetSdk 34，沿用原签名（V2，证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,612,194** 字节，SHA-256 `E18850ED1F3E338EE74BFC44A6CB5559C96FB999EEC9F51C64AFCB5A95E1215E`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
+- 未连接真实服务器/真机；部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测，并观察 `journalctl -u wasapp-api | grep '\[slow\]'` 是否还有慢请求。
+
