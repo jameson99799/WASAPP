@@ -61,7 +61,11 @@ const gateway = createServer(async (req, res) => {
     catch { (state.bodies ??= []).push({ path: url.pathname, body: null }); }
   }
   let result = {};
-  if (parts[4] === 'messages') result = { messages: url.searchParams.has('after') ? [] : state.messages ?? [], total: state.messages?.length ?? 0 };
+  if (parts[4] === 'messages' && parts[5] === 'send-text') {
+    if (state.onSendText) await state.onSendText();
+    result = state.sendResult ?? {};
+  }
+  else if (parts[4] === 'messages') result = { messages: url.searchParams.has('after') ? [] : state.messages ?? [], total: state.messages?.length ?? 0 };
   else if (parts[4] === 'chats') result = state.chats ?? [];
   else if (parts[4] === 'contacts' && parts[5] === 'profile-pictures') {
     if (state.failPictures) { res.writeHead(400).end('{"error":"batch unavailable"}'); return; }
@@ -771,6 +775,60 @@ test('placeholder contact names fall back to the phone number in notification pa
   } finally {
     client.readyState = 3;
   }
+});
+
+test('a gateway echo ingested before the HTTP send returns is claimed, not duplicated', async () => {
+  // Case 1: alternate id spelling (bare hash echo vs true_<chat>_<hash> response).
+  const a = fixture();
+  const hash = `ECHOHASH${++serial}ABC`;
+  a.state.sendResult = { id: `true_${a.jid}_${hash}` };
+  a.state.onSendText = () => {
+    a.state.onSendText = null;
+    service.ingest(
+      a.account.id,
+      { waChatId: a.jid, waMessageId: hash, text: 'Echo spelling', type: 'text', fromMe: true, timestamp: Date.now() },
+      { translate: false },
+    );
+  };
+  const sentA = await service.sendMessage(a.account.id, a.conv.id, 'Echo spelling', { clientId: 'tmp-echo-a' });
+  const rowsA = service.listMessages(a.conv.id);
+  assert.equal(rowsA.length, 1, 'the echoed row is reused instead of inserting a second bubble');
+  assert.equal(rowsA[0].id, sentA.id);
+  assert.equal(rowsA[0].text, 'Echo spelling');
+
+  // Case 2: response id and echoed id share no suffix at all — claim by the
+  // outbound row created after this send started with identical text.
+  const b = fixture();
+  b.state.sendResult = { id: 'opaque-server-id' };
+  b.state.onSendText = () => {
+    b.state.onSendText = null;
+    service.ingest(
+      b.account.id,
+      { waChatId: b.jid, waMessageId: 'completely-different-wa-id', text: 'Echo opaque', type: 'text', fromMe: true, timestamp: Date.now() },
+      { translate: false },
+    );
+  };
+  const sentB = await service.sendMessage(b.account.id, b.conv.id, 'Echo opaque', { clientId: 'tmp-echo-b' });
+  const rowsB = service.listMessages(b.conv.id);
+  assert.equal(rowsB.length, 1);
+  assert.equal(rowsB[0].id, sentB.id);
+  assert.equal(rowsB[0].waMessageId, 'completely-different-wa-id');
+
+  // Case 3: response has no id and the echo arrived during the send.
+  const c = fixture();
+  c.state.sendResult = {};
+  c.state.onSendText = () => {
+    c.state.onSendText = null;
+    service.ingest(
+      c.account.id,
+      { waChatId: c.jid, waMessageId: `echo-no-http-id-${++serial}`, text: 'Echo no id', type: 'text', fromMe: true, timestamp: Date.now() },
+      { translate: false },
+    );
+  };
+  const sentC = await service.sendMessage(c.account.id, c.conv.id, 'Echo no id', { clientId: 'tmp-echo-c' });
+  const rowsC = service.listMessages(c.conv.id);
+  assert.equal(rowsC.length, 1);
+  assert.equal(rowsC[0].id, sentC.id);
 });
 
 test('quoted replies keep their reference and preview (inbound and outbound)', async () => {

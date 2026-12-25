@@ -515,10 +515,10 @@ function MessageListImpl({
             (previous.senderId ?? previous.senderPhone ?? '') === (m.senderId ?? m.senderPhone ?? ''),
         );
         return (
-          <Fragment key={m.id}>
+          <Fragment key={m.clientKey || m.id}>
             {unreadAnchorId === m.id && <div className="unread-divider">未读消息</div>}
             <MessageRow
-              key={m.id}
+              key={m.clientKey || m.id}
               message={m}
               accountId={accountId}
               previous={previous}

@@ -50,6 +50,9 @@ export interface Conversation {
 
 export interface Message {
   id: string;
+  /** Client-only stable React key for an optimistic bubble that was reconciled
+   *  with its server row (never sent by the server / not part of the message). */
+  clientKey?: string;
   conversationId: string;
   waMessageId: string | null;
   direction: 'in' | 'out';

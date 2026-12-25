@@ -1209,16 +1209,67 @@ test('PDF, Word and Excel attachments open inside the chat viewer', async (t) =>
   await page.click('[data-mid="doc-pdf"] .file-card');
   await page.waitForSelector('.media-viewer .doc-pdf-page', { timeout: 15000 });
   assert.match(await page.$eval('.doc-preview-toolbar', (el) => el.textContent), /1 页/);
+  await page.click('.media-viewer .doc-zoom-in');
+  await page.waitForFunction(() => document.querySelector('.media-viewer .doc-preview-toolbar')?.textContent.includes('115%'));
+  await page.click('.media-viewer .doc-zoom-reset');
+  await page.waitForFunction(() => document.querySelector('.media-viewer .doc-preview-toolbar')?.textContent.includes('100%'));
   await page.click('.media-viewer-close');
-  // Excel: rendered as a table
+  // Excel: rendered as a table, with zoom controls
   await page.click('[data-mid="doc-xlsx"] .file-card');
   await page.waitForSelector('.media-viewer .doc-sheet-table', { timeout: 15000 });
   assert.match(await page.$eval('.doc-sheet-table', (el) => el.textContent), /Banana/);
+  await page.click('.media-viewer .doc-zoom-in');
+  await page.waitForFunction(() => document.querySelector('.media-viewer .doc-preview-toolbar')?.textContent.includes('115%'));
+  assert.equal(await page.$eval('.media-viewer .doc-sheet-table', (el) => el.style.zoom), '1.15');
   await page.click('.media-viewer-close');
-  // Word: rendered as formatted HTML
+  // Word: rendered as formatted HTML, with zoom controls
   await page.click('[data-mid="doc-docx"] .file-card');
   await page.waitForSelector('.media-viewer .doc-docx-page', { timeout: 15000 });
   assert.match(await page.$eval('.doc-docx-page', (el) => el.textContent), /Word preview hello/);
+  await page.click('.media-viewer .doc-zoom-in');
+  await page.waitForFunction(() => document.querySelector('.media-viewer .doc-preview-toolbar')?.textContent.includes('115%'));
+  assert.equal(await page.$eval('.media-viewer .doc-docx-page', (el) => el.style.zoom), '1.15');
+  await page.click('.media-viewer .doc-zoom-out');
+  assert.equal(await page.$eval('.media-viewer .doc-docx-page', (el) => el.style.zoom), '1');
+});
+
+test('the full-screen image viewer zooms with buttons, wheel and resets to fit', async (t) => {
+  const page = await pageFor(t, { settings: { autoLoadImages: false } });
+  scenario.mediaPayloads = {
+    'img-zoom': { bytes: Buffer.from('ORIGINAL-IMAGE-BYTE-PAYLOAD'), type: 'image/jpeg' },
+    'txt-zoom': { bytes: Buffer.from('zoomable text content'), type: 'text/plain' },
+  };
+  scenario.mediaPreviewPayloads = { 'img-zoom': { bytes: Buffer.from('SMALL-PREVIEW'), type: 'image/jpeg' } };
+  scenario.messages['chat-a'].push({ ...message('chat-a', '放大图片', 'img-zoom'), type: 'image', filename: 'zoom.jpg', mimetype: 'image/jpeg' });
+  scenario.messages['chat-a'].push({ ...message('chat-a', '[文件]', 'txt-zoom'), type: 'document', filename: 'notes.txt', mimetype: 'text/plain' });
+  await openChat(page, 'A');
+  await page.waitForSelector('[data-mid="img-zoom"] .media-btn');
+  await page.click('[data-mid="img-zoom"] .media-btn');
+  await page.waitForSelector('.media-viewer .media-zoom-img');
+  await page.waitForFunction(() => !document.querySelector('.media-viewer-save')?.disabled, { timeout: 8000 });
+  assert.equal(await page.$eval('.media-zoom-pct', (el) => el.textContent), '100%');
+  await page.click('.media-zoom-bar button[aria-label="放大"]');
+  await page.waitForFunction(() => document.querySelector('.media-zoom-pct')?.textContent === '125%');
+  assert.match(await page.$eval('.media-zoom-img', (el) => el.style.transform), /scale\(1\.25\)/);
+  // Mouse wheel zooms around the pointer too.
+  await page.evaluate(() => {
+    const viewport = document.querySelector('.media-zoom-viewport');
+    viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: -260, clientX: 80, clientY: 80, bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction(() => parseInt(document.querySelector('.media-zoom-pct')?.textContent || '0', 10) > 125);
+  await page.click('.media-zoom-bar button[aria-label="缩小"]');
+  await page.click('.media-zoom-bar .media-zoom-reset');
+  await page.waitForFunction(() => document.querySelector('.media-zoom-pct')?.textContent === '100%');
+  assert.match(await page.$eval('.media-zoom-img', (el) => el.style.transform), /scale\(1\)/);
+  await page.click('.media-viewer-close');
+  // Plain-text documents also get zoom controls.
+  await page.click('[data-mid="txt-zoom"] .file-card');
+  await page.waitForSelector('.media-viewer .doc-text-page');
+  await page.click('.media-viewer .doc-zoom-in');
+  await page.waitForFunction(() => document.querySelector('.media-viewer .doc-preview-toolbar')?.textContent.includes('115%'));
+  assert.equal(await page.$eval('.media-viewer .doc-text-page', (el) => el.style.zoom), '1.15');
+  await page.click('.media-viewer .doc-zoom-reset');
+  await page.waitForFunction(() => document.querySelector('.media-viewer .doc-preview-toolbar')?.textContent.includes('100%'));
 });
 
 test('scrolling up is not snapped back when a new message arrives', async (t) => {

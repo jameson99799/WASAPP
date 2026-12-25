@@ -7785,6 +7785,8 @@ export async function translateMessage(messageId, opts = {}) {
     broadcast({ type: 'message.updated', conversationId: conv.id, message: messageDto(updated) });
     return messageDto(updated);
 }
+/** Local rows already claimed by an in-flight send's gateway echo (see sendMessage). */
+const sendEchoClaims = new Map();
 export async function sendMessage(accountId, conversationId, text, opts = {}) {
     const db = getDb();
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND account_id = ?').get(conversationId, accountId);
@@ -7827,6 +7829,11 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
             quotedId = resolved;
     }
     let sent;
+    // Remember the outbound rowid high-water mark before the gateway call: a
+    // webhook echo may be ingested while sendText is in flight, sometimes under a
+    // different message-id spelling (or with no id). That row must be claimed
+    // instead of inserting a second outgoing message.
+    const echoBaselineRowId = Number(db.prepare('SELECT COALESCE(MAX(rowid), 0) AS r FROM messages WHERE conversation_id = ?').get(conv.id)?.r ?? 0);
     if (quotedId && provider.sendReply) {
         try {
             sent = await provider.sendReply(pa, conv.wa_chat_id, quotedId, sentText, mentions, opts.clientId);
@@ -7847,9 +7854,13 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
     const id = uid('m');
     const at = Date.now();
     // The gateway dispatches `message.sent` the moment it accepts the send, and
-    // that webhook may land before this INSERT. Inserting blind then hit
-    // UNIQUE(account_id, wa_message_id) and answered 500 for a message that had
-    // already gone out — which made the operator hit "send" again.
+    // that webhook may land before this INSERT — sometimes with a bare hash while
+    // the HTTP response used `true_<chat>_<hash>` (or vice versa). Inserting
+    // blind then hit UNIQUE(account_id, wa_message_id) and answered 500, or worse:
+    // a different spelling slipped past the unique index and produced a second
+    // local bubble while WhatsApp only had one message. Claim any existing echo
+    // row first (suffix-aware lookup), then a fresh outbound row with the exact
+    // text created after this send started; only otherwise insert a new row.
     // Remember which message this one quotes so the workspace renders the same
     // quote block WhatsApp Web shows (the row may not be the echo row, so the
     // preview text is stored alongside the id).
@@ -7866,17 +7877,47 @@ export async function sendMessage(accountId, conversationId, text, opts = {}) {
             /* preview is best effort */
         }
     }
-    db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw, reply_to_wa_id, reply_to_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)').run(id, conv.id, accountId, sent.id ?? null, 'out', 'text', sentText, original, translatedLang, 'sent', at, quotedWaId || null, quotedText || null);
-    const stored = sent.id ? findMessageRow(accountId, sent.id, conv.id) : undefined;
-    const row = (stored
-        ? db.prepare('SELECT * FROM messages WHERE id = ?').get(stored.id)
-        : db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
-    let finalRow = row ?? db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
-    if (quotedWaId) {
-        // The gateway echo can insert the row before us; INSERT OR IGNORE then
-        // leaves the quote reference empty. Fill it in on whichever row exists.
-        db.prepare('UPDATE messages SET reply_to_wa_id = COALESCE(reply_to_wa_id, ?), reply_to_text = COALESCE(reply_to_text, ?) WHERE id = ?').run(quotedWaId, quotedText || null, finalRow.id);
-        finalRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(finalRow.id);
+    let targetId = '';
+    if (sent.id) {
+        const existing = findMessageRow(accountId, sent.id, conv.id);
+        if (existing)
+            targetId = existing.id;
+    }
+    if (!targetId) {
+        const candidates = db
+            .prepare("SELECT id FROM messages WHERE conversation_id = ? AND direction = 'out' AND rowid > ? AND text = ? AND wa_message_id IS NOT NULL ORDER BY rowid DESC LIMIT 20")
+            .all(conv.id, echoBaselineRowId, sentText);
+        for (const candidate of candidates) {
+            if (sendEchoClaims.has(candidate.id))
+                continue;
+            targetId = candidate.id;
+            break;
+        }
+    }
+    if (targetId) {
+        sendEchoClaims.set(targetId, at);
+    }
+    else {
+        db.prepare('INSERT OR IGNORE INTO messages (id, conversation_id, account_id, wa_message_id, direction, type, text, translation, translated_lang, status, created_at, raw, reply_to_wa_id, reply_to_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)').run(id, conv.id, accountId, sent.id ?? null, 'out', 'text', sentText, original, translatedLang, 'sent', at, quotedWaId || null, quotedText || null);
+        const stored = sent.id ? findMessageRow(accountId, sent.id, conv.id) : undefined;
+        targetId = stored?.id ?? id;
+        sendEchoClaims.set(targetId, at);
+    }
+    if (sendEchoClaims.size > 500) {
+        for (const [rowId, at0] of sendEchoClaims) {
+            if (at - at0 > 2 * 60_000)
+                sendEchoClaims.delete(rowId);
+        }
+    }
+    db.prepare(`UPDATE messages SET
+       translation = COALESCE(?, translation),
+       translated_lang = COALESCE(?, translated_lang),
+       reply_to_wa_id = COALESCE(reply_to_wa_id, ?),
+       reply_to_text = COALESCE(reply_to_text, ?)
+     WHERE id = ?`).run(original, translatedLang, quotedWaId || null, quotedText || null, targetId);
+    let finalRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(targetId);
+    if (!finalRow) {
+        finalRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
     }
     db.prepare('UPDATE conversations SET last_message_at = MAX(last_message_at, ?) WHERE id = ?').run(at, conv.id);
     const conversationSnapshot = conversationDto(conv.id);

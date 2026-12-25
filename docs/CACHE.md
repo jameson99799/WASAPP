@@ -164,3 +164,11 @@ SQLite 数据库只保存消息正文和元数据，**不保存图片/视频/文
 - 设置项 `editPreviewHotkey`：服务端 `settings`/`staff_settings` 键 `edit_preview_hotkey`，默认 `F2`，允许 `F1`–`F12`（空串回落默认，非法值忽略），`GET /api/settings` 返回，员工设置白名单包含该字段。
 - 前端 `SettingsInfo`/`DEFAULT_SETTINGS`/设置偏好下拉（自动保存并记住）；`Chat` 预览期间按配置快捷键等同于点击「编辑」按钮；输入框内优先于翻译快捷键，设置页/弹窗/媒体查看器内不触发。
 - **验证**：服务端 305/305、翻译 39/39、浏览器 UI 170/170、冒烟 ALL PASS；新增默认/自定义/持久化用例见 `docs/TROUBLESHOOTING.md` 21。
+
+## 13. 出站发送去重、闪烁与图片/文档缩放（0.9.125）
+
+- **发送认领回推**：`sendMessage` 记录会话消息 rowid 水位；网关返回后先按 `sent.id` 做精确/裸 id/会话内后缀匹配，再按本次水位内同文本出站回推行认领（`sendEchoClaims` 防并发抢同一行），都没有才插入；统一补齐译文/引用字段并返回同一行。
+- **客户端单气泡**：`Message.clientKey` 保存乐观气泡 React key，`MessageList` 用 `clientKey || id`；`sameMessagePayload` 内容比较 + `withExistingKey` 保留旧对象/键，刷新会话时不重建未变化消息；`onReplaceMessage` 支持按 `clientKey`/同文本 pending 兜底更新并清除重复 `waMessageId`。
+- **布局稳定**：图片气泡固定 4:3、贴纸 160×160、视频 16:9 占位，自动加载媒体不再撑高列表；轮询/快照无变化不触发 state。
+- **缩放**：`MediaZoomImage` 支持按钮/滚轮/双指/双击/拖动平移与适应重置（50%–500%）；`DocPreview` 的 PDF/Word/Excel/CSV/TXT 全部带缩放条与适应重置（PDF 用 canvas 重绘，其余 `zoom` 样式）。
+- **验证**：服务端 306/306、翻译 39/39、浏览器 UI 171/171、冒烟 ALL PASS，详见 `docs/TROUBLESHOOTING.md` 22.5。

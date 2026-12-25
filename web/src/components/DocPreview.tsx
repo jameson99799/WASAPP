@@ -3,6 +3,36 @@ import { IconSearch, IconX } from './ui';
 
 type DocKind = 'pdf' | 'docx' | 'sheet' | 'text' | 'none';
 
+function DocZoomBar({
+  zoom,
+  onChange,
+  min = 0.5,
+  max = 4,
+  step = 0.15,
+}: {
+  zoom: number;
+  onChange: (next: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+}) {
+  const apply = (value: number) => onChange(Math.min(max, Math.max(min, +value.toFixed(2))));
+  return (
+    <span className="doc-preview-zoom" role="group" aria-label="文档缩放">
+      <button type="button" className="doc-zoom-out" aria-label="缩小" title="缩小" onClick={() => apply(zoom - step)}>
+        −
+      </button>
+      <span>{Math.round(zoom * 100)}%</span>
+      <button type="button" className="doc-zoom-in" aria-label="放大" title="放大" onClick={() => apply(zoom + step)}>
+        +
+      </button>
+      <button type="button" className="doc-zoom-reset" aria-label="重置缩放" title="恢复 100%" onClick={() => apply(1)}>
+        适应
+      </button>
+    </span>
+  );
+}
+
 /** Extension wins over MIME: gateways mislabel office files constantly. */
 export function docKindOf(name: string, type: string): DocKind {
   const ext = (/\.([A-Za-z0-9]{1,8})$/.exec(name || '')?.[1] ?? '').toLowerCase();
@@ -161,15 +191,7 @@ function PdfView({ blob }: { blob: Blob }) {
     <div className="doc-preview">
       <div className="doc-preview-toolbar">
         <span className="doc-preview-info">{pageCount} 页{pageCount > 80 ? ' · 仅显示前 80 页' : ''}</span>
-        <span className="doc-preview-zoom">
-          <button type="button" onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))} aria-label="缩小">
-            −
-          </button>
-          <span>{Math.round(zoom * 100)}%</span>
-          <button type="button" onClick={() => setZoom((z) => Math.min(3, +(z + 0.15).toFixed(2)))} aria-label="放大">
-            +
-          </button>
-        </span>
+        <DocZoomBar zoom={zoom} onChange={setZoom} min={0.5} max={3} step={0.15} />
       </div>
       <div className="doc-preview-scroll doc-preview-pdf">
         <div ref={hostRef} className="doc-pdf-pages" />
@@ -229,6 +251,7 @@ function DocxView({ blob }: { blob: Blob }) {
   const [html, setHtml] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [zoom, setZoom] = useState(1);
 
   useEffect(() => {
     let cancelled = false;
@@ -256,8 +279,12 @@ function DocxView({ blob }: { blob: Blob }) {
   if (error) return <div className="doc-preview-state doc-preview-error">{error}</div>;
   return (
     <div className="doc-preview">
+      <div className="doc-preview-toolbar">
+        <span className="doc-preview-info">Word 文档</span>
+        <DocZoomBar zoom={zoom} onChange={setZoom} />
+      </div>
       <div className="doc-preview-scroll">
-        <div className="doc-docx-page" dangerouslySetInnerHTML={{ __html: html || '<p>（空文档）</p>' }} />
+        <div className="doc-docx-page" style={{ zoom } as any} dangerouslySetInnerHTML={{ __html: html || '<p>（空文档）</p>' }} />
       </div>
     </div>
   );
@@ -274,6 +301,7 @@ function SheetView({ blob }: { blob: Blob }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
+  const [zoom, setZoom] = useState(1);
 
   useEffect(() => {
     let cancelled = false;
@@ -343,12 +371,13 @@ function SheetView({ blob }: { blob: Blob }) {
             </button>
           )}
         </span>
+        <DocZoomBar zoom={zoom} onChange={setZoom} />
       </div>
       <div className="doc-preview-scroll doc-sheet-scroll">
         {sheet && sheet.truncated && (
           <div className="doc-sheet-note">仅预览前 {MAX_ROWS} 行 / {MAX_COLS} 列，完整内容请点「打开」或「保存」。</div>
         )}
-        <table className="doc-sheet-table">
+        <table className="doc-sheet-table" style={{ zoom } as any}>
           <tbody>
             {rows.map((row, r) => (
               <tr key={r}>
@@ -370,6 +399,7 @@ function SheetView({ blob }: { blob: Blob }) {
 
 function TextView({ blob }: { blob: Blob }) {
   const [text, setText] = useState('');
+  const [zoom, setZoom] = useState(1);
   useEffect(() => {
     let cancelled = false;
     blob
@@ -387,8 +417,12 @@ function TextView({ blob }: { blob: Blob }) {
   }, [blob]);
   return (
     <div className="doc-preview">
+      <div className="doc-preview-toolbar">
+        <span className="doc-preview-info">文本</span>
+        <DocZoomBar zoom={zoom} onChange={setZoom} />
+      </div>
       <div className="doc-preview-scroll">
-        <pre className="doc-text-page">{text}</pre>
+        <pre className="doc-text-page" style={{ zoom } as any}>{text}</pre>
       </div>
     </div>
   );

@@ -97,6 +97,22 @@ function sortMessages(list: Message[]): Message[] {
   });
 }
 
+/** Content equality ignoring the client-only React key. */
+function sameMessagePayload(a: Message, b: Message): boolean {
+  if (a === b) return true;
+  if (a.clientKey !== b.clientKey) {
+    const { clientKey: _a, ...restA } = a;
+    const { clientKey: _b, ...restB } = b;
+    return JSON.stringify(restA) === JSON.stringify(restB);
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+function withExistingKey(message: Message, existing: Message | undefined): Message {
+  if (!existing) return message;
+  const key = message.clientKey || existing.clientKey;
+  return key ? { ...message, clientKey: key } : message;
+}
+
 /** Adds one confirmed message at its chronological position (pending stay last). */
 function insertMessageSorted(list: Message[], message: Message): Message[] {
   if (list.some((m) => m.id === message.id)) {
@@ -939,6 +955,7 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
     requests.applied = request;
     for (const message of list) messageSnapshots.current.add(message);
     updateConversationMessages(id, (current) => {
+      const currentById = new Map(current.map((m) => [m.id, m]));
       const fresh = new Map(list.map((m) => [m.id, m]));
       const currentIds = new Set(current.map((m) => m.id));
       const olderThanWindow = list.length >= MESSAGE_PAGE_LIMIT ? list[0].createdAt : -Infinity;
@@ -969,7 +986,19 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         }
       }
       for (const id of baseline.keys()) if (!currentIds.has(id)) fresh.delete(id);
-      return sortMessages(Array.from(fresh.values()));
+      // Keep the previous object identity for rows whose content did not
+      // change: opening/refreshing a chat used to replace every message object,
+      // re-rendering all bubbles (visible flicker/jank on long chats). Also
+      // preserve the client-only React key so a reconciled send does not remount.
+      for (const [mid, nextMessage] of fresh) {
+        const old = currentById.get(mid);
+        if (!old) continue;
+        const keyed = withExistingKey(nextMessage, old);
+        fresh.set(mid, sameMessagePayload(old, keyed) ? old : keyed);
+      }
+      const sorted = sortMessages(Array.from(fresh.values()));
+      if (sorted.length === current.length && sorted.every((m, index) => m === current[index])) return current;
+      return sorted;
     });
     if (activeRef.current?.id === id) setMessageLoad({ id, loading: false, error: '' });
   }
@@ -1320,10 +1349,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               const known = map.get(message.id);
               if (!known && baseline.has(message.id)) continue;
               if (known && known !== baseline.get(message.id)) continue;
-              if (JSON.stringify(known) !== JSON.stringify(message)) {
-                map.set(message.id, message);
-                changed = true;
-              }
+              if (known && sameMessagePayload(known, message)) continue;
+              map.set(message.id, withExistingKey(message, known));
+              changed = true;
             }
             if (!changed) return prev;
             return sortMessages(Array.from(map.values()));
@@ -1348,9 +1376,9 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
             const existing = next.findIndex((m) => m.id === message.id);
             if (existing >= 0) {
               const known = next[existing];
-              if (known === message || JSON.stringify(known) === JSON.stringify(message)) continue;
+              if (sameMessagePayload(known, message)) continue;
               next = next.slice();
-              next[existing] = message;
+              next[existing] = withExistingKey(message, known);
               continue;
             }
             // The send POST resolves after its gateway echo, so the poll can
@@ -1636,17 +1664,25 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
         if (belongsToActive || messagesCache.current.has(conversationId)) {
           updateConversationMessages(conversationId, (prev) => {
             if (evt.type === 'message.updated') {
-              return prev.map((m) => (m.id === msg.id ? scopedMessage : m));
+              let changed = false;
+              const next = prev.map((m) => {
+                if (m.id !== msg.id) return m;
+                if (sameMessagePayload(m, scopedMessage)) return m;
+                changed = true;
+                return withExistingKey(scopedMessage, m);
+              });
+              return changed ? next : prev;
             }
             // The server broadcasts the send the moment it lands, which races
             // ahead of the HTTP response: reconcile the optimistic bubble by
-            // the clientRef (temp id) instead of showing two bubbles.
+            // the clientRef (temp id) instead of showing two bubbles. Keep the
+            // optimistic bubble's React key so the DOM node is reused (no flash).
             const clientRef = String((evt as any).clientRef ?? '');
             if (clientRef) {
               const pendingIndex = prev.findIndex((m) => m.id === clientRef);
               if (pendingIndex >= 0) {
                 const next = [...prev];
-                next[pendingIndex] = scopedMessage;
+                next[pendingIndex] = withExistingKey(scopedMessage, prev[pendingIndex]);
                 return next;
               }
             }
@@ -1658,11 +1694,19 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
               );
               if (pendingIndex >= 0) {
                 const next = [...prev];
-                next[pendingIndex] = scopedMessage;
+                next[pendingIndex] = withExistingKey(scopedMessage, prev[pendingIndex]);
                 return next;
               }
             }
-            return prev.some((m) => m.id === msg.id) ? prev : insertMessageSorted(prev, scopedMessage);
+            const existingIndex = prev.findIndex((m) => m.id === msg.id);
+            if (existingIndex >= 0) {
+              const existingRow = prev[existingIndex];
+              if (sameMessagePayload(existingRow, scopedMessage) && existingRow.clientKey === scopedMessage.clientKey) return prev;
+              const next = [...prev];
+              next[existingIndex] = withExistingKey(scopedMessage, existingRow);
+              return next;
+            }
+            return insertMessageSorted(prev, scopedMessage);
           });
         }
         // The preview/unread changes were already applied locally above (and
@@ -2259,13 +2303,39 @@ function sameConversationList(a: Conversation[], b: Conversation[]) {
       const index = prev.findIndex((m) => m.id === tempId);
       if (index >= 0) {
         const next = prev.slice();
-        next[index] = message;
-        const duplicate = next.findIndex((m, i) => m.id === message.id && i !== index);
+        next[index] = withExistingKey(message, prev[index]);
+        const duplicate = next.findIndex((m, i) => i !== index && (m.id === message.id || (message.waMessageId && m.waMessageId === message.waMessageId && m.id !== message.id)));
         if (duplicate >= 0) next.splice(duplicate, 1);
         return next;
       }
-      if (prev.some((m) => m.id === message.id)) {
-        return prev.map((m) => (m.id === message.id ? message : m));
+      const existingIndex = prev.findIndex((m) => m.id === message.id);
+      if (existingIndex >= 0) {
+        const existingRow = prev[existingIndex];
+        if (sameMessagePayload(existingRow, message) && existingRow.clientKey === message.clientKey) return prev;
+        return prev.map((m) => (m.id === message.id ? withExistingKey(message, existingRow) : m));
+      }
+      // The echo replaced the temp bubble under yet another server row id; the
+      // temp id survives as clientKey, so the HTTP answer updates that row
+      // instead of appending a second bubble.
+      const keyedIndex = prev.findIndex((m) => m.clientKey === tempId);
+      if (keyedIndex >= 0) {
+        const existingRow = prev[keyedIndex];
+        if (sameMessagePayload(existingRow, message)) return prev;
+        const next = prev.slice();
+        next[keyedIndex] = { ...message, clientKey: tempId };
+        return next;
+      }
+      // Defensive: if the HTTP answer arrives after the echo already replaced
+      // the temp bubble (or the temp was lost), never leave a second bubble.
+      if (message.direction === 'out') {
+        const pendingIndex = prev.findIndex(
+          (m) => m.status === 'pending' && m.direction === 'out' && m.text === message.text,
+        );
+        if (pendingIndex >= 0) {
+          const next = prev.slice();
+          next[pendingIndex] = withExistingKey(message, prev[pendingIndex]);
+          return next;
+        }
       }
       return insertMessageSorted(prev, message);
     });

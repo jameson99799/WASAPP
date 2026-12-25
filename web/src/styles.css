@@ -1202,6 +1202,49 @@ ul { margin: 0; padding: 0; list-style: none; }
 .media-audio { width: 100%; margin-top: 4px; }
 .media-pending { font-size: 12.5px; color: var(--wa-text-2); }
 .media-preview { max-width: 100%; border-radius: 6px; }
+/* Reserve each picture/video box up front and keep it fixed while loading.
+ * Auto-loaded media used to expand from a 96px placeholder to its natural
+ * height, shifting every older bubble while scrolling (visible tearing/jumps). */
+.bubble.type-image .media-inline-host {
+  aspect-ratio: 4 / 3;
+  height: auto;
+  overflow: hidden;
+  border-radius: 6px;
+  background: rgba(11, 20, 26, 0.06);
+}
+.bubble.type-image .media-image-wrap {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.bubble.type-image .media-inline {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: contain;
+  background: transparent;
+}
+.bubble.type-image .media-inline-loading { height: 100%; min-height: 0; }
+.bubble.type-image .media-btn,
+.bubble.type-video .media-btn,
+.bubble.type-sticker .media-btn {
+  width: 100%;
+  height: 100%;
+  justify-content: center;
+  border-radius: 6px;
+}
+.bubble.type-sticker .media-inline-host { width: 160px; height: 160px; overflow: hidden; border-radius: 6px; }
+.bubble.type-sticker .media-image-wrap { position: absolute; inset: 0; width: 100%; height: 100%; }
+.bubble.type-sticker .media-inline { width: 100%; height: 100%; max-height: none; object-fit: contain; }
+.bubble.type-sticker .media-inline-loading { height: 100%; min-height: 0; }
+.bubble.type-video .media-inline-host { aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px; background: rgba(11, 20, 26, 0.06); }
+.bubble.type-video .media-inline-wrap { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; margin: 0; }
+.bubble.type-video .media-inline { width: 100%; height: 100%; max-height: none; }
+.bubble.type-video .media-inline-loading { height: 100%; min-height: 0; }
+.bubble.type-audio .media-inline-loading,
+.bubble.type-voice .media-inline-loading,
+.bubble.type-ptt .media-inline-loading { min-height: 54px; }
 /* Full-screen media viewer. The old version was a `position: fixed` child of a
  * bottom Sheet, so its own header (and close button) sat underneath the image. */
 .media-viewer {
@@ -1263,6 +1306,75 @@ ul { margin: 0; padding: 0; list-style: none; }
   max-height: calc(100dvh - 100px);
   object-fit: contain;
   border-radius: 4px;
+}
+.media-viewer-stage.zoom-mode {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+}
+.media-viewer-stage.zoom-mode img { max-width: 100%; max-height: 100%; }
+.media-zoom-root {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.media-zoom-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.media-zoom-viewport.dragging { cursor: grabbing; }
+.media-zoom-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  transform-origin: center center;
+  will-change: transform;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+.media-zoom-bar {
+  flex: none;
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.5);
+}
+.media-zoom-bar button {
+  min-width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 19px;
+  line-height: 1;
+  padding: 0 8px;
+}
+.media-zoom-bar button:hover { background: rgba(255, 255, 255, 0.22); }
+.media-zoom-bar .media-zoom-reset { font-size: 12.5px; padding: 0 10px; white-space: nowrap; }
+.media-zoom-pct { min-width: 52px; text-align: center; font-size: 13px; font-variant-numeric: tabular-nums; }
+.media-zoom-hint { flex: none; text-align: center; font-size: 11.5px; color: #9fb0b8; padding-bottom: 2px; }
+@media (max-width: 480px) {
+  .media-zoom-hint { display: none; }
+  .media-zoom-bar { margin-bottom: 4px; }
 }
 .media-viewer-audio { width: min(440px, 88vw); display: flex; flex-direction: column; gap: 16px; }
 .media-viewer-audio audio { width: 100%; }
@@ -3115,9 +3227,10 @@ select.input-inline { display: block; }
 .doc-preview { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; background: #f0f2f5; color: #111; }
 .doc-preview-toolbar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; background: #fff; border-bottom: 1px solid #e3e6e8; font-size: 13px; color: #3b4a54; flex-wrap: wrap; }
 .doc-preview-info { font-weight: 500; color: #3b4a54; }
-.doc-preview-zoom { display: inline-flex; align-items: center; gap: 4px; }
-.doc-preview-zoom button { width: 28px; height: 28px; border: 1px solid #d6dde1; border-radius: 6px; background: #fff; color: #111; font-size: 16px; line-height: 1; cursor: pointer; }
-.doc-preview-zoom span { min-width: 46px; text-align: center; }
+.doc-preview-zoom { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.doc-preview-zoom button { width: 28px; height: 28px; border: 1px solid #d6dde1; border-radius: 6px; background: #fff; color: #111; font-size: 16px; line-height: 1; cursor: pointer; padding: 0 6px; }
+.doc-preview-zoom button.doc-zoom-reset { width: auto; font-size: 12px; white-space: nowrap; }
+.doc-preview-zoom span { min-width: 46px; text-align: center; font-variant-numeric: tabular-nums; }
 .doc-preview-scroll { flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; padding: 12px; }
 .doc-preview-pdf { padding: 14px 8px 24px; }
 .doc-pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 14px; }

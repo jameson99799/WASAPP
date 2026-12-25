@@ -1507,3 +1507,52 @@ APK 0.9.40 / code 89 离线构建成功；`apksigner verify` 退出 0、v1/v2 �
 - APK **0.9.124 / code 172**，minSdk 26 / targetSdk 34，沿用原 V2 签名（证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,613,766** 字节，SHA-256 `93BDF2D18A800803118845BCC7676F89879D9718614628461F2A71FC58433EA2`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
 - **红线**：只允许 F1–F12；默认 F2 与翻译默认 F4 不冲突；设置自动持久化（管理员/员工各存其位）；不得在设置页/弹窗/查看器内触发；编辑后行为保持 0.9.123（填入输入框、清预览、聚焦、发送不再二次翻译）。
 
+## 22. 发送显示两条、消息闪烁撕裂与文件无法缩放（0.9.125）
+
+### 22.1 现象与根因
+
+1. **发送后软件显示 2 条、WhatsApp 只有 1 条**：
+   - `sendMessage` 先调用网关发消息再 `INSERT OR IGNORE` 本地行。网关在同一时刻会推送 `message.sent` webhook，且可能比 HTTP 返回更早到达；HTTP 返回的 id 与 webhook 的 `waMessageId` 可能是 `true_<chat>_<hash>` / 裸 `<hash>` 两种写法（甚至 HTTP 无 id）。旧逻辑先按 HTTP id 插入一条，插入成功后再 `findMessageRow` 精确查到的也是刚插入的新行，于是早先 webhook 已入库的回推行留在库里 → 本地两条一条出站（或客户端 WS 无 clientRef 回推替换了一次乐观气泡，随后 HTTP 响应又插入另一行）→ 界面两条，WhatsApp 实际一条。
+   - 客户端乐观气泡用临时 id 当 React key，回推/响应替换真实 id 时 key 变化导致气泡卸载重建，加上两条并存/互相覆盖表现为发送时闪动。
+2. **消息闪烁、撕裂，进入/查看对话不流畅**：
+   - 打开/刷新会话时 `refreshConversationMessages` 用新 JSON 对象替换整页消息（即使内容完全相同），所有 `MessageRow` 重新渲染；WS/轮询合并拿新对象做 `JSON.stringify` 全量比较，有变化就重建整数组。
+   - 图片/贴纸/视频气泡：未加载时占位 96px 或无高度，加载后按自然尺寸展开到最大 360px，自动加载媒体（默认图片/语音开启）时旧气泡被上下顶动、滚动位置跳动，看起来闪/撕裂。
+3. **文件/图片无法放大缩小查看指定区域**：
+   - 全屏图片查看器只有 `<img>` 适应屏幕，没有缩放/平移；内置文档预览只有 PDF 有缩放按钮，Word(.docx)、Excel/CSV、TXT 无缩放入口。
+
+### 22.2 修复（0.9.125）
+
+- **服务端 `service.ts`**：
+  - `sendMessage` 在调用网关前记录该会话 `messages` 的 `MAX(rowid)` 水位 `echoBaselineRowId`。网关返回后先 `findMessageRow(accountId, sent.id, conv.id)`（精确/裸 id/会话内后缀）；找不到则在 `direction='out' AND rowid > 水位 AND text = sentText AND wa_message_id IS NOT NULL` 的候选中取一条未被本次发送队列占用的回推行（`sendEchoClaims` 模块级 Map 标记/清理 >2 分钟或 >500 条）；都没有才 `INSERT OR IGNORE`。随后统一在该行上补齐 `translation`/`translated_lang`/引用字段，返回该行；不再重复插入。
+- **前端 `types.ts` / `App.tsx` / `Chat.tsx` / `MessageList.tsx`**：
+  - `Message` 增加仅客户端使用的 `clientKey?: string`；`buildOptimistic` 把临时 id 写进 `clientKey`；`MessageList` 的 React key 使用 `m.clientKey || m.id`（`data-mid` 仍是真实 id），乐观气泡在 WS/HTTP 确认时保留同一个 DOM 节点，不再重建闪烁。
+  - 新增 `sameMessagePayload`（忽略 `clientKey` 的内容比较）与 `withExistingKey`；WS `message.new`/`message.updated`、游标/全量轮询、`onReplaceMessage` 均保留已有对象与 `clientKey`；`onReplaceMessage` 在临时气泡已被回推替换时按 `clientKey===tempId` 或同文本 pending 兜底更新/去重，并清除相同 `waMessageId` 的重复行。
+  - `refreshConversationMessages` 合并时保留内容未变的旧对象和 `clientKey`，若排序后与 current 完全相同直接返回原数组（不触发整列表重渲染）。
+- **前端 `styles.css` / `MediaInline.tsx`**：
+  - 图片气泡固定 4:3（`object-fit: contain`）、贴纸 160×160、视频 16:9 的展示框，加载占位/未加载按钮均填满同尺寸；语音加载占位与播放器高度更接近；自动加载媒体不再改变旧气泡高度。
+- **图片查看器缩放 `MediaZoomImage.tsx`（Chat 写入）**：
+  - 新组件 `MediaZoomImage`：`− / 百分比 / + / 适应` 按钮，鼠标滚轮原生非 passive 监听（围绕指针缩放，阻止页面缩放）、双指捏合（Pointer Events 两指距离+中点）、双击在 1× 与 2× 间切换、放大后拖动平移并限制边界，`touch-action: none`，缩放范围 50%–500%。
+  - `Chat` 查看器 `mediaView.kind==='image'` 渲染 `<MediaZoomImage key={message.id} ...>`，stage 增加 `zoom-mode` 全尺寸布局。
+- **文档预览缩放 `DocPreview.tsx` / `styles.css`**：
+  - 新增通用 `DocZoomBar`（缩小、百分比、放大、适应重置，50%–400%，PDF 300% 上限）。
+  - PDF 用原有 canvas 重绘缩放并接入 `DocZoomBar`（新增重置）；Word(.docx)、Excel/CSV、TXT 新增预览工具栏与 `style={{ zoom }}` 缩放内容；工具栏允许换行，手机不溢出。
+
+### 22.3 以后必须遵守的规则
+
+1. 出站发送必须先认领可能早到的 webhook 回推行（同会话精确/后缀 + 本次发送 rowid 水位同文本回退），再决定是否插入；同一网关发送在本地最多一行；广播/响应必须引用同一行。
+2. 乐观消息与真实行合并必须保留 `clientKey`（React key），不得因临时 id→真实 id 重建气泡；合并/轮询/打开刷新必须按内容比较、保留未变化的旧对象，整数组无变化直接返回原引用。
+3. 聊天内图片/贴纸/视频必须有固定占位比例，加载前后不得改变气泡高度引起列表跳动。
+4. 图片查看器必须支持按钮、滚轮、双指、拖动平移与重置；PDF/Word/Excel/CSV/TXT 内置预览都必须可缩放与重置；所有缩放控件在手机布局下不得溢出。
+5. 以上改动不得破坏既有单条流式消息、翻译、备份只读、同步静默、媒体懒加载并发 1、objectURL 回收等红线。
+
+### 22.4 验证
+
+- 服务端新增用例：`message-pipeline-regression.test.mjs` 新增「网关回推先于 HTTP 返回时被认领不重复」三种路径（裸 hash vs `true_<chat>_<hash>`、完全不同 id、HTTP 无 id），并确认引用/正文保留；全量服务端与翻译性能回归、UI、冒烟全部通过（具体数字见 22.5）。
+- 浏览器 UI 回归新增/扩展：全屏图片按钮+滚轮缩放与重置、TXT/Word/Excel/PDF 缩放与重置、既有发送单气泡与消息合并/滚动/媒体测试保持通过。
+
+### 22.5 验证结果
+
+- 服务端 **306/306** 通过（分组回归 `297/297` + `status-api-compat` `9/9`）、翻译性能回归 **39/39**、浏览器 UI 回归 **171/171**、冒烟 `scripts/smoke-test.mjs` **ALL PASS**。
+- APK **0.9.125 / code 173**，minSdk 26 / targetSdk 34，沿用原 V2 签名（证书 SHA-256 `bdf2a02b936e67171bec60b339bb7f3bcc5eb5c6179b0dfcdd3130ead28e02d1` 未变）；大小 **5,616,758** 字节，SHA-256 `37B9E700F76BCD7B64DD8A12B684CF07CF17E52E61ACBE509488D694812449C7`；包内 18 个网页资源与 `web/dist` 哈希一致、无 `.br/.gz`（共 20 个 public 文件）。
+- 未连接真实服务器/真机；部署后需在 `https://wa.sunseasteel.com` Ctrl+F5 实测发送单条显示、滚动/闪烁观感，以及图片/文档缩放；安卓安装新 APK 覆盖即可。
+

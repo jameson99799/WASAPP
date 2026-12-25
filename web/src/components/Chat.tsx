@@ -14,6 +14,7 @@ import { filesFromDataTransfer, isFileDrag } from '../dragFiles';
 import { WhatsAppText } from './format';
 import { EmojiPicker } from './EmojiPicker';
 import { MediaInline, fetchMediaBlob, mediaKind, cachedMediaPreview } from './MediaInline';
+import { MediaZoomImage } from './MediaZoomImage';
 import { MessageList } from './MessageList';
 
 import { useStableCallback } from '../useStableCallback';
@@ -369,6 +370,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
   function buildOptimistic(id: string, sentText: string, extra?: Partial<Message>): Message {
     return {
       id,
+      clientKey: id,
       conversationId: conversation.id,
       waMessageId: null,
       direction: 'out',
@@ -4663,7 +4665,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
             className={`media-viewer-body${mediaView.kind === 'file' && !mediaView.loading && !mediaView.error ? ' doc-mode' : ''}`}
             onClick={closeMedia}
           >
-            <div className="media-viewer-stage" onClick={(e) => e.stopPropagation()}>
+            <div className={`media-viewer-stage${mediaView.kind === 'image' ? ' zoom-mode' : ''}`} onClick={(e) => e.stopPropagation()}>
               {mediaView.loading && !(mediaView.previewOnly && mediaView.kind === 'image') ? (
                 <div className="media-viewer-file media-viewer-loading">
                   <span className="spinner" />
@@ -4681,7 +4683,7 @@ export function Chat({ conversation, messages, messagesLoading, messagesError, t
                   </button>
                 </div>
               ) : mediaView.kind === 'image' ? (
-                <img src={mediaView.url} alt={mediaView.name} />
+                <MediaZoomImage key={mediaView.message.id} src={mediaView.url} alt={mediaView.name} />
               ) : mediaView.kind === 'video' ? (
                 <video src={mediaView.url} controls playsInline autoPlay />
               ) : mediaView.kind === 'audio' ? (
